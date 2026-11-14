@@ -2,7 +2,8 @@
 //! tampered image, proof or schema is refused.
 
 use active_infinity::{
-    content_hash, encode, validate, Error, InfinityModule, Inode, Proof, Schema, TypeSpec,
+    content_hash, encode, hash_image, validate, Error, InfinityModule, Inode, Proof, Schema,
+    TypeSpec,
 };
 
 fn vector(name: &str) -> Vec<u8> {
@@ -214,4 +215,225 @@ fn an_oversized_sidecar_is_refused_before_parsing() {
     let error = Proof::from_json(&text).expect_err("an oversized sidecar must be refused");
     assert_eq!(error.code(), "infinity/proof");
     assert!(error.to_string().contains("ceiling"), "{error}");
+}
+
+/// INF-PROOF-01: the header path verifies an issued proof without decoding,
+/// and agrees with the full check on every valid vector.
+#[test]
+fn the_header_path_verifies_an_issued_proof() {
+    for name in ["full.ainf", "simple.ainf", "empty.ainf"] {
+        let image = vector(name);
+        let proof = Proof::issue(&image).expect("issue");
+        proof.verify_header(&image).expect("header verify");
+        proof.verify(&image).expect("full verify");
+    }
+    // A proof for one image does not pass header triage for another.
+    let first = Proof::issue(&vector("full.ainf")).expect("issue");
+    let error = first
+        .verify_header(&vector("simple.ainf"))
+        .expect_err("different image");
+    assert_eq!(error.code(), "infinity/proof");
+}
+
+/// INF-PROOF-01: every header field the proof claims is compared, and a
+/// tampered image fails the hash before any decode is attempted.
+#[test]
+fn the_header_path_refuses_a_tampered_image_and_a_wrong_sidecar() {
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+
+    let mut tampered = image.clone();
+    tampered[image.len() / 2] ^= 0x01;
+    let error = proof.verify_header(&tampered).expect_err("tampered image");
+    assert_eq!(error.code(), "infinity/proof");
+    assert!(error.to_string().contains("content hash"), "{error}");
+
+    let truncated = &image[..100];
+    assert!(proof.verify_header(truncated).is_err());
+
+    // Non-capturing closures coerce to `fn` pointers, so the eight
+    // one-field mutations share one type and fit in one array.
+    let mutations: [fn(&mut Proof); 8] = [
+        |p| p.content_hash[0] ^= 0x01,
+        |p| p.size += 1,
+        |p| p.nodes += 1,
+        |p| p.edges += 1,
+        |p| p.secrets += 1,
+        |p| p.major += 1,
+        |p| p.minor += 1,
+        |p| p.dialect_hash = p.dialect_hash.wrapping_add(1),
+    ];
+    for mutate in mutations {
+        let mut wrong = proof.clone();
+        mutate(&mut wrong);
+        let error = wrong.verify_header(&image).expect_err("wrong sidecar");
+        assert_eq!(error.code(), "infinity/proof", "{error:?}");
+    }
+}
+
+/// INF-PROOF-01: claimed counts over the default ceilings are refused with
+/// `infinity/limit` before the size check or the hash, even from a buffer
+/// whose only intact part is the header. Section counts live at
+/// 64 + 8 * index + 4: nodes (index 0), edges (index 4), secrets (index 14).
+#[test]
+fn the_header_path_refuses_claims_over_the_default_limits() {
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+
+    let mut huge = image.clone();
+    huge[56..64].copy_from_slice(&((1 << 30) + 8u64).to_le_bytes());
+    assert_eq!(
+        proof
+            .verify_header(&huge)
+            .expect_err("oversize total")
+            .code(),
+        "infinity/limit"
+    );
+
+    for (offset, over) in [
+        (68usize, (1u32 << 22) + 1),
+        (100usize, (1u32 << 24) + 1),
+        (180usize, (1u32 << 20) + 1),
+    ] {
+        let mut many = image.clone();
+        many[offset..offset + 4].copy_from_slice(&over.to_le_bytes());
+        assert_eq!(
+            proof
+                .verify_header(&many)
+                .expect_err("over-ceiling count")
+                .code(),
+            "infinity/limit"
+        );
+    }
+}
+
+/// INF-PROOF-01: a proof that carries a schema hash cannot be confirmed by
+/// the header path at all -- checking the schema needs a decode -- so it is
+/// refused here and must go through `verify_with_schema`.
+#[test]
+fn the_header_path_refuses_a_schema_carrying_proof() {
+    let image = instance(8080);
+    let schema = Schema::from_fields(&[("port", TypeSpec::Int)], false)
+        .expect("schema")
+        .to_bytes()
+        .expect("schema bytes");
+    let proof = Proof::issue_with_schema(&image, Some(&schema)).expect("issue");
+    assert!(proof.schema_hash.is_some());
+    let error = proof
+        .verify_header(&image)
+        .expect_err("schema-carrying proof");
+    assert_eq!(error.code(), "infinity/proof");
+    assert!(error.to_string().contains("schema hash"), "{error}");
+    // Control: the full path still verifies it with the schema supplied.
+    proof
+        .verify_with_schema(&image, Some(&schema))
+        .expect("full verify with schema");
+}
+
+/// INF-PROOF-01: the header path mirrors `verify` on the canonical claim --
+/// a sidecar that denies canonical form is refused -- and additionally
+/// requires the image to carry the canonical flag.
+#[cfg(feature = "json")]
+#[test]
+fn the_header_path_refuses_a_sidecar_that_denies_canonical_form() {
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+    let json = proof.to_json();
+    let edited = json.replace("\"canonical\":true", "\"canonical\":false");
+    let parsed = Proof::from_json(&edited).expect("parse");
+    assert!(!parsed.canonical);
+    let error = parsed
+        .verify_header(&image)
+        .expect_err("a false canonical flag must not pass header triage");
+    assert_eq!(error.code(), "infinity/proof");
+}
+
+/// INF-PROOF-01: an image whose canonical flag is cleared (and re-hashed so
+/// the hash still matches) fails header triage on the flag alone. The flag
+/// is a claim, not a proof of canonicality -- only `verify` proves that --
+/// but a proof that claims canonical form for an unflagged image is refused.
+#[test]
+fn the_header_path_refuses_an_image_without_the_canonical_flag() {
+    let image = vector("full.ainf");
+    assert_ne!(image[8] & 0x01, 0, "fixture carries the canonical flag");
+    let meta = validate(&image).expect("validate");
+    let mut unflagged = image.clone();
+    unflagged[8] &= !0x01;
+    let hash = hash_image(&unflagged).expect("re-hash");
+    unflagged[16..48].copy_from_slice(&hash);
+    let proof = Proof {
+        content_hash: hash,
+        size: meta.total_size,
+        nodes: meta.nodes,
+        edges: meta.edges,
+        secrets: meta.secrets,
+        major: meta.major,
+        minor: meta.minor,
+        dialect_hash: meta.dialect_hash,
+        canonical: true,
+        schema_hash: None,
+    };
+    let error = proof
+        .verify_header(&unflagged)
+        .expect_err("an unflagged image must not pass header triage");
+    assert_eq!(error.code(), "infinity/proof");
+    assert!(
+        error.to_string().contains("not marked canonical"),
+        "{error}"
+    );
+    // Control: the full check refuses it too (it is not canonical).
+    assert!(proof.verify(&unflagged).is_err());
+}
+
+/// INF-PROOF-01: the regression probe from the audit -- on a 10 MiB image the
+/// header path must run in ~hash time, far below the full verify that pays a
+/// decode + re-encode. Allocation is O(1) by construction: `hash_image`
+/// feeds the bytes to the hasher in three slices and the header parse
+/// allocates nothing, so no allocation in the path scales with image size.
+#[test]
+fn the_header_path_runs_in_hash_time_on_a_10mib_image() {
+    let image = ten_mib_image();
+    assert!(image.len() >= 10 << 20, "image is {} bytes", image.len());
+    let proof = Proof::issue(&image).expect("issue");
+    // Warm up once so codegen / page faults do not dominate either side.
+    proof.verify(&image).expect("warm verify");
+    proof.verify_header(&image).expect("warm header");
+    let mut verify_ns: u128 = 0;
+    let mut header_ns: u128 = 0;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        proof.verify(&image).expect("verify");
+        verify_ns += start.elapsed().as_nanos();
+        let start = std::time::Instant::now();
+        proof.verify_header(&image).expect("header");
+        header_ns += start.elapsed().as_nanos();
+    }
+    let verify_ms = verify_ns as f64 / 5.0 / 1e6;
+    let header_ms = header_ns as f64 / 5.0 / 1e6;
+    println!(
+        "INF-PROOF-01: image={} bytes verify_mean={:.2}ms header_mean={:.2}ms ratio={:.2}x",
+        image.len(),
+        verify_ms,
+        header_ms,
+        verify_ms / header_ms
+    );
+    assert!(
+        header_ms * 2.0 < verify_ms,
+        "header path ({header_ms:.2}ms) must be at least 2x faster than full verify ({verify_ms:.2}ms)"
+    );
+}
+
+fn ten_mib_image() -> Vec<u8> {
+    let payload = vec![0xABu8; 10 << 20];
+    let hash = *blake3::hash(&payload).as_bytes();
+    let mut module = InfinityModule::new();
+    let blob = module.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload),
+    });
+    module.set_root(Some(blob));
+    encode(&module).expect("encode 10 MiB image")
 }

@@ -129,6 +129,65 @@ fn a_schema_that_rejects_the_instance_fails_at_issue() {
     assert_eq!(error.code(), "infinity/schema");
 }
 
+/// A logically-identical schema image whose canonical flag is cleared and
+/// whose stored hash is recomputed over the unflagged bytes, so the image
+/// is self-consistent (stored hash verifies) but not canonical.
+fn unflagged_schema_bytes(canonical: &[u8]) -> Vec<u8> {
+    let mut bytes = canonical.to_vec();
+    // Header flags: u16 LE at bytes 8..10; FLAG_CANONICAL is bit 0.
+    assert_ne!(bytes[8] & 0x01, 0, "canonical fixture must carry the flag");
+    bytes[8] &= !0x01;
+    let hash = hash_image(&bytes).expect("re-hash unflagged schema");
+    bytes[16..48].copy_from_slice(&hash);
+    bytes
+}
+
+/// INF-PROOF-03: schema identity is over the canonical bytes, not the bytes
+/// the caller happened to hand over. `Schema::from_bytes` accepts a
+/// logically-valid schema whose canonical flag is cleared (INF-SCHEMA-05)
+/// and canonicalizes it, so both byte forms are one schema: they must record
+/// one hash, and a proof issued with either form must verify with the other.
+/// Before the fix, `issue_with_schema` hashed the supplied bytes, so the
+/// unflagged form was refused outright (`infinity/not-canonical`, because
+/// `content_hash` proves canonicality by default) and a proof issued with
+/// the canonical form did not verify with the unflagged form.
+#[test]
+fn a_non_canonical_schema_form_records_the_canonical_hash() {
+    let image = instance(8080);
+    let canonical = Schema::from_fields(&[("port", TypeSpec::Int)], false)
+        .expect("schema")
+        .to_bytes()
+        .expect("schema bytes");
+    let unflagged = unflagged_schema_bytes(&canonical);
+    assert_ne!(canonical, unflagged, "variant must differ in bytes");
+    // The two byte strings are one schema: the loader accepts the unflagged
+    // form and canonicalizes it back to exactly the canonical bytes.
+    assert_eq!(
+        Schema::from_bytes(&unflagged)
+            .expect("unflagged schema loads")
+            .to_bytes()
+            .expect("schema bytes"),
+        canonical
+    );
+    // Both forms record the same hash: the canonical hash.
+    let proof_canonical =
+        Proof::issue_with_schema(&image, Some(&canonical)).expect("issue canonical");
+    let proof_unflagged =
+        Proof::issue_with_schema(&image, Some(&unflagged)).expect("issue unflagged");
+    assert_eq!(proof_canonical.schema_hash, proof_unflagged.schema_hash);
+    assert_eq!(
+        proof_canonical.schema_hash,
+        Some(content_hash(&canonical).expect("schema hash"))
+    );
+    // And each form verifies a proof issued with the other.
+    proof_canonical
+        .verify_with_schema(&image, Some(&unflagged))
+        .expect("canonical proof verifies with unflagged schema");
+    proof_unflagged
+        .verify_with_schema(&image, Some(&canonical))
+        .expect("unflagged proof verifies with canonical schema");
+}
+
 #[cfg(feature = "json")]
 #[test]
 fn the_sidecar_round_trips_through_json() {

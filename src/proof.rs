@@ -92,14 +92,24 @@ impl Proof {
     /// Issue a proof and verify the image against a companion schema.
     ///
     /// The schema's own content hash is recorded so a verifier can require the
-    /// exact schema that was used.
+    /// exact schema that was used. The hash is over the schema's *canonical*
+    /// bytes (INF-PROOF-03): `Schema::from_bytes` accepts a logically-valid
+    /// schema whose canonical flag is cleared and canonicalizes it, so the
+    /// identity of a schema is its canonical form, not the bytes the caller
+    /// happened to hand over -- every byte form of one schema records one hash.
     pub fn issue_with_schema(image: &[u8], schema: Option<&[u8]>) -> Result<Proof> {
         let meta = validate_canonical(image, Limits::default())?;
         let schema_hash = match schema {
             Some(bytes) => {
                 let schema = Schema::from_bytes(bytes)?;
                 schema.validate_bytes(image)?;
-                Some(content_hash(bytes)?)
+                // Identity is over the canonical bytes, not the supplied
+                // bytes: hashing `bytes` here would refuse a valid schema
+                // whose canonical flag is cleared (`content_hash` proves
+                // canonicality by default) and would give one schema two
+                // identities. `from_bytes` already canonicalized the schema,
+                // so `to_bytes` is its canonical form.
+                Some(content_hash(&schema.to_bytes()?)?)
             }
             None => None,
         };
@@ -108,8 +118,9 @@ impl Proof {
 
     /// Verify that this proof describes `image`.
     ///
-    /// When the proof records a schema hash, the matching schema bytes must be
-    /// supplied and must still accept the image.
+    /// When the proof records a schema hash, the same schema must be
+    /// supplied -- in any byte form, since the recorded hash is over its
+    /// canonical bytes (INF-PROOF-03) -- and must still accept the image.
     ///
     /// This is the full-cost check: it runs a complete canonical validation
     /// (decode + re-encode). For a cheap pre-decode triage gate, use
@@ -266,11 +277,18 @@ impl Proof {
         }
         match (self.schema_hash, schema) {
             (Some(expected), Some(bytes)) => {
-                let actual = content_hash(bytes)?;
+                // The recorded hash is over the canonical schema bytes
+                // (INF-PROOF-03), so the supplied form is canonicalized
+                // before it is hashed: a proof issued with one byte form of
+                // a schema must verify with every other byte form of it.
+                // Parsing first also keeps a malformed schema a schema fault,
+                // as before, and the caller maps every fault to the one
+                // generic message.
+                let schema = Schema::from_bytes(bytes)?;
+                let actual = content_hash(&schema.to_bytes()?)?;
                 if actual != expected {
                     return Err(Error::Proof("schema hash differs"));
                 }
-                let schema = Schema::from_bytes(bytes)?;
                 schema.validate_bytes(image)?;
             }
             (Some(_), None) => {

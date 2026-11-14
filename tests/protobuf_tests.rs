@@ -15,6 +15,7 @@ use active_infinity::ir::{hash_hex, AnnotationKind, ProvEntry, ProvValue, Proven
 use active_infinity::{
     encode, hash_image, to_protobuf, InfinityModule, Inode, NodeId, SecretBytes, UnitTag,
 };
+use prost::Message;
 
 // ---------------------------------------------------------------------------
 // reader
@@ -172,6 +173,10 @@ struct PAnnotation {
 struct PModule {
     content_hash: Vec<u8>,
     total_size: u64,
+    // INF-PROTOBUF-03: the projection format version (field 8), present
+    // exactly when the encoder wrote it; `decode_module` refuses a
+    // projection whose version is missing or is not 1.
+    format_version: Option<u32>,
     root: Option<PValue>,
     bindings: Vec<PBinding>,
     producer: Option<String>,
@@ -385,6 +390,7 @@ fn decode_module(bytes: &[u8]) -> PModule {
     let mut module = PModule {
         content_hash: Vec::new(),
         total_size: 0,
+        format_version: None,
         root: None,
         bindings: Vec::new(),
         producer: None,
@@ -491,13 +497,194 @@ fn decode_module(bytes: &[u8]) -> PModule {
                 assert!(extension.done());
                 module.extensions.push((tag, payload));
             }
+            // INF-PROTOBUF-03: the projection format version.
+            8 => {
+                assert_eq!(wire, 0);
+                module.format_version = Some(cursor.varint() as u32);
+            }
             other => {
-                assert!(other > 7, "a new Module field starts above the known range");
+                assert!(other > 8, "a new Module field starts above the known range");
                 cursor.skip(wire);
             }
         }
     }
+    // INF-PROTOBUF-03: the version contract, enforced by this strict v1
+    // reader -- a projection with no version predates the contract and a
+    // projection with another version is a newer layout; both are refused
+    // instead of silently accepted.
+    match module.format_version {
+        None => panic!("missing format_version: the projection predates versions"),
+        Some(1) => {}
+        Some(other) => panic!("unsupported format_version {other}: this reader takes 1 only"),
+    }
     module
+}
+
+// ---------------------------------------------------------------------------
+// INF-PROTOBUF-03 helpers: a prost envelope, a top-level tag walk, and a
+// `.proto` schema parser
+// ---------------------------------------------------------------------------
+
+/// The `Module` envelope as prost-generated code from the shipped
+/// `.proto` file would spell it -- only the fields this test needs, so
+/// prost's unknown-field skipping covers the rest. If the hand-written
+/// encoder ever stopped being prost-parseable, this decode fails.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ProstModuleEnvelope {
+    #[prost(bytes, tag = "1")]
+    content_hash: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    total_size: u64,
+    #[prost(uint32, tag = "8")]
+    format_version: u32,
+}
+
+/// Top-level field numbers of a projection, in wire order, by a minimal
+/// tag walk (keys are varints, values are skipped by wire type).
+fn top_level_fields(bytes: &[u8]) -> Vec<u32> {
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    let varint = |bytes: &[u8], pos: &mut usize| -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = bytes[*pos];
+            *pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+    };
+    while pos < bytes.len() {
+        let key = varint(bytes, &mut pos);
+        let field = (key >> 3) as u32;
+        let wire = (key & 7) as u8;
+        fields.push(field);
+        match wire {
+            0 => {
+                varint(bytes, &mut pos);
+            }
+            1 => pos += 8,
+            2 => {
+                let len = varint(bytes, &mut pos) as usize;
+                pos += len;
+            }
+            5 => pos += 4,
+            other => panic!("unexpected wire type {other}"),
+        }
+    }
+    fields
+}
+
+/// Parse a `.proto` source into the ordered schema entries it declares:
+/// `(message, type, name, number, repeated, in_oneof)`. The shipped file
+/// and the doc-comment block are compared as this data, so a renumber, a
+/// rename, a retype or a dropped field in either one fails the
+/// comparison instead of passing silently. `syntax` / `package` lines
+/// are checked separately (see the agreement test); comments are not
+/// wire semantics and are ignored.
+fn parse_proto_schema(source: &str) -> Vec<(String, String, String, u32, bool, bool)> {
+    // Normalize: one logical line per line, `//!` doc prefixes and `//`
+    // comments stripped, then tokenize on whitespace and `{};=`.
+    let mut text = String::new();
+    for line in source.lines() {
+        let line = line.trim_start();
+        let line = line.strip_prefix("//!").unwrap_or(line);
+        let line = line.strip_prefix(' ').unwrap_or(line);
+        let line = match line.find("//") {
+            Some(at) => &line[..at],
+            None => line,
+        };
+        text.push_str(line);
+        text.push('\n');
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch == '{' || ch == '}' || ch == ';' || ch == '=' {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            if ch == '{' || ch == '}' || ch == ';' || ch == '=' {
+                tokens.push(ch.to_string());
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    enum Scope {
+        Message(String),
+        Oneof,
+    }
+    let message_path = |scopes: &[Scope]| -> String {
+        scopes
+            .iter()
+            .filter_map(|scope| match scope {
+                Scope::Message(name) => Some(name.clone()),
+                Scope::Oneof => None,
+            })
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    let mut entries = Vec::new();
+    let mut scopes: Vec<Scope> = Vec::new();
+    let mut repeated = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "message" => {
+                let name = tokens.get(i + 1).cloned().unwrap_or_default();
+                scopes.push(Scope::Message(name));
+                i += 2;
+            }
+            "oneof" => {
+                scopes.push(Scope::Oneof);
+                i += 2;
+            }
+            "}" => {
+                scopes.pop();
+                i += 1;
+            }
+            "{" | ";" | "=" => {
+                i += 1;
+            }
+            "repeated" => {
+                repeated = true;
+                i += 1;
+            }
+            _ => {
+                // A field is `<type> <name> = <number> ;`.
+                if i + 4 < tokens.len()
+                    && tokens[i + 2] == "="
+                    && tokens[i + 4] == ";"
+                    && tokens[i + 3].chars().all(|c| c.is_ascii_digit())
+                {
+                    let in_oneof = matches!(scopes.last(), Some(Scope::Oneof));
+                    entries.push((
+                        message_path(&scopes),
+                        tokens[i].clone(),
+                        tokens[i + 1].clone(),
+                        tokens[i + 3].parse().expect("field number"),
+                        repeated,
+                        in_oneof,
+                    ));
+                    repeated = false;
+                    i += 5;
+                } else {
+                    // `syntax`, `package` and anything else: skip.
+                    repeated = false;
+                    i += 1;
+                }
+            }
+        }
+    }
+    entries
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +770,8 @@ fn projection_round_trips_through_an_independent_reader() {
     let image = encode(&module).expect("encode");
     assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
     assert_eq!(decoded.total_size, image.len() as u64);
+    // INF-PROTOBUF-03: every projection carries format_version 1.
+    assert_eq!(decoded.format_version, Some(1));
 
     let root = decoded.root.expect("root value");
     let PValue::Record(fields) = root else {
@@ -719,6 +908,8 @@ fn projection_never_contains_secret_material() {
 fn projection_reports_an_empty_module_without_a_root() {
     let bytes = to_protobuf(&InfinityModule::new()).expect("project");
     let decoded = decode_module(&bytes);
+    // INF-PROTOBUF-03: even the empty module carries the version.
+    assert_eq!(decoded.format_version, Some(1));
     assert!(decoded.root.is_none());
     assert!(decoded.bindings.is_empty());
     assert!(decoded.extensions.is_empty());
@@ -1206,4 +1397,114 @@ fn provenance_none_and_empty_string_project_differently() {
     assert_eq!(decoded.producer.as_deref(), Some("p"));
     assert_eq!(decoded.model.as_deref(), Some("m"));
     assert_eq!(decoded.tool.as_deref(), Some("t"));
+}
+
+/// INF-PROTOBUF-03: the projection format version. Field 8, always
+/// emitted last, value 1 -- and it does not change `content_hash`, which
+/// covers the canonical AINF image, not the projection: the same module
+/// hashes identically with and without the field (the field adds exactly
+/// two bytes, tag 0x40 and value 0x01, to the projection).
+#[test]
+fn projection_carries_format_version_one() {
+    for module in [fixture(), InfinityModule::new()] {
+        let bytes = to_protobuf(&module).expect("project");
+        let decoded = decode_module(&bytes);
+        assert_eq!(decoded.format_version, Some(1));
+        assert!(
+            bytes.ends_with(&[0x40, 0x01]),
+            "field 8 (tag 0x40) with value 1 must be the last field"
+        );
+        // The version field lives only in the projection: the content hash
+        // is the hash of the AINF image, so it is unchanged by the field.
+        let image = encode(&module).expect("encode");
+        assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
+        assert_eq!(decoded.total_size, image.len() as u64);
+    }
+}
+
+/// INF-PROTOBUF-03: a newer layout is refused, not silently accepted --
+/// the strict v1 reader panics on a version it does not understand.
+#[test]
+#[should_panic(expected = "unsupported format_version")]
+fn unknown_protobuf_format_version_is_refused() {
+    let mut bytes = to_protobuf(&fixture()).expect("project");
+    assert!(
+        bytes.ends_with(&[0x40, 0x01]),
+        "field 8 with value 1 must be the last field"
+    );
+    let last = bytes.len() - 1;
+    bytes[last] = 0x02;
+    decode_module(&bytes);
+}
+
+/// INF-PROTOBUF-03: a projection with no version predates the contract
+/// and is refused by a reader that requires it.
+#[test]
+#[should_panic(expected = "missing format_version")]
+fn projection_without_a_format_version_is_refused() {
+    let mut bytes = to_protobuf(&fixture()).expect("project");
+    assert!(
+        bytes.ends_with(&[0x40, 0x01]),
+        "field 8 with value 1 must be the last field"
+    );
+    bytes.truncate(bytes.len() - 2);
+    decode_module(&bytes);
+}
+
+/// INF-PROTOBUF-03: the shipped `.proto` file agrees with the schema in
+/// the `protobuf` doc comment, and the encoder emits exactly the fields
+/// that schema declares -- so a prost consumer generating from the file
+/// reads what the encoder writes, with nothing hand-copied in between.
+#[test]
+fn shipped_proto_agrees_with_the_documented_schema_and_the_encoder() {
+    let shipped = include_str!("../proto/active/infinity/v1/module.proto");
+    assert!(shipped.contains("syntax = \"proto3\";"));
+    assert!(shipped.contains("package active.infinity.v1;"));
+    assert!(shipped.contains("format_version"));
+    assert!(shipped.contains("MUST refuse"));
+    let documented = include_str!("../src/protobuf.rs");
+    let block = documented
+        .split("```proto")
+        .nth(1)
+        .expect("one ```proto block in src/protobuf.rs")
+        .split("```")
+        .next()
+        .expect("the ```proto block closes");
+    assert!(block.contains("syntax = \"proto3\";"));
+    assert!(block.contains("package active.infinity.v1;"));
+    let schema = parse_proto_schema(shipped);
+    assert_eq!(
+        schema,
+        parse_proto_schema(block),
+        "the shipped .proto file and the doc-comment schema must agree field for field"
+    );
+    // The schema is non-trivial and carries the version field -- guards
+    // against both sides being empty or truncated and agreeing vacuously.
+    assert!(
+        schema.iter().any(|(message, kind, name, number, _, _)| {
+            message == "Module" && kind == "uint32" && name == "format_version" && *number == 8
+        }),
+        "the parsed schema must carry Module.format_version = 8: {schema:?}"
+    );
+    assert!(
+        schema.len() > 40,
+        "the schema must be the whole file: {schema:?}"
+    );
+    // The encoder emits exactly the schema's Module fields, in order.
+    let fixture_bytes = to_protobuf(&fixture()).expect("project");
+    assert_eq!(
+        top_level_fields(&fixture_bytes),
+        [1, 2, 3, 4, 4, 5, 6, 6, 7, 8],
+        "the fixture projection must carry exactly the schema's Module fields"
+    );
+    let empty_bytes = to_protobuf(&InfinityModule::new()).expect("project");
+    assert_eq!(top_level_fields(&empty_bytes), [1, 2, 8]);
+    // And prost-generated-style code parses the encoder's bytes, including
+    // the new version field -- the cross-check the finding was missing.
+    let envelope =
+        ProstModuleEnvelope::decode(fixture_bytes.as_slice()).expect("prost decodes the envelope");
+    let image = encode(&fixture()).expect("encode");
+    assert_eq!(envelope.content_hash, hash_image(&image).expect("hash"));
+    assert_eq!(envelope.total_size, image.len() as u64);
+    assert_eq!(envelope.format_version, 1);
 }

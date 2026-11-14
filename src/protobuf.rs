@@ -14,6 +14,10 @@
 //!
 //! # Schema
 //!
+//! The shipped schema is `proto/active/infinity/v1/module.proto`.
+//! The test `shipped_proto_agrees_with_the_documented_schema_and_the_encoder`
+//! checks the file and this block agree field for field (INF-PROTOBUF-03).
+//!
 //! ```proto
 //! syntax = "proto3";
 //! package active.infinity.v1;
@@ -26,6 +30,11 @@
 //!   Provenance provenance = 5; // omitted when absent
 //!   repeated Annotation annotations = 6;
 //!   repeated Extension extensions = 7;
+//!   uint32 format_version = 8; // projection format version, currently 1
+//!                              // (INF-PROTOBUF-03); always emitted, last.
+//!                              // A reader MUST refuse a projection whose
+//!                              // format_version is missing or is not 1 --
+//!                              // never silently accept a newer layout.
 //! }
 //!
 //! message Binding { string name = 1; Value value = 2; }
@@ -111,6 +120,11 @@
 //!   structs parse it, and so does every conformant reader);
 //! - scalar fields are emitted even when they equal the proto3 default, so the
 //!   encoding is injective for the projected tree;
+//! - the projection format version (`Module.format_version`, field 8) is
+//!   always emitted, last, with the current value 1 (INF-PROTOBUF-03);
+//!   a reader MUST refuse a projection whose version is missing or is not
+//!   1, so a reader that understands only version 1 refuses newer bytes
+//!   instead of misreading them;
 //! - absent optional messages (`root`, `provenance`), absent optional
 //!   provenance strings (`producer`, `model`, `tool`, INF-PROTOBUF-02) and
 //!   empty repeated fields are omitted;
@@ -386,6 +400,17 @@ fn encode_value(value: &Projected, out: &mut Vec<u8>, work: &mut usize) -> Resul
 // module
 // ---------------------------------------------------------------------------
 
+/// Current projection format version, emitted as `Module.format_version`
+/// (field 8) by [`to_protobuf`] (INF-PROTOBUF-03).
+///
+/// A reader MUST refuse a projection whose `format_version` is missing or
+/// is not this value: the field exists so a future layout can change
+/// without old readers silently misreading it. The value is deliberately
+/// separate from the AINF image version -- it versions this projection
+/// only, and the `content_hash` (Blake3 of the canonical AINF image) is
+/// unaffected by it.
+pub const PROTOBUF_FORMAT_VERSION: u32 = 1;
+
 /// Largest projection this function will build, in bytes.
 ///
 /// The node budget bounds the tree shape, not the bytes: every expanded node
@@ -443,6 +468,17 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// this projection", distinct from the empty path. Path segments are
 /// redacted like the projected record keys, so a path never leaks secret
 /// material a field name happens to contain.
+///
+/// Format version: every projection carries `format_version = 1` as its
+/// last field (`Module` field 8, INF-PROTOBUF-03). A reader MUST refuse a
+/// projection whose version is missing (bytes written before versions
+/// existed) or is not 1 -- never silently accept a newer layout. A reader
+/// built from the pre-version schema skips field 8 as an unknown field,
+/// so old consumers keep parsing; only a reader that requires the
+/// contract refuses old bytes, which is deliberate. The version field
+/// does not change `content_hash`: the hash covers the canonical AINF
+/// image, and the image carries no version field of its own in this
+/// projection. Projection bytes grow by exactly two bytes per module.
 pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     let image = encode(module)?;
     let hash = hash_image(&image)?;
@@ -563,6 +599,13 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         message(&mut out, 7, &extension, &mut work)?;
         check_size(&out)?;
     }
+
+    // INF-PROTOBUF-03: the projection format version, always emitted and
+    // last, so the fields stay in ascending order. Two bytes (tag 0x40,
+    // value 1). The content_hash above is unchanged by this field: it
+    // covers the canonical AINF image, not the projection.
+    uint(&mut out, 8, u64::from(PROTOBUF_FORMAT_VERSION));
+    check_size(&out)?;
 
     Ok(out)
 }

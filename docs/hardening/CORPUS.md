@@ -65,7 +65,7 @@ wire-layout helpers but is not a target. `fuzz/Cargo.toml` declares each binary.
 | `fuzz/corpus/fuzz_projection_agreement` | 4 |
 | `fuzz/corpus/fuzz_compressed_frame` | 5 |
 | `fuzz/corpus/fuzz_from_active_source` | 1 |
-| `fuzz/corpus/fuzz_train_dictionary` | 1 |
+| `fuzz/corpus/fuzz_train_dictionary` | 2 |
 | `fuzz/corpus/fuzz_store` | 1 |
 | `fuzz/corpus/fuzz_proof_verify_schema` | 1 |
 | `fuzz/corpus/fuzz_ffi_boundary` | 1 |

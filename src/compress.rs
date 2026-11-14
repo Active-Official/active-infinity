@@ -25,10 +25,11 @@
 //!   [`compress`] itself is unbounded, so callers with untrusted or
 //!   unbounded input should pass [`recommended_compress_max_input`] (the
 //!   codec's image ceiling) as the ceiling (INF-COMPRESS-02).
-//! - Dictionary training is bounded twice: [`MAX_DICTIONARY_BYTES`]
+//! - Dictionary training is bounded three ways: [`MAX_DICTIONARY_BYTES`]
 //!   (112,640 bytes, zstd's own `--maxdict` default) caps the dictionary,
-//!   and [`MAX_TRAINING_SAMPLE_BYTES`] (100x that) caps the total sample
-//!   volume, per zstd's own training guidance (INF-COMPRESS-02).
+//!   [`MAX_TRAINING_SAMPLE_BYTES`] (100x that) caps the total sample
+//!   volume, per zstd's own training guidance (INF-COMPRESS-02), and a
+//!   training split under 8 bytes is refused (NF-TRAIN01-01).
 //! - Levels outside the build's zstd range are refused instead of being clamped
 //!   silently, so a caller's intent is never replaced by a different level.
 
@@ -305,7 +306,10 @@ pub const MAX_TRAINING_SAMPLE_BYTES: usize = 100 * MAX_DICTIONARY_BYTES;
 /// samples is bounded by [`MAX_TRAINING_SAMPLE_BYTES`] (100x the dictionary
 /// cap, per zstd's own training guidance). Both bounds are refused with
 /// `infinity/invalid-argument` before zstd is called; zero is refused
-/// rather than passed through (INF-COMPRESS-02).
+/// rather than passed through (INF-COMPRESS-02). A training split under
+/// 8 bytes is refused the same way (NF-TRAIN01-01): zstd's fastcover
+/// trainer wraps its dmer count to zero on exactly a 7-byte training
+/// split and then divides by zero instead of returning an error.
 pub fn train_dictionary<S: AsRef<[u8]>>(samples: &[S], max_size: usize) -> Result<Vec<u8>> {
     if max_size == 0 {
         return Err(Error::InvalidArgument("dictionary size must be non-zero"));
@@ -322,6 +326,33 @@ pub fn train_dictionary<S: AsRef<[u8]>>(samples: &[S], max_size: usize) -> Resul
     }
     if samples.is_empty() {
         return Err(Error::InvalidArgument("dictionary training needs samples"));
+    }
+    // zstd's fastcover trainer splits the samples 75/25 (train/test) and
+    // computes nbDmers = training_bytes - 8 + 1 in unsigned arithmetic: a
+    // training total of exactly 7 bytes wraps nbDmers to 0, and
+    // COVER_computeEpochs then divides by zero (SIGFPE, not an Err) --
+    // reproduced by fuzz_train_dictionary crash-4c63827f. Refuse a
+    // training split under 8 bytes before zstd is called, mirroring the
+    // trainer's own split (d=8, split 0.75).
+    // Checked like the total-bytes loop below (review F8): a
+    // zero-sized-type sample slice can carry a huge `len` without
+    // allocating, so `len * 3` and the training sum must not wrap.
+    let nb_train = samples.len().checked_mul(3).ok_or(Error::InvalidArgument(
+        "dictionary training sample count overflowed",
+    ))? / 4;
+    let mut training_bytes = 0usize;
+    for sample in &samples[..nb_train] {
+        training_bytes =
+            training_bytes
+                .checked_add(sample.as_ref().len())
+                .ok_or(Error::InvalidArgument(
+                    "dictionary training samples total overflowed",
+                ))?;
+    }
+    if training_bytes < 8 {
+        return Err(Error::InvalidArgument(
+            "dictionary training samples too small to train from",
+        ));
     }
     // The samples are already in memory, so this bounds the training work
     // zstd does (its trainer scans every sample), not the caller's memory:
@@ -433,6 +464,115 @@ mod tests {
         // the sample volume matches the cap.)
         let dictionary = train_dictionary(&samples, MAX_DICTIONARY_BYTES).expect("cap trains");
         assert!(!dictionary.is_empty() && dictionary.len() <= MAX_DICTIONARY_BYTES);
+    }
+
+    #[test]
+    fn train_refuses_a_seven_byte_training_split() {
+        // NF-TRAIN01-01: the nightly fuzz_train_dictionary crash input
+        // (13 bytes, crash-4c63827f): 8 samples of sizes [1, 1, 1, 2, 1,
+        // 1, 1, 2] (10 bytes total), so zstd's fastcover trainer sees a
+        // 7-byte training split (first 75%), wraps nbDmers to 0, and
+        // divides by zero (SIGFPE) instead of returning an Err. Pre-fix
+        // this input crashed the process; the guard refuses it.
+        let input: [u8; 13] = [6, 0, 39, 109, 181, 47, 253, 32, 61, 101, 46, 97, 34];
+        let count = 2 + (input[0] % 7) as usize;
+        let max_size =
+            256 + (u16::from(input[1]) | (u16::from(input[2]) << 8)) as usize % (1 << 20);
+        let rest = &input[3..];
+        let mut samples: Vec<&[u8]> = Vec::with_capacity(count);
+        let mut start = 0usize;
+        for index in 0..count {
+            let end = if index + 1 == count {
+                rest.len()
+            } else {
+                rest.len() * (index + 1) / count
+            };
+            samples.push(&rest[start..end]);
+            start = end;
+        }
+        assert_eq!(samples.len(), 8, "count is {count}");
+        let nb_train = samples.len() * 3 / 4;
+        let training_bytes: usize = samples[..nb_train].iter().map(|s| s.len()).sum();
+        assert_eq!(training_bytes, 7, "training split is exactly 7 bytes");
+        let error = train_dictionary(&samples, max_size).expect_err("refused");
+        assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    }
+
+    #[test]
+    fn train_refuses_an_empty_training_split() {
+        // NF-TRAIN01-01: the same guard covers the other side of the
+        // wrap -- eight empty samples put 0 bytes in the training split
+        // (nbDmers would wrap huge, not zero, but there is nothing to
+        // train from), so they are refused before zstd is called.
+        let samples: Vec<&[u8]> = vec![&[]; 8];
+        let error = train_dictionary(&samples, 4_096).expect_err("refused");
+        assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    }
+
+    #[test]
+    fn train_refuses_every_training_split_under_eight_bytes() {
+        // NF-TRAIN01-01 (review F6): splits 1..=6 crash zstd the same
+        // way split 7 does (split 6 is an access violation, not a
+        // SIGFPE) -- the guard must refuse every training total under
+        // 8, not just the exact 7-byte case. One table test pins all
+        // of them: 8 samples whose first six total `k` bytes.
+        for k in 1..=6usize {
+            let mut samples: Vec<Vec<u8>> = vec![Vec::new(); 8];
+            samples[0] = varied(0, k);
+            let training_bytes: usize = samples[..6].iter().map(Vec::len).sum();
+            assert_eq!(training_bytes, k, "training split is {k} bytes");
+            let error = train_dictionary(&samples, 4_096).expect_err("refused");
+            assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+        }
+    }
+
+    #[test]
+    fn train_at_the_eight_byte_single_dmer_boundary() {
+        // NF-TRAIN01-01 (review F6): the 8-byte boundary with a real
+        // dmer -- one 8-byte sample plus seven empty ones, so the
+        // training split is a single 8-byte dmer. Verified by probe:
+        // zstd trains a 142-byte dictionary from it, so the boundary
+        // pins Ok, not just "does not crash".
+        let samples: Vec<Vec<u8>> = vec![
+            varied(0, 8),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        let training_bytes: usize = samples[..6].iter().map(Vec::len).sum();
+        assert_eq!(training_bytes, 8, "training split is exactly 8 bytes");
+        let dictionary = train_dictionary(&samples, 10_240).expect("boundary trains");
+        assert!(!dictionary.is_empty() && dictionary.len() <= 10_240);
+    }
+
+    #[test]
+    fn train_at_the_eight_byte_training_split_does_not_crash() {
+        // NF-TRAIN01-01: the boundary -- the first six of eight samples
+        // total exactly 8 bytes, so nbDmers is 1, not 0, and the trainer
+        // runs. The guard must let this through (it is not a crash
+        // input), and zstd trains a dictionary from it -- see the probe
+        // note below.
+        let samples: Vec<Vec<u8>> = vec![
+            vec![109, 181],
+            vec![47],
+            vec![253],
+            vec![32, 61],
+            vec![101],
+            vec![46],
+            vec![97],
+            vec![34],
+        ];
+        let training_bytes: usize = samples[..6].iter().map(Vec::len).sum();
+        assert_eq!(training_bytes, 8, "training split is exactly 8 bytes");
+        // Verified by probe: zstd trains a 142-byte dictionary from
+        // this 10-byte set (8-byte training split), so the boundary pins
+        // Ok, not just "does not crash".
+        let dictionary = train_dictionary(&samples, 10_240).expect("boundary trains");
+        assert!(!dictionary.is_empty() && dictionary.len() <= 10_240);
     }
 
     #[test]

@@ -43,7 +43,9 @@ impl Schema {
         });
         module.set_root(Some(root));
         module.bind("schema", root);
-        Ok(Self { module, closed })
+        let schema = Self { module, closed };
+        schema.check_enforceable()?;
+        Ok(schema)
     }
 
     /// Read a schema from an AINF schema module.
@@ -93,7 +95,9 @@ impl Schema {
             Some(Inode::SchemaTable { closed, .. }) => *closed,
             _ => return Err(Error::Schema("schema root must be a SchemaTable")),
         };
-        Ok(Self { module, closed })
+        let schema = Self { module, closed };
+        schema.check_enforceable()?;
+        Ok(schema)
     }
 
     /// Encode the schema as a canonical AINF image.
@@ -109,6 +113,46 @@ impl Schema {
     /// Whether an unknown instance field is an error.
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Refuse, at load time, the spec shapes this reader cannot enforce.
+    ///
+    /// A schema carrying a `pattern` constraint or a nested closed-table
+    /// type loads but rejects every instance at validate time (INF-SCHEMA-02):
+    /// the pattern check refuses any present value and the nested-closed
+    /// check runs before the presence check, so one bad field poisons the
+    /// whole schema. Refusing here means the useless schema can never be
+    /// pinned, and the error names the schema, not the data. The same two
+    /// checks stay in `validate_instance` / `check_constraints` as the
+    /// fail-closed backstop. Shapes outside this finding (satisfiability,
+    /// bound kinds, slot kinds — R2-INF-SCH-02) are deliberately not
+    /// checked here; a non-`SchemaField` slot is skipped, not refused,
+    /// so its behaviour is exactly what it was before this fix.
+    fn check_enforceable(&self) -> Result<()> {
+        let root = self
+            .module
+            .root()
+            .ok_or(Error::Schema("schema module has no root"))?;
+        let fields = match self.module.get(root) {
+            Some(Inode::SchemaTable { fields, .. }) => fields,
+            _ => return Err(Error::Schema("schema root must be a SchemaTable")),
+        };
+        for (_, node) in fields {
+            let Some(Inode::SchemaField(spec)) = self.module.get(*node) else {
+                continue;
+            };
+            if spec.pattern.is_some() {
+                return Err(Error::Schema(
+                    "pattern constraints are not enforceable by this reader",
+                ));
+            }
+            if let TypeSpec::Table { closed: true } = &spec.typ {
+                return Err(Error::Schema(
+                    "nested closed tables are not enforceable by this reader",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Validate an instance module against this schema.

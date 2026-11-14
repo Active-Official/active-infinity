@@ -1,6 +1,6 @@
 //! C-3.2 schema accept/reject and hash-boundary tests.
 
-use active_infinity::ir::TypeSpec;
+use active_infinity::ir::{SchemaFieldSpec, TypeSpec};
 use active_infinity::{content_hash, encode, validate, InfinityModule, Inode, Schema};
 
 fn instance(extra: bool) -> InfinityModule {
@@ -78,6 +78,63 @@ fn schema_round_trips_as_canonical_ainf() {
     let decoded = Schema::from_bytes(&bytes).expect("schema decode");
     assert_eq!(decoded.field_names().expect("names"), vec!["name", "port"]);
     assert!(decoded.is_closed());
+}
+
+/// Build a one-field schema image from a spec the caller constructs
+/// (a pattern node has to live in the same module as the field, so the
+/// spec is built against the module under construction).
+fn schema_bytes_with_spec(make: impl FnOnce(&mut InfinityModule) -> SchemaFieldSpec) -> Vec<u8> {
+    let mut module = InfinityModule::new();
+    let spec = make(&mut module);
+    let field = module.push(Inode::SchemaField(spec));
+    let root = module.push(Inode::SchemaTable {
+        fields: vec![("name".into(), field)],
+        closed: false,
+    });
+    module.set_root(Some(root));
+    module.bind("schema", root);
+    encode(&module).expect("schema encode")
+}
+
+#[test]
+fn schema_pattern_poison_refused_at_load() {
+    // INF-SCHEMA-02 regression probe (`probe_schema_pattern_poison`):
+    // a schema with `pattern="^[a-z]+$"` on a string field loads today
+    // but rejects every instance, even the matching `"abc"`. After the
+    // fix the schema itself is refused at load, so it can never be pinned.
+    let bytes = schema_bytes_with_spec(|module| {
+        let pattern = module.push(Inode::Str("^[a-z]+$".into()));
+        SchemaFieldSpec {
+            pattern: Some(pattern),
+            ..SchemaFieldSpec::bare(TypeSpec::String)
+        }
+    });
+    let error = Schema::from_bytes(&bytes).expect_err("pattern schema must be refused");
+    assert_eq!(error.code(), "infinity/schema");
+    assert!(error.to_string().contains("pattern constraints"));
+}
+
+#[test]
+fn schema_nested_closed_table_refused_at_load() {
+    // INF-SCHEMA-02: a nested closed-table type loads today but poisons
+    // the whole schema — validation fails even for an instance that
+    // lacks the field, because the check runs before the presence check.
+    let bytes =
+        schema_bytes_with_spec(|_module| SchemaFieldSpec::bare(TypeSpec::Table { closed: true }));
+    let error = Schema::from_bytes(&bytes).expect_err("nested-closed schema must be refused");
+    assert_eq!(error.code(), "infinity/schema");
+    assert!(error.to_string().contains("nested closed tables"));
+}
+
+#[test]
+fn schema_from_fields_refuses_nested_closed_table() {
+    // INF-SCHEMA-02: `from_fields` is the other constructor that can set
+    // these fields (a nested closed-table type); it must refuse too.
+    // A pattern cannot reach `from_fields` — it only builds bare specs.
+    let error = Schema::from_fields(&[("inner", TypeSpec::Table { closed: true })], false)
+        .expect_err("from_fields nested-closed must be refused");
+    assert_eq!(error.code(), "infinity/schema");
+    assert!(error.to_string().contains("nested closed tables"));
 }
 
 #[test]

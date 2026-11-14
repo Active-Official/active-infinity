@@ -202,10 +202,11 @@ fn a_pattern_constraint_is_refused_instead_of_ignored() {
         closed: true,
     });
     module.set_root(Some(root));
-    let schema = Schema::from_bytes(&encode(&module).expect("encode")).expect("schema loads");
-    let error = schema
-        .validate_instance(&instance(vec![("role", Inode::Str("x".to_string()))]))
-        .expect_err("an unenforceable constraint is refused");
+    // INF-SCHEMA-02: the refusal moved to load time — a pattern schema can
+    // never validate anything, so it is refused here instead of failing
+    // every instance at validate time.
+    let error = Schema::from_bytes(&encode(&module).expect("encode"))
+        .expect_err("an unenforceable constraint is refused at load");
     assert_eq!(error.code(), "infinity/schema");
     assert!(format!("{error}").contains("pattern"), "{error}");
 }
@@ -417,20 +418,25 @@ fn length_bounds_must_be_non_negative_integers() {
 
 #[test]
 fn a_nested_closed_table_is_refused_as_unenforceable() {
-    let schema = schema_with(|_| bare(TypeSpec::Table { closed: true }));
+    // INF-SCHEMA-02: the refusal moved to load time — a nested closed-table
+    // type poisons the whole schema (the validate-time check ran before the
+    // presence check), so the schema is refused here instead of failing
+    // every instance at validate time.
     let mut module = InfinityModule::new();
-    let inner = module.push(Inode::Int(1));
-    let table = module.push(Inode::Table {
-        fields: vec![("inner".to_string(), inner)],
-    });
-    let root = module.push(Inode::Table {
-        fields: vec![("value".to_string(), table)],
+    let spec = bare(TypeSpec::Table { closed: true });
+    let field = module.push(Inode::SchemaField(spec));
+    let root = module.push(Inode::SchemaTable {
+        fields: vec![("value".to_string(), field)],
+        closed: false,
     });
     module.set_root(Some(root));
-    let error = schema
-        .validate_instance(&module)
+    let error = Schema::from_bytes(&encode(&module).expect("encode schema"))
         .expect_err("a nested closed table is not enforceable");
     assert_eq!(error.code(), "infinity/schema", "{error}");
+    assert!(
+        format!("{error}").contains("nested closed tables"),
+        "{error}"
+    );
 }
 
 #[test]

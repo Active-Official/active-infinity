@@ -11,6 +11,18 @@
 //! failure while parsing or verifying an envelope is reported as
 //! `infinity/signature`: a caller that monitors that one code sees every
 //! rejected envelope.
+//!
+//! Transient memory (INF-SIG-01): `sign` and `verify` each build the signed
+//! message `DOMAIN || image` as one contiguous allocation -- a second full
+//! copy of the image alongside it. The copy is inherent to the v1 envelope:
+//! the signature covers the concatenated message and ed25519-dalek signs one
+//! contiguous slice; the only streaming sign API is the `hazmat` feature's
+//! `raw_sign_byupdate`, which is explicitly key-leak-unsafe and has no
+//! verify counterpart, so it is deliberately not used. Eliminating the copy
+//! needs an envelope v2 whose signed message is `DOMAIN || Blake3(image)` --
+//! a format change requiring a version bump. `content_hash`, by contrast,
+//! validates exactly once and hashes the validated bytes directly instead of
+//! validating a second time.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 
@@ -51,6 +63,9 @@ impl std::fmt::Debug for SignedImage {
 
 impl SignedImage {
     /// Validate and sign an image.
+    ///
+    /// Transient memory: signing builds the signed message `DOMAIN || image`
+    /// as a second full copy of the image; see the module docs (INF-SIG-01).
     pub fn sign(image: Vec<u8>, key: &SigningKey) -> Result<Self> {
         validate_canonical(&image, Limits::default())?;
         let mut message = Vec::with_capacity(DOMAIN.len() + image.len());
@@ -75,6 +90,9 @@ impl SignedImage {
 
     /// Verify the image, public key and signature. Fail closed on any mismatch.
     ///
+    /// Transient memory: verification builds the signed message `DOMAIN || image`
+    /// as a second full copy of the image; see the module docs (INF-SIG-01).
+    ///
     /// The image must be canonical: a signature certifies bytes that re-encode
     /// to themselves. Any image fault is reported as `infinity/signature`, the
     /// envelope's code; a resource ceiling (`infinity/limit`) is passed through
@@ -85,6 +103,13 @@ impl SignedImage {
 
     /// Content hash of the signed image.
     ///
+    /// The image is validated exactly once: after `validate_canonical`
+    /// proves it canonical, the hash is computed straight from the
+    /// validated bytes instead of validating a second time. That is sound
+    /// because validation refuses a stored hash that differs from the hash
+    /// computed over the image, so a validated image's stored hash is the
+    /// Blake3 hash of the image with the hash field zeroed (INF-SIG-01).
+    ///
     /// A malformed image is an envelope fault (`infinity/signature`); a
     /// resource ceiling is passed through.
     pub fn content_hash(&self) -> Result<[u8; 32]> {
@@ -92,7 +117,10 @@ impl SignedImage {
         // ever holds a canonical image, and a hash over any other bytes would
         // name content that re-encodes to something else.
         validate_canonical(&self.image, Limits::default()).map_err(envelope_fault)?;
-        crate::content_hash(&self.image).map_err(envelope_fault)
+        // Hash the already-validated bytes directly: `crate::content_hash`
+        // would run the whole canonical validation a second time for the
+        // same answer (INF-SIG-01).
+        crate::encode::hash_image(&self.image).map_err(envelope_fault)
     }
 
     /// Serialize the detached envelope.
@@ -299,5 +327,40 @@ mod tests {
         };
         let error = signed.content_hash().expect_err("the image is refused");
         assert_eq!(error.code(), "infinity/signature", "{error}");
+    }
+
+    /// `content_hash` hashes the already-validated image instead of
+    /// validating a second time (INF-SIG-01): it must agree with the
+    /// validating `crate::content_hash` and with `hash_image` on the same
+    /// bytes. If the direct hash ever diverged from the validated one,
+    /// this test fails at the equality assertion.
+    #[test]
+    fn content_hash_matches_crate_hash() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let signed = SignedImage::sign(image(), &key).expect("sign");
+        let hash = signed.content_hash().expect("content_hash");
+        assert_eq!(
+            hash,
+            crate::content_hash(&signed.image).expect("crate hash")
+        );
+        assert_eq!(
+            hash,
+            crate::encode::hash_image(&signed.image).expect("hash_image")
+        );
+    }
+
+    /// The hash value is stable across an envelope round trip: parsing the
+    /// serialised envelope and hashing again must give the same hash
+    /// (INF-SIG-01 -- the direct hash is the image's content hash, not a
+    /// per-call artefact).
+    #[test]
+    fn content_hash_is_stable_across_envelope_round_trip() {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let signed = SignedImage::sign(image(), &key).expect("sign");
+        let parsed = SignedImage::from_bytes(&signed.to_bytes()).expect("parse");
+        assert_eq!(
+            signed.content_hash().expect("hash"),
+            parsed.content_hash().expect("hash")
+        );
     }
 }

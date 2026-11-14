@@ -349,6 +349,111 @@ fn a_secret_field_never_merges_cleanly_even_when_both_sides_agree() {
     assert_eq!(conflicts[0].field, "s");
 }
 
+fn root_field_names(module: &InfinityModule) -> Vec<String> {
+    let root = module.root().expect("root");
+    let Inode::Table { fields } = module.get(root).expect("root node") else {
+        panic!("root is not a table");
+    };
+    fields.iter().map(|(name, _)| name.clone()).collect()
+}
+
+/// A root table whose `s` field is a table holding a secret `tok` and a plain
+/// int `v`, plus a plain int field `n`.
+fn secret_table_module(secret: &[u8], v: i64) -> InfinityModule {
+    use active_infinity::SecretBytes;
+
+    let mut module = InfinityModule::new();
+    let tok = module.push(Inode::Secret(SecretBytes::new(secret.to_vec())));
+    let value = module.push(Inode::Int(v));
+    let s = module.push(Inode::Table {
+        fields: vec![("tok".to_string(), tok), ("v".to_string(), value)],
+    });
+    let n = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), s), ("n".to_string(), n)],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+/// INF-MERGE-07: a secret field deleted on one side and kept unchanged on the
+/// other merges cleanly as a deletion. Deleting removes the secret instead of
+/// comparing or preserving it, so the outcome cannot be used to guess a
+/// secret value (`SECURITY.md` I-2); the keeper side is checked against base
+/// by structure with secrets by presence only, never by secret bytes.
+#[test]
+fn a_secret_field_deleted_on_one_side_and_unchanged_on_the_other_merges_as_delete() {
+    use active_infinity::SecretBytes;
+
+    let base = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"hunter2".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    // Left deletes `s`; right keeps it byte-identical.
+    let left = int_fields(&[("n", 1)]);
+    let right = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"hunter2".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+
+    // Mirror image: right deletes `s`, left keeps it.
+    let merged = clean(merge(&base, &right, &left).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+}
+
+/// INF-MERGE-07: a rotated secret still counts as unchanged for the delete
+/// exemption, because secrets compare by presence only (INF-07): the merge
+/// cannot tell the value changed without reading secret bytes, and the
+/// exemption only ever deletes the field, so no secret value is preserved
+/// or revealed on the strength of that answer. The keeper's rotation is
+/// dropped with the field -- the documented consequence of deleting
+/// against a possibly-rotated secret.
+#[test]
+fn a_rotated_secret_counts_as_unchanged_when_the_other_side_deletes() {
+    use active_infinity::SecretBytes;
+
+    let base = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"old-value".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    let left = int_fields(&[("n", 1)]);
+    let right = table(&[
+        (
+            "s",
+            Inode::Secret(SecretBytes::new(b"rotated-value".to_vec())),
+        ),
+        ("n", Inode::Int(1)),
+    ]);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+
+    // The same holds one level down: a rotated secret inside a table field
+    // the keeper otherwise left alone.
+    let base = secret_table_module(b"old-value", 1);
+    let left = int_fields(&[("n", 1)]);
+    let right = secret_table_module(b"rotated-value", 1);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+}
+
+/// INF-MERGE-07 (boundary): the exemption only fires when the keeper is
+/// unchanged from base. Here the keeper changes the plain value next to the
+/// secret, so the deletion is a real delete-vs-modify and still conflicts.
+#[test]
+fn a_secret_field_deleted_on_one_side_and_changed_on_the_other_still_conflicts() {
+    let base = secret_table_module(b"a", 1);
+    let left = int_fields(&[("n", 1)]);
+    let right = secret_table_module(b"a", 2);
+    let conflicts = conflicts(merge(&base, &left, &right).expect("merge"));
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].field, "s");
+    assert_eq!(conflicts[0].kind, ConflictKind::DeleteModify);
+}
+
 /// The merge bounds its own work: a module past the node ceiling is refused
 /// before any canonical form is computed.
 #[test]

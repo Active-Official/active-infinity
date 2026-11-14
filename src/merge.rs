@@ -20,7 +20,12 @@
 //!   same annotation would otherwise end up with both.)
 //! - **Secret material** is never compared. A field whose subtree reaches a
 //!   secret conflicts even when both sides are byte-identical, so the outcome
-//!   says nothing about whether two secrets match (`SECURITY.md` I-2).
+//!   says nothing about whether two secrets match (`SECURITY.md` I-2). The
+//!   one exception is a deletion: a field one side deleted and the other
+//!   kept unchanged from base merges cleanly as a deletion (INF-MERGE-07),
+//!   because deleting removes the secret instead of comparing or preserving
+//!   it, and "unchanged" is judged by structure with secrets by presence
+//!   only, never by secret bytes.
 //!
 //! Bindings, provenance and extensions are base-aware: a component changed on
 //! one side only is taken, and a component changed differently on both sides is
@@ -607,7 +612,10 @@ impl Ctx<'_> {
         // (`SECURITY.md` I-2), so a field that holds a secret on either side is
         // a conflict even when the two subtrees are byte-identical: the
         // `Conflict` then says nothing about whether the secrets match. Only a
-        // field that both sides deleted is still a clean deletion.
+        // field that both sides deleted is still a clean deletion -- and,
+        // since INF-MERGE-07, a field one side deleted while the other kept
+        // it unchanged from base (judged by structure, secrets by presence
+        // only): deleting removes the secret instead of comparing it.
         if l.is_some() || r.is_some() {
             let left_secret = match l {
                 Some(id) => self.has_secret(self.left, id)?,
@@ -618,6 +626,41 @@ impl Ctx<'_> {
                 None => false,
             };
             if left_secret || right_secret {
+                // INF-MERGE-07: one side deleted the field and the other
+                // kept it unchanged from base -- that deletion merges
+                // cleanly. Deleting removes the secret instead of
+                // comparing or preserving it, so the outcome cannot be
+                // used to guess a secret value (`SECURITY.md` I-2), and
+                // `unchanged_from_base` compares structure with secrets
+                // by presence only, never by secret bytes. A rotated
+                // secret therefore counts as unchanged: the merge cannot
+                // tell the value changed without reading secret bytes,
+                // and the rotation is dropped with the field. When the
+                // keeper did change the field, the conflict stands, now
+                // typed as the delete-vs-modify it is.
+                if let Some(base_id) = b {
+                    let keeper = match (l, r) {
+                        (None, Some(id)) => Some((self.right, id)),
+                        (Some(id), None) => Some((self.left, id)),
+                        _ => None,
+                    };
+                    if let Some((keeper_module, keeper_id)) = keeper {
+                        match self.unchanged_from_base(base_id, keeper_module, keeper_id) {
+                            Ok(true) => return Ok(Decision::Delete),
+                            Ok(false) => {
+                                return Ok(Decision::Conflict(ConflictKind::DeleteModify));
+                            }
+                            // INF-MERGE-06: the budget died while proving
+                            // the keeper unchanged. The conflict the guard
+                            // already established stands instead of
+                            // erroring; any other error still propagates.
+                            Err(Error::Limit { .. }) => {
+                                return Ok(Decision::Conflict(ConflictKind::DeleteModify));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
                 return Ok(Decision::Conflict(ConflictKind::ModifyModify));
             }
         }
@@ -767,6 +810,32 @@ impl Ctx<'_> {
         let encoded = encode(&fragment)?;
         self.charge_bytes(encoded.len())?;
         Ok(encoded)
+    }
+
+    /// Whether a kept subtree is unchanged from its base, comparing
+    /// secrets by presence only (INF-MERGE-07).
+    ///
+    /// Both cones are compared as canonical fragments through
+    /// [`InfinityModule::try_structurally_eq`], whose `node_eq`
+    /// treats two secret nodes as equal regardless of their bytes
+    /// (INF-07), so this answers "unchanged" without ever reading
+    /// secret material: a rotated secret counts as unchanged, while
+    /// a `Secret` on one side versus a `SecretRef` (or a plain value)
+    /// on the other still counts as changed. Any fragment that cannot
+    /// be prepared fails closed to "changed". The fragment node
+    /// counts are charged to the merge work budget, like `image()`.
+    fn unchanged_from_base(
+        &self,
+        base_id: NodeId,
+        keeper_module: &InfinityModule,
+        keeper_id: NodeId,
+    ) -> Result<bool> {
+        let base_fragment = subtree_fragment(self.base, base_id)?;
+        let keeper_fragment = subtree_fragment(keeper_module, keeper_id)?;
+        self.charge(base_fragment.node_count() + keeper_fragment.node_count())?;
+        Ok(base_fragment
+            .try_structurally_eq(&keeper_fragment)
+            .unwrap_or(false))
     }
 
     /// Whether a subtree reaches secret material, charging every node visited.

@@ -51,10 +51,10 @@
 //! }
 //!
 //! message Provenance {
-//!   string producer = 1;
+//!   string producer = 1;     // omitted when absent (INF-PROTOBUF-02)
 //!   uint64 timestamp_ms = 2;
-//!   string model = 3;
-//!   string tool = 4;
+//!   string model = 3;        // omitted when absent (INF-PROTOBUF-02)
+//!   string tool = 4;         // omitted when absent (INF-PROTOBUF-02)
 //!   bytes parent = 5;        // omitted when absent (32 bytes when present)
 //!   repeated Entry entries = 6;
 //!   message Entry {
@@ -111,8 +111,9 @@
 //!   structs parse it, and so does every conformant reader);
 //! - scalar fields are emitted even when they equal the proto3 default, so the
 //!   encoding is injective for the projected tree;
-//! - absent optional messages (`root`, `provenance`) and empty repeated fields
-//!   are omitted;
+//! - absent optional messages (`root`, `provenance`), absent optional
+//!   provenance strings (`producer`, `model`, `tool`, INF-PROTOBUF-02) and
+//!   empty repeated fields are omitted;
 //! - varints are minimal, `sint64` uses zig-zag, `double` is little-endian
 //!   IEEE-754, and every length prefix is exact;
 //! - the projection is built from the *canonical* module (the decode of its own
@@ -857,22 +858,31 @@ fn encode_provenance(
     work: &mut usize,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    string(
-        &mut body,
-        1,
-        &redacted_value_within(prov.producer.as_deref().unwrap_or(""), secrets, budget)?,
-    );
+    // INF-PROTOBUF-02: the three optional strings are omitted when `None`
+    // and emitted when `Some`, even when empty. `unwrap_or("")` made `None`
+    // and `Some("")` project to identical bytes, which falsified the
+    // documented injectivity claim. (`producer: Some("")` never reaches
+    // here -- the canonical encoder refuses it -- but `None` still emitted
+    // an empty field 1, which the validator's own comment says the encoder
+    // must not emit, so all three fields get the same treatment.)
+    if let Some(producer) = prov.producer.as_deref() {
+        string(
+            &mut body,
+            1,
+            &redacted_value_within(producer, secrets, budget)?,
+        );
+    }
     uint(&mut body, 2, prov.timestamp_ms);
-    string(
-        &mut body,
-        3,
-        &redacted_value_within(prov.model.as_deref().unwrap_or(""), secrets, budget)?,
-    );
-    string(
-        &mut body,
-        4,
-        &redacted_value_within(prov.tool.as_deref().unwrap_or(""), secrets, budget)?,
-    );
+    if let Some(model) = prov.model.as_deref() {
+        string(
+            &mut body,
+            3,
+            &redacted_value_within(model, secrets, budget)?,
+        );
+    }
+    if let Some(tool) = prov.tool.as_deref() {
+        string(&mut body, 4, &redacted_value_within(tool, secrets, budget)?);
+    }
     if let Some(parent) = &prov.parent {
         bytes(&mut body, 5, parent);
     }

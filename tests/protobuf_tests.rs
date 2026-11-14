@@ -175,6 +175,10 @@ struct PModule {
     root: Option<PValue>,
     bindings: Vec<PBinding>,
     producer: Option<String>,
+    // INF-PROTOBUF-02: the provenance model (field 3) and tool (field 4),
+    // present exactly when the module carries them.
+    model: Option<String>,
+    tool: Option<String>,
     provenance_entries: Vec<(String, PValue)>,
     annotations: Vec<PAnnotation>,
     extensions: Vec<(u64, Vec<u8>)>,
@@ -384,6 +388,8 @@ fn decode_module(bytes: &[u8]) -> PModule {
         root: None,
         bindings: Vec::new(),
         producer: None,
+        model: None,
+        tool: None,
         provenance_entries: Vec::new(),
         annotations: Vec::new(),
         extensions: Vec::new(),
@@ -433,9 +439,13 @@ fn decode_module(bytes: &[u8]) -> PModule {
                             assert_eq!(prov_wire, 0);
                             prov.varint();
                         }
-                        3 | 4 => {
+                        3 => {
                             assert_eq!(prov_wire, 2);
-                            prov.string();
+                            module.model = Some(prov.string());
+                        }
+                        4 => {
+                            assert_eq!(prov_wire, 2);
+                            module.tool = Some(prov.string());
                         }
                         5 => {
                             assert_eq!(prov_wire, 2);
@@ -656,6 +666,10 @@ fn projection_round_trips_through_an_independent_reader() {
 
     assert_eq!(decoded.extensions, vec![(9u64, b"extension".to_vec())]);
     assert_eq!(decoded.producer.as_deref(), Some("test"));
+    // INF-PROTOBUF-02: the fixture carries model None and tool
+    // Some("cargo test") -- presence, not just value, is asserted.
+    assert_eq!(decoded.model, None);
+    assert_eq!(decoded.tool.as_deref(), Some("cargo test"));
     assert_eq!(
         decoded.provenance_entries,
         vec![
@@ -1126,4 +1140,70 @@ fn annotation_subjects_carry_resolvable_dotted_paths() {
         Some(enabled),
         "the constraint expr path must resolve to its expr"
     );
+}
+
+/// INF-PROTOBUF-02: provenance `None` vs `Some("")` must not project to
+/// identical bytes -- the optional strings were emitted as `unwrap_or("")`,
+/// which falsified the documented injectivity claim. `None` omits the
+/// field; `Some`, even when empty, emits it.
+#[test]
+fn provenance_none_and_empty_string_project_differently() {
+    fn module_with(
+        producer: Option<&str>,
+        model: Option<&str>,
+        tool: Option<&str>,
+    ) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(1));
+        module.set_root(Some(root));
+        module.set_provenance(Some(Provenance {
+            producer: producer.map(str::to_owned),
+            timestamp_ms: 1_700_000_000_000,
+            model: model.map(str::to_owned),
+            tool: tool.map(str::to_owned),
+            parent: None,
+            entries: Vec::new(),
+        }));
+        module
+    }
+
+    // model: None omits field 3, Some("") emits an empty field 3.
+    let none_bytes = to_protobuf(&module_with(Some("p"), None, Some("t"))).expect("project");
+    let empty_bytes = to_protobuf(&module_with(Some("p"), Some(""), Some("t"))).expect("project");
+    assert_ne!(
+        none_bytes, empty_bytes,
+        "model None vs Some(\"\") must project differently"
+    );
+    assert_eq!(decode_module(&none_bytes).model, None);
+    assert_eq!(decode_module(&empty_bytes).model.as_deref(), Some(""));
+
+    // tool: None omits field 4, Some("") emits an empty field 4.
+    let none_bytes = to_protobuf(&module_with(Some("p"), Some("m"), None)).expect("project");
+    let empty_bytes = to_protobuf(&module_with(Some("p"), Some("m"), Some(""))).expect("project");
+    assert_ne!(
+        none_bytes, empty_bytes,
+        "tool None vs Some(\"\") must project differently"
+    );
+    assert_eq!(decode_module(&none_bytes).tool, None);
+    assert_eq!(decode_module(&empty_bytes).tool.as_deref(), Some(""));
+
+    // producer: None omits field 1. `Some("")` never reaches the
+    // projection -- the canonical encoder refuses an empty producer -- so
+    // the refusal itself is asserted, with its exact message.
+    let none_bytes = to_protobuf(&module_with(None, Some("m"), Some("t"))).expect("project");
+    assert_eq!(decode_module(&none_bytes).producer, None);
+    let err = to_protobuf(&module_with(Some(""), Some("m"), Some("t")))
+        .expect_err("producer Some(\"\") is refused upstream");
+    assert!(
+        format!("{err:?}").contains("empty provenance producer"),
+        "the refusal must name the empty producer: {err:?}"
+    );
+
+    // A non-empty value still round-trips for all three fields.
+    let decoded = decode_module(
+        &to_protobuf(&module_with(Some("p"), Some("m"), Some("t"))).expect("project"),
+    );
+    assert_eq!(decoded.producer.as_deref(), Some("p"));
+    assert_eq!(decoded.model.as_deref(), Some("m"));
+    assert_eq!(decoded.tool.as_deref(), Some("t"));
 }

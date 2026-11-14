@@ -18,10 +18,12 @@
 //! only: it does not prove canonicality (only the header's canonical flag
 //! is compared) and it cannot check a companion schema.
 //!
-//! The `Display` of a rejection says which check disagreed, which is useful to
-//! an operator and is an oracle to anyone else: a service that verifies
-//! attacker-supplied sidecars must answer with one fixed response and must not
-//! forward [`std::fmt::Display`]. The JSON parser accepts only the fields this
+//! A verification rejection carries one fixed message, `the proof does not
+//! verify`, whatever check failed: the distinguishing messages the checks
+//! produce internally are never forwarded, because they would be an oracle to
+//! anyone verifying attacker-supplied sidecars. (Parse and issue rejections
+//! still name their fault; they describe the sidecar or image itself, not a
+//! verification comparison.) The JSON parser accepts only the fields this
 //! version defines, so a future or smuggled key cannot ride along on a sidecar
 //! that verifies.
 
@@ -118,11 +120,13 @@ impl Proof {
 
     /// Verify a proof that may carry a schema hash.
     ///
-    /// Every image or schema fault is reported as `infinity/proof`, the
-    /// sidecar's code; a resource ceiling is passed through.
+    /// Every image or schema fault is reported as the single generic
+    /// `Error::Proof("the proof does not verify")` -- the sidecar's code,
+    /// with one fixed message, so a verifier cannot learn which check
+    /// failed; a resource ceiling is passed through.
     pub fn verify_with_schema(&self, image: &[u8], schema: Option<&[u8]>) -> Result<()> {
         self.check(image, schema).map_err(|error| match error {
-            Error::Limit { .. } | Error::Proof(_) => error,
+            Error::Limit { .. } => error,
             _ => Error::Proof("the proof does not verify"),
         })
     }
@@ -148,11 +152,12 @@ impl Proof {
     /// [`Proof::verify`] proves canonicality. It also cannot check a
     /// companion schema: a proof that carries a `schema_hash` is refused
     /// here and must go through [`Proof::verify_with_schema`]. A header
-    /// mismatch is reported as `infinity/proof`, like the full check.
+    /// mismatch is reported as the single generic
+    /// `Error::Proof("the proof does not verify")`, like the full check.
     pub fn verify_header(&self, image: &[u8]) -> Result<()> {
         self.verify_header_checked(image)
             .map_err(|error| match error {
-                Error::Limit { .. } | Error::Proof(_) => error,
+                Error::Limit { .. } => error,
                 _ => Error::Proof("the proof does not verify"),
             })
     }

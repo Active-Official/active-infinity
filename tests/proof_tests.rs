@@ -202,7 +202,13 @@ fn a_sidecar_that_denies_canonical_form_is_refused() {
         .verify(&image)
         .expect_err("a false canonical flag must not verify");
     assert_eq!(error.code(), "infinity/proof");
-    assert!(error.to_string().contains("canonical"), "{error}");
+    // INF-PROOF-02: the fault no longer names itself -- every verification
+    // failure carries the one generic message.
+    assert_eq!(
+        error.to_string(),
+        "proof sidecar rejected: the proof does not verify",
+        "{error}"
+    );
 }
 
 /// A sidecar is a fixed set of scalar fields; a megabyte of JSON is hostile and
@@ -246,7 +252,13 @@ fn the_header_path_refuses_a_tampered_image_and_a_wrong_sidecar() {
     tampered[image.len() / 2] ^= 0x01;
     let error = proof.verify_header(&tampered).expect_err("tampered image");
     assert_eq!(error.code(), "infinity/proof");
-    assert!(error.to_string().contains("content hash"), "{error}");
+    // INF-PROOF-02: the fault no longer names itself -- every verification
+    // failure carries the one generic message.
+    assert_eq!(
+        error.to_string(),
+        "proof sidecar rejected: the proof does not verify",
+        "{error}"
+    );
 
     let truncated = &image[..100];
     assert!(proof.verify_header(truncated).is_err());
@@ -323,7 +335,13 @@ fn the_header_path_refuses_a_schema_carrying_proof() {
         .verify_header(&image)
         .expect_err("schema-carrying proof");
     assert_eq!(error.code(), "infinity/proof");
-    assert!(error.to_string().contains("schema hash"), "{error}");
+    // INF-PROOF-02: the fault no longer names itself -- every verification
+    // failure carries the one generic message.
+    assert_eq!(
+        error.to_string(),
+        "proof sidecar rejected: the proof does not verify",
+        "{error}"
+    );
     // Control: the full path still verifies it with the schema supplied.
     proof
         .verify_with_schema(&image, Some(&schema))
@@ -377,8 +395,11 @@ fn the_header_path_refuses_an_image_without_the_canonical_flag() {
         .verify_header(&unflagged)
         .expect_err("an unflagged image must not pass header triage");
     assert_eq!(error.code(), "infinity/proof");
-    assert!(
-        error.to_string().contains("not marked canonical"),
+    // INF-PROOF-02: the fault no longer names itself -- every verification
+    // failure carries the one generic message.
+    assert_eq!(
+        error.to_string(),
+        "proof sidecar rejected: the proof does not verify",
         "{error}"
     );
     // Control: the full check refuses it too (it is not canonical).
@@ -436,4 +457,148 @@ fn ten_mib_image() -> Vec<u8> {
     });
     module.set_root(Some(blob));
     encode(&module).expect("encode 10 MiB image")
+}
+
+/// INF-PROOF-02: the one fixed verification failure message. Every fault
+/// below must produce exactly this `Display`, so a verifier cannot learn
+/// which check failed.
+const GENERIC_PROOF_FAILURE: &str = "proof sidecar rejected: the proof does not verify";
+
+fn assert_generic_proof_failure(error: &Error) {
+    assert_eq!(error.code(), "infinity/proof", "{error:?}");
+    assert_eq!(error.to_string(), GENERIC_PROOF_FAILURE, "{error}");
+}
+
+/// INF-PROOF-02: `verify_with_schema` used to forward the distinguishing
+/// messages from `check()` ("content hash differs" vs "metadata differs"
+/// vs "schema hash differs" ...), an oracle for anyone verifying
+/// attacker-supplied sidecars. Every fault now collapses to the one
+/// generic message; a valid proof still verifies.
+#[test]
+fn verify_with_schema_collapses_every_fault_to_one_generic_message() {
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+
+    let mut wrong_hash = proof.clone();
+    wrong_hash.content_hash[0] ^= 0x01;
+    assert_generic_proof_failure(
+        &wrong_hash
+            .verify_with_schema(&image, None)
+            .expect_err("wrong hash"),
+    );
+
+    let mut wrong_size = proof.clone();
+    wrong_size.size += 1;
+    assert_generic_proof_failure(
+        &wrong_size
+            .verify_with_schema(&image, None)
+            .expect_err("wrong size"),
+    );
+
+    // A tampered image fails canonical validation before the comparison;
+    // that fault is generic too.
+    let mut tampered = image.clone();
+    tampered[image.len() / 2] ^= 0x01;
+    assert_generic_proof_failure(&proof.verify(&tampered).expect_err("tampered image"));
+
+    // A sidecar that denies canonical form.
+    let mut noncanon = proof.clone();
+    noncanon.canonical = false;
+    assert_generic_proof_failure(
+        &noncanon
+            .verify_with_schema(&image, None)
+            .expect_err("non-canonical sidecar"),
+    );
+
+    // Schema faults: a different-but-valid schema (wrong hash), a missing
+    // companion schema, and a schema supplied to a proof that carries none.
+    let image2 = instance(8080);
+    let schema = Schema::from_fields(&[("port", TypeSpec::Int)], false)
+        .expect("schema")
+        .to_bytes()
+        .expect("schema bytes");
+    let proof_s = Proof::issue_with_schema(&image2, Some(&schema)).expect("issue schema");
+    let other_schema = Schema::from_fields(&[("port", TypeSpec::String)], false)
+        .expect("other schema")
+        .to_bytes()
+        .expect("other schema bytes");
+    assert_generic_proof_failure(
+        &proof_s
+            .verify_with_schema(&image2, Some(&other_schema))
+            .expect_err("wrong schema hash"),
+    );
+    assert_generic_proof_failure(
+        &proof_s
+            .verify_with_schema(&image2, None)
+            .expect_err("missing schema"),
+    );
+    let plain = Proof::issue(&image2).expect("plain");
+    assert_generic_proof_failure(
+        &plain
+            .verify_with_schema(&image2, Some(&schema))
+            .expect_err("unexpected schema"),
+    );
+
+    // Control: the valid proof still verifies, with and without its schema.
+    proof.verify(&image).expect("valid proof");
+    proof_s
+        .verify_with_schema(&image2, Some(&schema))
+        .expect("valid proof with schema");
+}
+
+/// INF-PROOF-02: the header triage path had the same oracle as the full
+/// check -- it forwarded "content hash differs" / "metadata differs" /
+/// "the proof carries a schema hash" / "the image is not marked
+/// canonical". Every header fault now collapses to the one generic
+/// message, exactly like the full check; over-ceiling claims still pass
+/// the `infinity/limit` through (see
+/// `the_header_path_refuses_claims_over_the_default_limits`).
+#[test]
+fn verify_header_collapses_every_fault_to_one_generic_message() {
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+
+    let mut tampered = image.clone();
+    tampered[image.len() / 2] ^= 0x01;
+    assert_generic_proof_failure(&proof.verify_header(&tampered).expect_err("tampered image"));
+
+    let mutations: [fn(&mut Proof); 8] = [
+        |p| p.content_hash[0] ^= 0x01,
+        |p| p.size += 1,
+        |p| p.nodes += 1,
+        |p| p.edges += 1,
+        |p| p.secrets += 1,
+        |p| p.major += 1,
+        |p| p.minor += 1,
+        |p| p.dialect_hash = p.dialect_hash.wrapping_add(1),
+    ];
+    for mutate in mutations {
+        let mut wrong = proof.clone();
+        mutate(&mut wrong);
+        assert_generic_proof_failure(&wrong.verify_header(&image).expect_err("wrong sidecar"));
+    }
+
+    // A schema-carrying proof and a non-canonical sidecar are refused with
+    // the same message, not with the reason.
+    let image2 = instance(8080);
+    let schema = Schema::from_fields(&[("port", TypeSpec::Int)], false)
+        .expect("schema")
+        .to_bytes()
+        .expect("schema bytes");
+    let proof_s = Proof::issue_with_schema(&image2, Some(&schema)).expect("issue");
+    assert_generic_proof_failure(
+        &proof_s
+            .verify_header(&image2)
+            .expect_err("schema-carrying proof"),
+    );
+    let mut noncanon = proof.clone();
+    noncanon.canonical = false;
+    assert_generic_proof_failure(
+        &noncanon
+            .verify_header(&image)
+            .expect_err("non-canonical sidecar"),
+    );
+
+    // Control: the valid proof still passes header triage.
+    proof.verify_header(&image).expect("valid proof");
 }

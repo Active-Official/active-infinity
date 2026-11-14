@@ -37,8 +37,18 @@
 //!     Constraint constraint = 3;
 //!     bool ai_immutable = 4;
 //!   }
+//!   string subject_path = 5; // dotted path of the subject, when it is
+//!                            // resolvable from the root or a binding
+//!                            // ("" is the module root); omitted when the
+//!                            // subject has no such path, so a consumer can
+//!                            // tell "the root" from "unresolvable here"
 //! }
-//! message Constraint { string source = 1; uint32 expr = 2; }
+//! message Constraint {
+//!   string source = 1;
+//!   uint32 expr = 2;         // node id
+//!   string expr_path = 3;    // dotted path of the expr, same rules as
+//!                            // Annotation.subject_path
+//! }
 //!
 //! message Provenance {
 //!   string producer = 1;
@@ -118,7 +128,8 @@ use crate::interop::{
     first_entry_per_key, project_node_with, redact_within, redacted_value_within, secret_bytes,
     secret_table, Projected,
 };
-use crate::ir::{AnnotationKind, InfinityModule, ProvValue};
+use crate::ir::{AnnotationKind, InfinityModule, Inode, NodeId, ProvValue};
+use crate::merge::escape_field;
 use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
@@ -414,12 +425,32 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// points there instead of repeating it. An `Env` default travels here
 /// as `Env.default` (field 2, additive per spec §4.2), omitted when the
 /// `Env` has no default.
+///
+/// Annotation subjects and constraint expressions are node ids in the
+/// canonical AINF numbering, which a protobuf-only consumer cannot
+/// resolve -- so each annotation also carries the subject's dotted path
+/// (`Annotation.subject_path`, field 5) and each constraint the expr's
+/// path (`Constraint.expr_path`, field 3), both additive (INF-PROTOBUF-01).
+/// A path walks `Table` / `SchemaTable` fields from the module root, or
+/// names a binding in one segment, using the `merge.rs` escaping, so a
+/// non-empty path resolves through [`crate::interop::resolve_path`]; the
+/// root itself is the empty path, naming the `Module` message's root value
+/// directly (`resolve_path` has no spelling for the root). A subject with
+/// no such path -- reachable only through
+/// an array element, a `Ref` or another wrapper, or only as an annotation
+/// subject -- carries no path field: omission means "unresolvable from
+/// this projection", distinct from the empty path. Path segments are
+/// redacted like the projected record keys, so a path never leaks secret
+/// material a field name happens to contain.
 pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     let image = encode(module)?;
     let hash = hash_image(&image)?;
     let canonical = crate::decode::decode(&image)?;
     let module = &canonical;
     let secrets = secret_table(module);
+    // Dotted paths for annotation subjects and constraint exprs
+    // (INF-PROTOBUF-01), resolved over the canonical module.
+    let paths = node_paths(module, &secrets);
     // The extension check is byte-level, so it compares against the raw secret
     // bytes, not their lossy text form.
     let raw_secrets = secret_bytes(module);
@@ -511,7 +542,7 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         message(
             &mut out,
             6,
-            &encode_annotation(annotation, &secrets, &mut redaction, &mut work)?,
+            &encode_annotation(annotation, &paths, &secrets, &mut redaction, &mut work)?,
             &mut work,
         )?;
         check_size(&out)?;
@@ -645,8 +676,143 @@ fn carries_secret(payload: &[u8], secrets: &[Vec<u8>], work: &mut usize) -> Resu
     Ok(false)
 }
 
+// ---------------------------------------------------------------------------
+// annotation paths (INF-PROTOBUF-01)
+// ---------------------------------------------------------------------------
+
+/// Dotted paths for annotation subjects and constraint expressions.
+///
+/// A path is built from two tables over the *canonical* module: `parents`
+/// records, for each node reached by a named edge, its parent and the
+/// redacted, escaped field name on that edge; `roots` records the spelling
+/// of a path root -- `""` for the module root, the redacted, escaped
+/// binding name for a binding target. A node with neither a parent nor a
+/// root label has no dotted path (it is reachable only through an array
+/// element, a `Ref` or another wrapper, or only as an annotation subject),
+/// and its annotation carries no path field.
+struct NodePaths {
+    parents: Vec<Option<(NodeId, String)>>,
+    roots: Vec<Option<String>>,
+}
+
+/// Build the [`NodePaths`] tables for `module`.
+///
+/// The walk follows `Table` / `SchemaTable` fields only -- the edges a
+/// dotted path can spell, and exactly the edges
+/// [`crate::interop::resolve_path`] follows, so every emitted non-empty
+/// path resolves there (the empty path is the root, which `resolve_path`
+/// has no spelling for). Root paths win over binding spellings: the root
+/// subtree
+/// is walked first, and a binding is only a path root for a node the root
+/// does not reach. A shared (DAG) node keeps the first path found; the
+/// walk order is the module's stored order, so the result is deterministic
+/// over the canonical bytes.
+///
+/// Path segments are redacted with a fresh
+/// [`crate::interop::PROJECTION_REDACTION_BUDGET`] -- not the projection's
+/// shared redaction budget -- so path work can never starve the value
+/// projection's redaction, and a spent path budget only omits paths (the
+/// edge is left unparented) instead of refusing a projection that would
+/// otherwise succeed.
+fn node_paths(module: &InfinityModule, secrets: &[String]) -> NodePaths {
+    let count = module.node_count();
+    let mut paths = NodePaths {
+        parents: vec![None; count],
+        roots: vec![None; count],
+    };
+    let mut redaction = crate::interop::PROJECTION_REDACTION_BUDGET;
+    // Walk one path root's named subtree, parenting every node the walk
+    // reaches first.
+    fn walk_from(
+        module: &InfinityModule,
+        paths: &mut NodePaths,
+        start: NodeId,
+        secrets: &[String],
+        redaction: &mut usize,
+    ) {
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            let Some(node) = module.get(id) else {
+                continue;
+            };
+            let fields = match node {
+                Inode::Table { fields } | Inode::SchemaTable { fields, .. } => fields,
+                _ => continue,
+            };
+            for (name, child) in fields.iter().rev() {
+                let at = child.index();
+                if at >= paths.parents.len()
+                    || paths.parents[at].is_some()
+                    || paths.roots[at].is_some()
+                {
+                    continue;
+                }
+                let Ok(redacted) = redact_within(name, secrets, redaction) else {
+                    continue;
+                };
+                paths.parents[at] = Some((id, escape_field(&redacted)));
+                stack.push(*child);
+            }
+        }
+    }
+    if let Some(root) = module.root() {
+        if root.index() < count {
+            paths.roots[root.index()] = Some(String::new());
+            walk_from(module, &mut paths, root, secrets, &mut redaction);
+        }
+    }
+    for (name, id) in module.bindings() {
+        let at = id.index();
+        if at >= count || paths.parents[at].is_some() || paths.roots[at].is_some() {
+            continue;
+        }
+        let Ok(redacted) = redact_within(name, secrets, &mut redaction) else {
+            continue;
+        };
+        paths.roots[at] = Some(escape_field(&redacted));
+        walk_from(module, &mut paths, *id, secrets, &mut redaction);
+    }
+    paths
+}
+
+/// The dotted path of `id`, or `None` when it has none.
+///
+/// The walk climbs `parents` to a path root and joins the segments. The
+/// climb is bounded by the node count: the canonical module is acyclic, so
+/// the bound only guards against a caller-built cycle reaching this
+/// function.
+fn node_path(paths: &NodePaths, id: NodeId) -> Option<String> {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut current = id;
+    let mut base = None;
+    for _ in 0..=paths.parents.len() {
+        let at = current.index();
+        if let Some(label) = paths.roots.get(at).and_then(Option::as_ref) {
+            base = Some(label.clone());
+            break;
+        }
+        match paths.parents.get(at).and_then(Option::as_ref) {
+            Some((parent, segment)) => {
+                segments.push(segment);
+                current = *parent;
+            }
+            None => return None,
+        }
+    }
+    let base = base?;
+    segments.reverse();
+    if base.is_empty() {
+        Some(segments.join("."))
+    } else if segments.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{base}.{}", segments.join(".")))
+    }
+}
+
 fn encode_annotation(
     annotation: &crate::ir::Annotation,
+    paths: &NodePaths,
     secrets: &[String],
     budget: &mut usize,
     work: &mut usize,
@@ -665,9 +831,21 @@ fn encode_annotation(
                 &redacted_value_within(source, secrets, budget)?,
             );
             uint(&mut constraint, 2, expr.index() as u64);
+            // Additive field 3 (INF-PROTOBUF-01): the expr's dotted path,
+            // omitted when the expr has none. Emitted after `expr` so the
+            // fields stay in ascending order.
+            if let Some(path) = node_path(paths, *expr) {
+                string(&mut constraint, 3, &path);
+            }
             message(&mut body, 3, &constraint, work)?;
         }
         AnnotationKind::AiImmutable(flag) => boolean(&mut body, 4, *flag),
+    }
+    // Additive field 5 (INF-PROTOBUF-01): the subject's dotted path, omitted
+    // when the subject has none. Emitted after the kind, so the fields stay
+    // in ascending order; the empty path is the module root.
+    if let Some(path) = node_path(paths, annotation.node) {
+        string(&mut body, 5, &path);
     }
     Ok(body)
 }

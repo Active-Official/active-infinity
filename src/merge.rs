@@ -1719,7 +1719,11 @@ impl ConflictSet {
 }
 
 /// Escape a field name so a dotted path is unambiguous.
-fn escape_field(name: &str) -> String {
+///
+/// Shared with `protobuf.rs`: annotation `subject_path` / `expr_path`
+/// spellings use this same escaping, so they resolve through
+/// `interop::resolve_path` (INF-PROTOBUF-01).
+pub(crate) fn escape_field(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for (index, character) in name.chars().enumerate() {
         match character {

@@ -8,12 +8,12 @@
 
 #[cfg(feature = "json")]
 use active_infinity::interop::to_redacted_json;
-use active_infinity::interop::{intents, SECRET_MARKER};
+use active_infinity::interop::{intents, resolve_path, SECRET_MARKER};
 #[cfg(feature = "json")]
 use active_infinity::ir::InterpPart;
 use active_infinity::ir::{hash_hex, AnnotationKind, ProvEntry, ProvValue, Provenance};
 use active_infinity::{
-    encode, hash_image, to_protobuf, InfinityModule, Inode, SecretBytes, UnitTag,
+    encode, hash_image, to_protobuf, InfinityModule, Inode, NodeId, SecretBytes, UnitTag,
 };
 
 // ---------------------------------------------------------------------------
@@ -161,6 +161,11 @@ struct PAnnotation {
     kind: String,
     text: String,
     flag: bool,
+    // INF-PROTOBUF-01: the subject's dotted path (field 5), present exactly
+    // when the subject is resolvable from the root or a binding; and the
+    // constraint expr's path (field 3 of the Constraint message).
+    subject_path: Option<String>,
+    expr_path: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -316,6 +321,8 @@ fn decode_annotation(bytes: &[u8]) -> PAnnotation {
         kind: String::new(),
         text: String::new(),
         flag: false,
+        subject_path: None,
+        expr_path: None,
     };
     let mut previous = 1u32;
     while !cursor.done() {
@@ -337,6 +344,19 @@ fn decode_annotation(bytes: &[u8]) -> PAnnotation {
                 let (expr_field, expr_wire) = inner.key();
                 assert_eq!((expr_field, expr_wire), (2, 0));
                 let expr = inner.varint();
+                // Additive field 3 (INF-PROTOBUF-01): the expr's dotted path.
+                let mut expr_previous = 2u32;
+                while !inner.done() {
+                    let (field, wire) = inner.key();
+                    ascending(&mut expr_previous, field);
+                    match field {
+                        3 => {
+                            assert_eq!(wire, 2);
+                            annotation.expr_path = Some(inner.string());
+                        }
+                        other => panic!("unknown Constraint field {other}"),
+                    }
+                }
                 assert!(inner.done());
                 annotation.text = format!("{}#{}", annotation.text, expr);
             }
@@ -344,6 +364,11 @@ fn decode_annotation(bytes: &[u8]) -> PAnnotation {
                 assert_eq!(wire, 0);
                 annotation.kind = "ai-immutable".into();
                 annotation.flag = cursor.varint() != 0;
+            }
+            // Additive field 5 (INF-PROTOBUF-01): the subject's dotted path.
+            5 => {
+                assert_eq!(wire, 2);
+                annotation.subject_path = Some(cursor.string());
             }
             other => panic!("unknown Annotation field {other}"),
         }
@@ -622,6 +647,12 @@ fn projection_round_trips_through_an_independent_reader() {
     assert!(decoded.annotations.iter().any(|annotation| {
         annotation.kind == "intent" && annotation.text == "projection fixture"
     }));
+    // INF-PROTOBUF-01: both fixture annotations sit on the root, whose path
+    // is the empty string -- present, not omitted.
+    assert!(decoded
+        .annotations
+        .iter()
+        .all(|annotation| { annotation.subject_path.as_deref() == Some("") }));
 
     assert_eq!(decoded.extensions, vec![(9u64, b"extension".to_vec())]);
     assert_eq!(decoded.producer.as_deref(), Some("test"));
@@ -1003,5 +1034,96 @@ fn env_with_secret_default_redacts_in_protobuf() {
             default: Some(Box::new(PValue::Text(SECRET_MARKER.to_string()))),
         }),
         "a secret default must project as the marker"
+    );
+}
+
+/// INF-PROTOBUF-01: annotation subjects and constraint exprs carry dotted
+/// paths a protobuf-only consumer can resolve -- the bare node id alone
+/// names nothing outside the AINF image.
+#[test]
+fn annotation_subjects_carry_resolvable_dotted_paths() {
+    let mut module = InfinityModule::new();
+    let port = module.push(Inode::Int(8080));
+    let enabled = module.push(Inode::Bool(true));
+    let server = module.push(Inode::Table {
+        fields: vec![("port".into(), port), ("enabled".into(), enabled)],
+    });
+    // A field name containing a literal dot: the path must escape it, so the
+    // spelling still resolves through `resolve_path`.
+    let dotted = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("server".into(), server), ("a.b".into(), dotted)],
+    });
+    module.set_root(Some(root));
+    // A node reachable only through a binding.
+    let cfg = module.push(Inode::Int(2));
+    module.bind("cfg", cfg);
+    // A node reachable from nothing but its own annotation.
+    let stray = module.push(Inode::Int(7));
+
+    module.annotate(port, AnnotationKind::AiImmutable(true));
+    module.annotate(server, AnnotationKind::Intent("the server table".into()));
+    module.annotate(
+        server,
+        AnnotationKind::Constraint {
+            source: "port > 0".into(),
+            expr: enabled,
+        },
+    );
+    module.annotate(root, AnnotationKind::AiImmutable(false));
+    module.annotate(dotted, AnnotationKind::Intent("dotted field".into()));
+    module.annotate(cfg, AnnotationKind::Intent("bound only".into()));
+    module.annotate(stray, AnnotationKind::Intent("stray".into()));
+
+    let bytes = to_protobuf(&module).expect("project");
+    let decoded = decode_module(&bytes);
+    assert_eq!(decoded.annotations.len(), 7);
+
+    // Each decoded annotation is correlated back to the node it was
+    // attached to by its kind and text/flag, and its path must be the
+    // dotted path of that node. A non-empty path must resolve to that node
+    // through the codebase's own path resolver; the empty path is the
+    // module root itself, which `resolve_path` has no spelling for.
+    let check = |kind: &str, text: &str, flag: bool, node: NodeId, path: Option<&str>| {
+        let annotation = decoded
+            .annotations
+            .iter()
+            .find(|annotation| {
+                annotation.kind == kind && annotation.text == text && annotation.flag == flag
+            })
+            .unwrap_or_else(|| panic!("missing annotation {kind} {text}"));
+        assert_eq!(
+            annotation.subject_path.as_deref(),
+            path,
+            "subject_path for {kind} {text}"
+        );
+        if let Some(path) = path {
+            if !path.is_empty() {
+                assert_eq!(
+                    resolve_path(&module, path),
+                    Some(node),
+                    "path {path} must resolve to its subject"
+                );
+            }
+        }
+    };
+    check("ai-immutable", "", true, port, Some("server.port"));
+    check("intent", "the server table", false, server, Some("server"));
+    check("ai-immutable", "", false, root, Some(""));
+    check("intent", "dotted field", false, dotted, Some("a\\.b"));
+    check("intent", "bound only", false, cfg, Some("cfg"));
+    check("intent", "stray", false, stray, None);
+
+    let constraint = decoded
+        .annotations
+        .iter()
+        .find(|annotation| annotation.kind == "constraint")
+        .expect("constraint annotation");
+    assert_eq!(constraint.subject_path.as_deref(), Some("server"));
+    assert_eq!(constraint.expr_path.as_deref(), Some("server.enabled"));
+    assert_eq!(
+        resolve_path(&module, "server.enabled"),
+        Some(enabled),
+        "the constraint expr path must resolve to its expr"
     );
 }

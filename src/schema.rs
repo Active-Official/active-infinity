@@ -164,7 +164,7 @@ impl Schema {
                     let inode = instance
                         .get(id)
                         .ok_or(Error::Schema("instance field points outside the module"))?;
-                    if !matches_type(&spec.typ, instance, inode) {
+                    if !matches_type(&spec.typ, instance, id, inode) {
                         return Err(Error::Schema("instance field has the wrong type"));
                     }
                     self.check_constraints(spec, instance, id, inode)?;
@@ -175,7 +175,7 @@ impl Schema {
                         .module
                         .get(default)
                         .ok_or(Error::Schema("schema default points outside the module"))?;
-                    if !matches_type(&spec.typ, &self.module, node) {
+                    if !matches_type(&spec.typ, &self.module, default, node) {
                         return Err(Error::Schema("schema default has the wrong type"));
                     }
                     // A default is what a consumer reads for a missing field, so
@@ -342,7 +342,7 @@ fn length_bound(module: &InfinityModule, id: NodeId) -> Result<u64> {
 /// `SchemaTable`, an `Env` or a `ContentAddressed` node is a program fragment,
 /// not a value, and accepting one would let a "typed" instance resolve into
 /// something the schema never described.
-fn matches_type(typ: &TypeSpec, module: &InfinityModule, node: &Inode) -> bool {
+fn matches_type(typ: &TypeSpec, module: &InfinityModule, id: NodeId, node: &Inode) -> bool {
     match typ {
         TypeSpec::Null => matches!(node, Inode::Null),
         TypeSpec::Bool => matches!(node, Inode::Bool(_)),
@@ -373,7 +373,7 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, node: &Inode) -> bool {
         // `Ident` or `SecretRef` is program plane and must not pass because its
         // parent is a table (F-05).
         TypeSpec::Table { closed } => {
-            !closed && matches!(node, Inode::Table { .. }) && is_value_subtree(module, node)
+            !closed && matches!(node, Inode::Table { .. }) && is_value_subtree(module, id)
         }
         TypeSpec::Enum(values) => match node {
             Inode::Str(value) => values.iter().any(|candidate| candidate == value),
@@ -383,7 +383,7 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, node: &Inode) -> bool {
         TypeSpec::Secret => matches!(node, Inode::Secret(_)),
         // `Any` still means a value: it does not open the program plane, and
         // that has to hold for the whole cone, not only this node (F-05).
-        TypeSpec::Any => is_value_subtree(module, node),
+        TypeSpec::Any => is_value_subtree(module, id),
     }
 }
 
@@ -394,30 +394,36 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, node: &Inode) -> bool {
 /// interpolation) in a child. The walk is iterative and budgeted: a hostile
 /// graph (a cycle cannot survive validation, but `validate_instance` also
 /// accepts a hand-built module) is refused rather than walked forever (F-05).
-fn is_value_subtree(module: &InfinityModule, root: &Inode) -> bool {
+///
+/// A shared child is visited once (INF-SCHEMA-01): without the `visited` set
+/// every parent reference re-charged the same node against the budget, so a
+/// valid deduplicated value -- a table with 100 fields pointing at one `Str`
+/// -- exhausted it and was refused. The set is scoped to this one walk,
+/// exactly like `merge.rs` `has_secret`'s `seen` set is scoped to one call;
+/// it is never shared across validations. The budget stays: it bounds the
+/// walk itself, and the two guards serve different purposes (the set dedupes
+/// sharing, the budget caps total work).
+fn is_value_subtree(module: &InfinityModule, root: NodeId) -> bool {
     let mut budget = module.node_count().saturating_mul(2).saturating_add(64);
-    let mut stack: Vec<&Inode> = vec![root];
-    while let Some(node) = stack.pop() {
+    let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut stack: Vec<NodeId> = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
         match budget.checked_sub(1) {
             Some(left) => budget = left,
             None => return false,
         }
+        let Some(node) = module.get(id) else {
+            return false;
+        };
         match node {
             Inode::Array { elements } => {
-                for item in elements {
-                    let Some(child) = module.get(*item) else {
-                        return false;
-                    };
-                    stack.push(child);
-                }
+                stack.extend(elements.iter().copied());
             }
             Inode::Table { fields } => {
-                for (_, value) in fields {
-                    let Some(child) = module.get(*value) else {
-                        return false;
-                    };
-                    stack.push(child);
-                }
+                stack.extend(fields.iter().map(|(_, value)| *value));
             }
             other if is_value_node(module, other) => {}
             _ => return false,

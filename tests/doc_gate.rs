@@ -168,11 +168,14 @@ fn security_spec_lists_every_invariant() {
     }
 }
 
-/// R2-INF-CANON-01 re-review finding #3: the "Secret ordering digest"
-/// row must name the premise the verifier claim rests on -- the content
-/// hash is already a verifier only for a caller who already holds the
-/// image -- and the conditional comparison oracle (a mutating surface
-/// that returns a hash must be treated as an oracle export).
+/// R2-INF-CANON-01 re-review finding #3 / rework 3 finding #6: the
+/// "Secret ordering digest" row must name the premise the verifier claim
+/// rests on -- the content hash is already a verifier only for a caller
+/// who already holds the image -- and the corrected mutating-surface
+/// claim: no in-crate service exists, and any embedder that returns a
+/// hash for a secret-bearing mutation is an oracle export (the crate
+/// ships the mutating primitives -- `InfinityModule::annotate` +
+/// `encode`/`content_hash_hex`/`proof` -- only a service is absent).
 #[test]
 fn security_spec_names_the_secret_ordering_premise() {
     let spec = fs::read_to_string(repo_path("docs/spec/security.md")).expect("security spec");
@@ -181,8 +184,32 @@ fn security_spec_names_the_secret_ordering_premise() {
         "security spec must name the caller-must-already-hold-the-image premise for the secret ordering digest"
     );
     assert!(
-        spec.contains("must be treated as an oracle export"),
-        "security spec must state that a mutating surface returning a hash is an oracle export"
+        spec.contains("No in-crate service"),
+        "security spec must state that no in-crate service exists (rework 3 #6)"
+    );
+    assert!(
+        spec.contains("is an oracle export"),
+        "security spec must state that an embedder returning a hash for a secret-bearing mutation is an oracle export"
+    );
+}
+
+/// R2-INF-CANON-01 rework 3 finding #4: the layout spec must document
+/// the annotation key work budget -- the second refusal kind in the
+/// ordering pass, not just `MAX_ANNOTATION_KEY_BYTES`.
+#[test]
+fn layout_spec_documents_the_annotation_key_work_budget() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains("MAX_KEY_WORK_BYTES"),
+        "layout spec must name the MAX_KEY_WORK_BYTES constant"
+    );
+    assert!(
+        spec.contains("annotation key work"),
+        "layout spec must name the annotation key work budget kind"
+    );
+    assert!(
+        spec.contains("Aborted render attempts are charged up to the 1 MiB render budget"),
+        "layout spec must state that aborted render attempts are charged to the work budget"
     );
 }
 

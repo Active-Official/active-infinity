@@ -471,6 +471,13 @@ canonical image reproduces it byte for byte:
    Blake3 digest of the same content past it (INF-10); one key is kept per
    distinct subject and all of them together are capped at
    `MAX_ANNOTATION_KEY_BYTES` (64 MiB), refused with `infinity/limit` past it.
+   One ordering pass also has a cumulative work budget of 64 MiB
+   (`MAX_KEY_WORK_BYTES`), refused with `infinity/limit`
+   ("annotation key work") past it. Aborted render attempts are charged up to the 1 MiB render budget
+   each, and every subtree node walked and every secret/payload byte
+   hashed is charged as well; successful renders are not charged to
+   the work budget, because their bytes are kept keys, already capped
+   by `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4).
    Subjects whose primary keys are equal are ordered by a framed tie-break
    key: the same render with length prefixes, which carries each secret's
    Blake3 digest at its position (R2-INF-CANON-01) -- the primary key folds
@@ -756,6 +763,16 @@ default decoder refuses (INF-09). Canonicalization may add up to one
 node per interpolated locator part (promotion, §2 step 2); an image produced
 from a module at the node ceiling can therefore exceed it, which the validator
 reports as its node/edge ceiling error.
+
+The annotation ordering pass has its own fixed per-pass work budget
+(`MAX_KEY_WORK_BYTES`, 64 MiB, refused with `infinity/limit` under the
+kind "annotation key work"): it bounds the aborted render attempts
+(charged up to the 1 MiB render budget each) and the subtree and secret
+hashing one pass does (rework 3 finding #4). It is not derived from
+`Limits` -- `encode` takes `EncodeOpts`, not `Limits`, and `prepare()`
+uses `Limits::default()` -- so raising `Limits` does not raise it, and
+a module refused under this kind is refused even though its strings
+and total bytes are inside `Limits`.
 
 ---
 

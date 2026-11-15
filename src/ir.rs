@@ -76,8 +76,8 @@ impl fmt::Display for NodeId {
 /// merely the content hash/receipt exports `H(target) < H(guess)`,
 /// which recovers the 256-bit digest by bisection in ~256 probes --
 /// after which the digest is an offline verifier for a low-entropy
-/// secret. No such mutating surface exists in this crate; any future
-/// one that returns a hash must be treated as an oracle export. The
+/// secret. No in-crate service exists; any embedder that returns a
+/// hash for a secret-bearing mutation is an oracle export. The
 /// same premise covers the timing channel (`String::cmp` over hex
 /// digests leaks prefix length). Do not treat canonical ordering as
 /// secret-independent, and do not weaken canonicality to fix it.

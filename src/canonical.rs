@@ -1550,11 +1550,20 @@ pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 /// N tied subjects sharing one large secret (or one large subtree) made
 /// every subject re-hash the shared bytes -- N x shared bytes of Blake3
 /// -- while charging only the ~72-byte framed key each. This budget
-/// charges every rendered byte, every subtree node walked, and every
-/// secret/payload byte hashed, and fails closed with `infinity/limit`
-/// ("annotation key work") when a pass spends more than 64 MiB of it --
-/// the same scale as `MAX_REDACTION_SCAN_BYTES` and
-/// `MAX_ANNOTATION_KEY_BYTES`.
+/// charges every subtree node walked and every secret/payload byte
+/// hashed, plus each ABORTED render attempt up to the 1 MiB render
+/// budget -- and fails closed with `infinity/limit` ("annotation key
+/// work") when a pass spends more than 64 MiB of it -- the same scale
+/// as `MAX_REDACTION_SCAN_BYTES` and `MAX_ANNOTATION_KEY_BYTES`.
+/// Successful renders are NOT charged here: their bytes are kept keys,
+/// already capped by `MAX_ANNOTATION_KEY_BYTES`, so charging them again
+/// would double-bill them; and an aborted attempt is charged only up
+/// to the render budget, because the single giant push that trips the
+/// budget is never copied into the buffer (rework 3 finding #4). The
+/// budget is a fixed per-pass constant, not derived from `Limits`:
+/// `encode` takes `EncodeOpts`, not `Limits`, and `prepare()` uses
+/// `Limits::default()`, so no caller-supplied limit reaches this pass
+/// -- a derivation would only re-pick the constant.
 pub(crate) const MAX_KEY_WORK_BYTES: usize = 64 << 20;
 
 /// Shared state for one annotation-ordering pass (`canonical_order`).
@@ -1788,10 +1797,12 @@ enum RenderAction<'a> {
 }
 
 // Test-only count of framed secret-digest hashes performed by the exact
-// key render, per thread: each `#[test]` runs on its own thread, so a
-// thread-local count stays exact while the rest of the lib test suite
-// runs in parallel in the same process. The counter is compiled out
-// entirely outside `cfg(test)` (R2-INF-CANON-01 review finding #1).
+// key render AND by the subtree digest, per thread: each `#[test]` runs
+// on its own thread, so a thread-local count stays exact while the rest
+// of the lib test suite runs in parallel in the same process. The
+// counter is compiled out entirely outside `cfg(test)` (R2-INF-CANON-01
+// review finding #1; rework 3 finding #5: the digest path hashes
+// secrets too, so it must be counted here as well).
 // (A plain comment, not rustdoc: rustdoc does not document macro
 // invocations, and a /// here warns unused_doc_comments.)
 #[cfg(test)]
@@ -1813,6 +1824,32 @@ fn note_secret_digest_hash() {
     SECRET_DIGEST_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
+// Test-only count of annotations EXAMINED by `annotation_signature`
+// per call, per thread (same pattern as `SECRET_DIGEST_HASH_CALLS`):
+// the pre-fix function filters the ENTIRE annotation list once per
+// distinct tied subject, so N subjects x N annotations is N^2
+// examinations; the fix indexes annotations by node once per pass,
+// so each call examines only its own subject's annotations
+// (R2-INF-CANON-01 rework 3 finding #2).
+#[cfg(test)]
+thread_local! {
+    static ANNOTATION_SIGNATURE_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `ANNOTATION_SIGNATURE_SCANS`.
+#[cfg(test)]
+fn annotation_signature_scans() -> usize {
+    ANNOTATION_SIGNATURE_SCANS.with(|calls| calls.get())
+}
+
+/// Test-only increment of `ANNOTATION_SIGNATURE_SCANS`: one call per
+/// annotation examined while building one subject's signature.
+#[cfg(test)]
+fn note_annotation_signature_scan() {
+    ANNOTATION_SIGNATURE_SCANS.with(|calls| calls.set(calls.get() + 1));
+}
+
 /// Render a subject's content key exactly, or report that it runs past
 /// `budget` bytes.
 ///
@@ -1828,9 +1865,15 @@ fn note_secret_digest_hash() {
 /// `render_key_prefix` and `KeyWork`): each distinct secret node is
 /// hashed at most once per pass, and the total hashing is O(distinct
 /// secret bytes) per pass (R2-INF-CANON-01 review finding #1, re-review
-/// finding #1). The rendered bytes of every attempt -- including an
-/// aborted one -- are charged to the pass work budget (`KeyWork`), so
-/// N tied subjects cannot multiply one render's work N times.
+/// finding #1). Only ABORTED attempts are charged to the pass work
+/// budget (`KeyWork`): a successful render's bytes are already counted
+/// by `MAX_ANNOTATION_KEY_BYTES` as a kept key, so charging them again
+/// would double-bill them -- and an aborted attempt is charged only up
+/// to the render budget, because the single giant push that trips the
+/// budget is never copied into the buffer (rework 3 finding #4). N tied
+/// subjects still cannot multiply one render's work N times: each
+/// aborted attempt costs up to one budget of real work, and the pass
+/// budget trips past 64 MiB of it.
 fn render_key_exact(
     nodes: &[crate::ir::Inode],
     id: NodeId,
@@ -1855,9 +1898,13 @@ fn render_key_exact(
     stack.push(RenderAction::Visit(id));
     while let Some(action) = stack.pop() {
         if stack.len() > MAX_RENDER_STACK {
-            return Err(Error::Encode(
-                "annotation key render exceeded the work limit",
-            ));
+            // Rework 3 finding #7b (LOW): a work limit is reported as
+            // `infinity/limit`, like every other ceiling in this path
+            // -- not `Error::Encode`, which has no stable code.
+            return Err(Error::Limit {
+                kind: "annotation key render stack",
+                limit: MAX_RENDER_STACK as u64,
+            });
         }
         match action {
             RenderAction::Visit(node_id) => {
@@ -1874,12 +1921,22 @@ fn render_key_exact(
         if sink.over {
             // An aborted attempt still did the work: charge the bytes it
             // rendered before the budget tripped (R2-INF-CANON-01
-            // re-review #1).
-            work.charge(sink.total)?;
+            // re-review #1) -- but only up to the budget. `sink.total`
+            // counts the whole final push that tripped it, including a
+            // single giant string that was never copied into the buffer;
+            // charging past the budget billed bytes never processed and
+            // refused legal modules (rework 3 finding #4: 15 tied
+            // subjects sharing one 2 MiB string). Real work per aborted
+            // attempt is at most ~budget (the buffer holds at most
+            // `budget` copied bytes, and every visited node emits at
+            // least one byte).
+            work.charge(sink.total.min(budget))?;
             return Ok(None);
         }
     }
-    work.charge(sink.total)?;
+    // A successful render is NOT charged to the work budget: its bytes
+    // are a kept key, already counted by `MAX_ANNOTATION_KEY_BYTES`
+    // (rework 3 finding #4, option (b)).
     Ok(Some(sink.buf))
 }
 
@@ -2272,9 +2329,9 @@ struct DigestFrame {
 }
 
 impl DigestFrame {
-    fn new(id: NodeId, node: &crate::ir::Inode, framed: bool) -> Self {
+    fn new(id: NodeId, node: &crate::ir::Inode, framed: bool, work: &mut KeyWork) -> Self {
         let mut hasher = blake3::Hasher::new();
-        digest_own(&mut hasher, node, framed);
+        digest_own(&mut hasher, id, node, framed, work);
         Self {
             id,
             hasher,
@@ -2350,13 +2407,17 @@ fn digest_payload_bytes(node: &crate::ir::Inode) -> usize {
 /// addressing); two with equal renders have equal digests.
 ///
 /// The walk is iterative (an explicit stack of frames holding a
-/// running hasher each) and memoised by node id in the pass cache
-/// (`KeyWork::subtree_digests`), so a shared subtree is hashed once
-/// per ordering pass: a doubling DAG costs O(subtree nodes + payload
-/// bytes), never O(render bytes). Each node the walk hashes is charged
-/// to the pass work budget (one unit per node plus its payload bytes,
-/// see `digest_payload_bytes`), so N tied subjects sharing one subtree
-/// cannot multiply the walk N times (R2-INF-CANON-01 re-review #1).
+/// running hasher each) and memoised by node id within the walk (the
+/// local `memo`), with each walk's root shared in the pass cache
+/// (`KeyWork::subtree_digests`): a shared subtree is hashed once per
+/// walk, so a doubling DAG costs O(subtree nodes + payload bytes) per
+/// walk, never O(render bytes). Across walks a shared subtree may be
+/// re-walked -- only walk roots are shared pass-wide (rework 3
+/// finding #7a), so the pass memo stays small -- but each re-walk is
+/// charged to the pass work budget (one unit per node plus its payload
+/// bytes, see `digest_payload_bytes`), so N tied subjects sharing one
+/// subtree cannot multiply the walk N times without tripping the budget
+/// (R2-INF-CANON-01 re-review #1).
 fn subtree_digest(
     nodes: &[crate::ir::Inode],
     root: NodeId,
@@ -2384,7 +2445,7 @@ fn subtree_digest(
     // this set a cyclic graph would push frames forever.
     let mut in_progress: HashSet<NodeId> = HashSet::new();
     in_progress.insert(root);
-    let mut stack = vec![DigestFrame::new(root, root_node, framed)];
+    let mut stack = vec![DigestFrame::new(root, root_node, framed, work)];
     while !stack.is_empty() {
         // Short borrows only: the frame is never held across a push or
         // a pop of the stack itself.
@@ -2431,7 +2492,7 @@ fn subtree_digest(
             // Charge the walk: one unit per node plus its payload bytes
             // (R2-INF-CANON-01 re-review #1).
             work.charge(1 + digest_payload_bytes(node))?;
-            stack.push(DigestFrame::new(child, node, framed));
+            stack.push(DigestFrame::new(child, node, framed, work));
             continue;
         }
         let frame = stack
@@ -2440,11 +2501,18 @@ fn subtree_digest(
         let digest = *frame.hasher.finalize().as_bytes();
         in_progress.remove(&frame.id);
         memo.insert(frame.id, digest);
-        // Share the completed digest with the whole ordering pass.
-        work.subtree_digests.insert((frame.id, framed), digest);
         if let Some(parent) = stack.last_mut() {
             parent.hasher.update(&digest);
         } else {
+            // Rework 3 finding #7a (LOW): only the walk's ROOT is
+            // shared with the pass memo. Sharing every popped frame
+            // held one entry per node per mode -- the largest transient
+            // in this path, outside `max_working_bytes` -- while the
+            // local `memo` already covers descendants within a walk.
+            // A later walk re-walks a shared subtree instead of
+            // reusing it, but the work counter charges every re-walk,
+            // so the re-walking is still bounded.
+            work.subtree_digests.insert((frame.id, framed), digest);
             return Ok(digest);
         }
     }
@@ -2485,8 +2553,19 @@ fn digest_bool(hasher: &mut blake3::Hasher, value: bool) {
 /// blob payloads contribute only their length, and no arena id is ever
 /// fed — so equal renders give equal digests, different renders give
 /// different digests (up to a Blake3 collision), and the digest can
-/// stand in for the render as the ordering key.
-fn digest_own(hasher: &mut blake3::Hasher, node: &crate::ir::Inode, framed: bool) {
+/// stand in for the render as the ordering key. A framed secret's digest
+/// comes from the pass memo shared with the exact render
+/// (`KeyWork::secret_digests`), so each distinct secret is hashed once
+/// per pass, not once per path (rework 3 finding #5) — the "once per
+/// pass" claims in `render_key_exact` and `subtree_digest` hold for
+/// both paths.
+fn digest_own(
+    hasher: &mut blake3::Hasher,
+    id: NodeId,
+    node: &crate::ir::Inode,
+    framed: bool,
+    work: &mut KeyWork,
+) {
     use crate::ir::Inode as I;
     match node {
         // One distinct tag byte per variant; the tags are internal to
@@ -2543,7 +2622,27 @@ fn digest_own(hasher: &mut blake3::Hasher, node: &crate::ir::Inode, framed: bool
         I::Secret(secret) => {
             hasher.update(&[0x0a]);
             if framed {
-                hasher.update(blake3::hash(secret.expose()).as_bytes());
+                // Rework 3 finding #5 (LOW): the framed secret digest
+                // is shared with the exact render through the pass
+                // memo (`KeyWork::secret_digests`) -- hashing here
+                // directly let a secret inside both an over-1 MiB
+                // subject (digest path) and an exact key be hashed
+                // twice per pass, and the counter could never observe
+                // it. No charge here: the walk already charged the
+                // secret's payload bytes when this frame was created
+                // (`digest_payload_bytes`), so charging again would
+                // double-bill the same bytes.
+                let digest = match work.secret_digests.get(&id) {
+                    Some(digest) => *digest,
+                    None => {
+                        #[cfg(test)]
+                        note_secret_digest_hash();
+                        let digest = *blake3::hash(secret.expose()).as_bytes();
+                        work.secret_digests.insert(id, digest);
+                        digest
+                    }
+                };
+                hasher.update(&digest);
             } else {
                 digest_str(hasher, "SECRET");
             }
@@ -2785,7 +2884,7 @@ fn content_key_framed(
 fn break_key_ties(
     nodes: &[crate::ir::Inode],
     keys: &[String],
-    annotations: &[Annotation],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
     entries: &mut [(usize, NodeId)],
     total: &mut usize,
     work: &mut KeyWork,
@@ -2822,7 +2921,7 @@ fn break_key_ties(
                 // `Intent("a|i:b")` collide with `Intent("a") + Intent("b")`
                 // and the tie fell back to the arena id (pass 2, #2).
                 key.push('#');
-                for part in annotation_signature(nodes, annotations, entry.1, total, work)? {
+                for part in annotation_signature(nodes, annotation_index, entry.1, total, work)? {
                     key.push_str(&part.len().to_string());
                     key.push(':');
                     key.push_str(&part);
@@ -2848,7 +2947,10 @@ fn break_key_ties(
 
 /// The redacted annotations attached to one root, in a fixed order.
 ///
-/// Two roots that render identically are interchangeable only if everything
+/// The annotations come from the per-pass index built once in
+/// `canonical_order` (rework 3 finding #2): filtering the whole list
+/// here cost O(subjects x annotations) uncharged work. Two roots that
+/// render identically are interchangeable only if everything
 /// stored about them is equal too; the annotations are stored per node, so they
 /// are part of the identity of the root. A constraint's expression is rendered
 /// by content, never by id: the id is remapped by the next encode, and an
@@ -2856,16 +2958,23 @@ fn break_key_ties(
 /// pass (not a fixed point).
 fn annotation_signature(
     nodes: &[crate::ir::Inode],
-    annotations: &[Annotation],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
     id: NodeId,
     total: &mut usize,
     work: &mut KeyWork,
 ) -> Result<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
-    for annotation in annotations
-        .iter()
-        .filter(|annotation| annotation.node == id)
-    {
+    // Rework 3 finding #2 (HIGH): only this subject's own annotations
+    // are examined, via the per-pass index -- the old whole-list filter
+    // cost O(subjects x annotations) per pass, uncharged. A node with
+    // no annotations (e.g. a constraint expression that is itself
+    // unannotated) has an empty signature, as before.
+    let Some(own) = annotation_index.get(&id) else {
+        return Ok(parts);
+    };
+    for annotation in own.iter().copied() {
+        #[cfg(test)]
+        note_annotation_signature_scan();
         let part = match &annotation.kind {
             AnnotationKind::Intent(text) => format!("i:{text}"),
             AnnotationKind::Constraint { source, expr } => {
@@ -2877,7 +2986,14 @@ fn annotation_signature(
                         limit: MAX_ANNOTATION_KEY_BYTES as u64,
                     });
                 }
-                format!("c:{source}:{rendered}")
+                // Rework 3 finding #3 (MEDIUM): the part is
+                // length-prefixed on BOTH attacker-controlled
+                // strings -- the bare `c:{source}:{rendered}` join
+                // let source="" + a Quantity render collide with
+                // source=":q5:65535n1:x" + an Int render (both
+                // `c::q5:65535n1:x:i1:0`), giving two hashes for
+                // one content. Lengths make the split unambiguous.
+                format!("c:{}:{source}:{}:{rendered}", source.len(), rendered.len())
             }
             AnnotationKind::AiImmutable(flag) => format!("m:{flag}"),
         };
@@ -2917,6 +3033,20 @@ fn canonical_order(
     // pass, and the work every key costs is charged once against the
     // pass budget (R2-INF-CANON-01 re-review #1).
     let mut work = KeyWork::new();
+    // Rework 3 finding #2 (HIGH): annotations indexed by subject node
+    // ONCE per ordering pass. `annotation_signature` used to filter the
+    // entire annotation list once per distinct tied subject -- N subjects
+    // x N annotations is N^2 examinations, none of it charged to the
+    // pass work budget (measured: 4k = 128 ms, 32k = 6.79 s, exact N^2).
+    // Building the index costs O(annotations) once; each signature then
+    // reads only its own subject's annotations.
+    let mut annotation_index: HashMap<NodeId, Vec<&Annotation>> = HashMap::new();
+    for annotation in annotations {
+        annotation_index
+            .entry(annotation.node)
+            .or_default()
+            .push(annotation);
+    }
     let mut keys: Vec<String> = Vec::new();
     let mut index: HashMap<NodeId, usize> = HashMap::new();
     let mut total = 0usize;
@@ -2941,7 +3071,7 @@ fn canonical_order(
     break_key_ties(
         nodes,
         &keys,
-        annotations,
+        &annotation_index,
         &mut subjects,
         &mut total,
         &mut work,
@@ -2961,7 +3091,14 @@ fn canonical_order(
         })
         .collect::<Result<Vec<_>>>()?;
     exprs.sort_by(|a, b| keys[a.0].cmp(&keys[b.0]).then_with(|| a.1.cmp(&b.1)));
-    break_key_ties(nodes, &keys, annotations, &mut exprs, &mut total, &mut work)?;
+    break_key_ties(
+        nodes,
+        &keys,
+        &annotation_index,
+        &mut exprs,
+        &mut total,
+        &mut work,
+    )?;
     roots.extend(exprs.into_iter().map(|(_, id)| id));
 
     let mut order = Vec::with_capacity(nodes.len());
@@ -3168,8 +3305,8 @@ mod redaction_cost_tests {
 #[cfg(test)]
 mod framed_secret_digest_memo_tests {
     use super::{
-        canonical_order, content_key, content_key_framed, render_key_exact,
-        secret_digest_hash_calls, Error, KeyWork,
+        annotation_signature_scans, canonical_order, content_key, content_key_framed,
+        render_key_exact, secret_digest_hash_calls, subtree_digest, Error, KeyWork,
     };
     use crate::ir::{AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes};
     use crate::unit::UnitTag;
@@ -3259,13 +3396,18 @@ mod framed_secret_digest_memo_tests {
 
     /// 40 distinct Array subjects sharing ONE 2 MiB string node, all
     /// annotated identically. Every subject's exact render runs past the
-    /// 1 MiB key budget, so each render attempt costs ~2 MiB of work
-    /// before aborting -- 40 subjects cost ~80 MiB, past the 64 MiB
-    /// per-pass work budget. Pre-fix there is no work counter, so the
-    /// order derives (the exploit shape: N subjects x shared bytes);
-    /// post-fix the pass fails closed with `infinity/limit`
-    /// ("annotation key work") instead of hashing N times
-    /// (R2-INF-CANON-01 re-review #1).
+    /// 1 MiB key budget, so each render attempt is charged up to the
+    /// 1 MiB budget before aborting, and the digest walk re-walks (and
+    /// re-hashes) the shared 2 MiB string once per subject per mode
+    /// (rework 3 finding #7a: only walk roots are shared pass-wide) --
+    /// about 6 MiB per subject, so 40 subjects cost ~240 MiB, past the
+    /// 64 MiB per-pass work budget. Pre-fix (re-review #1) there was no
+    /// work counter, so the order derived (the exploit shape: N subjects
+    /// x shared bytes); post-fix the pass fails closed with
+    /// `infinity/limit` ("annotation key work") instead of hashing N
+    /// times (R2-INF-CANON-01 re-review #1). The ~6 MiB per subject is
+    /// measured via the pinned boundary test (10 encode, 11 refused):
+    /// 10 x 6 MiB = 60 MiB < 64 MiB <= 11 x 6 MiB = 66 MiB.
     #[test]
     fn many_tied_subjects_sharing_one_large_string_are_refused_by_the_work_budget() {
         let mut module = InfinityModule::new();
@@ -3393,5 +3535,232 @@ mod framed_secret_digest_memo_tests {
             framed_big, framed_small,
             "setup: the framed keys must differ"
         );
+    }
+    /// Rework 3 finding #2 (HIGH): `annotation_signature` filters the
+    /// ENTIRE annotation list once per distinct tied subject, and the
+    /// scan is free -- `KeyWork` never trips. N subjects x one
+    /// annotation each costs N^2 examinations (the reviewer measured
+    /// 4k = 128 ms, 8k = 463 ms, 16k = 1.69 s, 32k = 6.79 s -- exact
+    /// N^2). Pre-fix this test observes 16,000,000 examinations for
+    /// N = 4,000 and fails; post-fix the per-pass index examines only
+    /// each subject's own annotations (4,000), so the bound is 2 x N.
+    #[test]
+    fn annotation_signature_scales_linearly_with_an_annotation_index() {
+        const N: usize = 4_000;
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut subjects = Vec::with_capacity(N);
+        for _ in 0..N {
+            let subject = module.push(Inode::Int(0));
+            module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+            subjects.push(subject);
+        }
+        let before = annotation_signature_scans();
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the order must derive for a valid module");
+        let scans = annotation_signature_scans() - before;
+        assert!(
+            subjects.iter().all(|subject| order.contains(subject)),
+            "setup: every tied subject must be ordered"
+        );
+        assert!(
+            scans <= 2 * N,
+            "R2-INF-CANON-01 rework 3 #2: annotation_signature examined {scans} annotations for {N} subjects x one annotation each; it must be O(N), at most {}",
+            2 * N
+        );
+    }
+
+    /// Rework 3 finding #4 (MEDIUM): the work-budget boundary, pinned
+    /// at its MEASURED post-fix value -- 10 tied subjects sharing one
+    /// 2 MiB string encode, 11 are refused with `infinity/limit`
+    /// ("annotation key work", 64 MiB). Pre-fix the boundary was 14/15
+    /// (reviewer: 14 encode, 16 refused). It moved DOWN, not up: the #4
+    /// charge correction ((b) + cap) on its own would put it at ~30/31,
+    /// but #7a's root-only pass memo re-walks -- and re-hashes -- the
+    /// shared string once per subject per mode (~4 MiB/subject on top of
+    /// the 2 MiB of capped aborted renders, ~6 MiB/subject total), so a
+    /// pass over 11 subjects spends past 64 MiB of real work. The
+    /// reviewer's #4 case (16 subjects, 32 MiB of strings) therefore
+    /// still refuses, and the 14-subject case now refuses too -- see the
+    /// record (section 18) and the coordinator follow-up: resolving
+    /// that tension needs cross-walk sharing (e.g. a bounded pass memo)
+    /// or a larger budget, neither of which this round changes. What
+    /// this test pins is the boundary AS MEASURED and the refusal code
+    /// the spec documents; it must not be weakened silently.
+    #[test]
+    fn annotation_work_budget_boundary_is_pinned() {
+        fn order_for(n: usize) -> Result<Vec<NodeId>, Error> {
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            let big = module.push(Inode::Str("x".repeat(2 << 20)));
+            for _ in 0..n {
+                let subject = module.push(Inode::Array {
+                    elements: vec![big],
+                });
+                module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+            }
+            canonical_order(module.nodes(), &module, module.annotations())
+        }
+        order_for(10).expect(
+            "R2-INF-CANON-01 rework 3 #4: 10 tied subjects sharing one 2 MiB string must encode (measured boundary)",
+        );
+        match order_for(11) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "R2-INF-CANON-01 rework 3 #4: the 11-subject module must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    64 << 20,
+                    "R2-INF-CANON-01 rework 3 #4: the work budget must be 64 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 3 #4: 11 tied subjects sharing one 2 MiB string must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+    }
+
+    /// Rework 3 finding #2 (HIGH): the same linearity bound at N=32k,
+    /// the reviewer's second measurement point (32k = 6.79 s pre-fix,
+    /// exact N^2; 4k = 128 ms). Post-fix the per-pass index examines
+    /// only each subject's own annotation: 32,000 examinations for
+    /// 32,000 subjects, and the order still derives.
+    #[test]
+    fn annotation_signature_scales_linearly_at_32k_subjects() {
+        const N: usize = 32_000;
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut subjects = Vec::with_capacity(N);
+        for _ in 0..N {
+            let subject = module.push(Inode::Int(0));
+            module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+            subjects.push(subject);
+        }
+        let before = annotation_signature_scans();
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the order must derive for a valid module");
+        let scans = annotation_signature_scans() - before;
+        assert!(
+            subjects.iter().all(|subject| order.contains(subject)),
+            "setup: every tied subject must be ordered"
+        );
+        assert!(
+            scans <= 2 * N,
+            "R2-INF-CANON-01 rework 3 #2: annotation_signature examined {scans} annotations for {N} subjects x one annotation each; it must be O(N), at most {}",
+            2 * N
+        );
+    }
+
+    /// Rework 3 finding #5 (LOW): `digest_own` hashes the framed secret
+    /// directly, bypassing `work.secret_digests` and the test counter,
+    /// so a secret inside both an over-1 MiB subject (digest path) and
+    /// an exact key is hashed twice per pass. Shape: A/A' are large
+    /// tied subjects sharing one 2 MiB string but holding different
+    /// secrets S/S' (framed digest path); B/B' are small tied subjects
+    /// holding the SAME secrets S/S' (exact framed render). Two
+    /// distinct secrets, so the pass must hash exactly 2 times:
+    /// pre-fix it hashes 4 (digest path once per large subject +
+    /// render once per small subject) and fails.
+    #[test]
+    fn digest_path_and_exact_render_share_one_secret_hash_per_pass() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let big = module.push(Inode::Str("x".repeat(2 << 20)));
+        let secret_s = module.push(Inode::Secret(SecretBytes::from("secret-S-value-001")));
+        let secret_t = module.push(Inode::Secret(SecretBytes::from("secret-T-value-001")));
+        let build_large = |module: &mut InfinityModule, secret: NodeId| {
+            module.push(Inode::Table {
+                fields: vec![("s".to_string(), big), ("p".to_string(), secret)],
+            })
+        };
+        let build_small = |module: &mut InfinityModule, secret: NodeId| {
+            module.push(Inode::Table {
+                fields: vec![("p".to_string(), secret)],
+            })
+        };
+        let a = build_large(&mut module, secret_s);
+        let a_prime = build_large(&mut module, secret_t);
+        let b = build_small(&mut module, secret_s);
+        let b_prime = build_small(&mut module, secret_t);
+        for subject in [a, a_prime, b, b_prime] {
+            module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+        }
+        let before = secret_digest_hash_calls();
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the order must derive for a valid module");
+        let calls = secret_digest_hash_calls() - before;
+        assert!(
+            [a, a_prime, b, b_prime]
+                .iter()
+                .all(|subject| order.contains(subject)),
+            "setup: all four tied subjects must be ordered"
+        );
+        assert_eq!(
+            calls, 2,
+            "R2-INF-CANON-01 rework 3 #5: the pass hashed a secret {calls} times for 2 distinct secrets; each secret must be hashed once per pass"
+        );
+    }
+
+    /// Rework 3 finding #7a (LOW): `subtree_digests` inserts an entry
+    /// for every popped frame, i.e. per node per mode -- the largest
+    /// transient in this path, outside `max_working_bytes`. A walk
+    /// over an 11-node subtree must leave exactly ONE pass-memo entry
+    /// (its root; the local `memo` already covers descendants):
+    /// pre-fix it leaves 11 and fails.
+    #[test]
+    fn subtree_digest_pass_memo_holds_one_entry_per_walk_root() {
+        let mut nodes: Vec<Inode> = Vec::new();
+        let mut fields = Vec::new();
+        for index in 0..10 {
+            let child = nodes.len() as u32;
+            nodes.push(Inode::Int(index));
+            fields.push((format!("f{index}"), NodeId(child)));
+        }
+        let root = NodeId(nodes.len() as u32);
+        nodes.push(Inode::Table { fields });
+        let mut work = KeyWork::new();
+        let _digest = subtree_digest(&nodes, root, true, &mut work)
+            .expect("the digest must compute for a valid subtree");
+        assert_eq!(
+            work.subtree_digests.len(),
+            1,
+            "R2-INF-CANON-01 rework 3 #7a: one 11-node walk left {} pass-memo entries; only the walk root may be memoised",
+            work.subtree_digests.len()
+        );
+    }
+
+    /// Rework 3 finding #7b (LOW): the render stack valve reports a
+    /// work limit as `Error::Encode` (no stable code) while every other
+    /// ceiling here is `infinity/limit`. A self-cyclic node (defence in
+    /// depth -- `prepare()` rejects cycles first, so this calls the
+    /// render directly) must fail with `Error::Limit`, kind
+    /// "annotation key render stack", limit 65,536 (the valve in
+    /// `render_key_exact`): pre-fix it returns `Error::Encode`.
+    #[test]
+    fn render_stack_valve_reports_a_limit() {
+        let nodes = vec![Inode::Array {
+            elements: vec![NodeId(0)],
+        }];
+        match render_key_exact(&nodes, NodeId(0), true, 1 << 20, &mut KeyWork::new()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key render stack",
+                    "R2-INF-CANON-01 rework 3 #7b: the stack valve must report the render-stack kind"
+                );
+                assert_eq!(
+                    limit, 65_536,
+                    "R2-INF-CANON-01 rework 3 #7b: the stack valve limit must be the 65,536-entry valve"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 3 #7b: the stack valve must fail with infinity/limit; got {other:?}"
+            ),
+        }
     }
 }

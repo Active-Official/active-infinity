@@ -504,3 +504,78 @@ fn p6e_non_tied_secret_subject_keeps_its_primary_key_bytes() {
         "R2-INF-CANON-01 re-review #6(e): a non-tied secret-bearing annotated module changed its primary-key bytes"
     );
 }
+
+/// R2-INF-CANON-01 rework 3 finding #3 (MEDIUM): annotation signature
+/// parts are not injective. `format!("c:{source}:{rendered}")` joins two
+/// attacker-controlled strings with an attacker-controlled separator.
+/// The reviewer's confirmed pair (root Int(0), two annotation-only
+/// Int(0) subjects):
+///   A1 = Constraint{source:"", expr: Quantity{Named("x"), Int(0)}}
+///   A2 = Constraint{source:":q5:65535n1:x", expr: Int(0)}
+/// both parts render as `c::q5:65535n1:x:i1:0`, so the two subjects'
+/// signatures collide, the tie falls back to the arena id, and two push
+/// orders of the same content give two hashes (reviewer: 9ce29fdd... vs
+/// a29f339e...; control with distinct sources: one hash 7e9482e7...).
+/// Both images pass validate_canonical pre-fix (stable fixed points) --
+/// two valid addresses for one content, the R2-INF-CANON-01 bug class,
+/// in the fix itself.
+fn constraint_collision_module(swapped: bool) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let q_value = module.push(Inode::Int(0));
+    let q = module.push(Inode::Quantity {
+        value: q_value,
+        unit: UnitTag::Named("x".to_string()),
+    });
+    let plain = module.push(Inode::Int(0));
+    // Two annotation-only Int(0) subjects; the (subject, annotation)
+    // pairs are the same set in both build orders -- only the arena
+    // order differs.
+    let (first, second) = if swapped {
+        let s2 = module.push(Inode::Int(0));
+        let s1 = module.push(Inode::Int(0));
+        (s1, s2)
+    } else {
+        let s1 = module.push(Inode::Int(0));
+        let s2 = module.push(Inode::Int(0));
+        (s1, s2)
+    };
+    module.annotate(
+        first,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: q,
+        },
+    );
+    module.annotate(
+        second,
+        AnnotationKind::Constraint {
+            source: ":q5:65535n1:x".to_string(),
+            expr: plain,
+        },
+    );
+    module
+}
+
+#[test]
+fn p7_constraint_annotation_parts_are_injective() {
+    let forward = constraint_collision_module(false);
+    let reversed = constraint_collision_module(true);
+    // NOTE: `structurally_eq` is FALSE pre-fix -- it goes through
+    // `prepare()`, whose order-dependent tie-break IS the bug -- and
+    // TRUE post-fix. The encode equality is the primary assertion.
+    let a = assert_fixed_point(&forward, "p7 forward");
+    let b = assert_fixed_point(&reversed, "p7 reversed");
+    println!("p7 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p7 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p7 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 3 #3: two push orders of the same constraint-annotated content encode to different bytes"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 3 #3: the two push orders must be structurally equal once the signature parts are injective"
+    );
+}

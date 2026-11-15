@@ -471,12 +471,23 @@ canonical image reproduces it byte for byte:
    Blake3 digest of the same content past it (INF-10); one key is kept per
    distinct subject and all of them together are capped at
    `MAX_ANNOTATION_KEY_BYTES` (64 MiB), refused with `infinity/limit` past it.
+   Subjects whose primary keys are equal are ordered by a framed tie-break
+   key: the same render with length prefixes, which carries each secret's
+   Blake3 digest at its position (R2-INF-CANON-01) -- the primary key folds
+   every secret to one constant, so without the tie-break two subjects
+   differing only in which secret sits where would fall back to arena
+   order. Past 1 MiB the framed key is the Blake3 digest of the same framed
+   content, so the tie-break stays position-sensitive for large subjects
+   too. The annotation signature (the redacted annotation multiset) is
+   appended to the framed key; only subjects identical in framed render
+   and annotations fall back to arena id, and those are interchangeable.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
    blobs (`(hash, size)`), hashes,
    numbers, annotations, provenance entries, extensions (tag) and edges are
    sorted and deduplicated. Secrets are ordered by node order and not
-   deduplicated.
+   deduplicated; node order itself is canonical, but the framed tie-break
+   in step 3 can order tied subjects by `blake3(secret)` (see step 3).
 5. **Derive edges.** For every node, each child contributes `(child, node)`.
    The resulting table is sorted and deduplicated. It must equal the stored
    edge table exactly (`infinity/edge`).

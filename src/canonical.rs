@@ -19,8 +19,13 @@
 //! 5. deduplicates strings, units, types, blobs, hashes, numbers and edges.
 //!
 //! Secret literals are ordered by node order and never deduplicated: two
-//! identical secrets still occupy two table entries so that table length and
-//! layout cannot become an equality oracle.
+//! identical secrets still occupy two table entries so that table length
+//! cannot by itself become an equality oracle. Node *order* is not
+//! secret-independent, though: the framed tie-break key orders tied
+//! subjects by `blake3(secret)` at the secret's position (R2-INF-CANON-01),
+//! so the permutation of tied subjects can reveal their digest order --
+//! never the bytes, and never more than the content hash (which already
+//! commits to the secret bytes) reveals to a verifier.
 
 // Module-level: item docs for this layer live in docs/spec/layout.md and
 // docs/spec/streaming.md; the crate root keeps deny(missing_docs) for the
@@ -1715,15 +1720,47 @@ enum RenderAction<'a> {
     Seq(&'a crate::ir::Inode, usize),
 }
 
+// Test-only count of framed secret-digest hashes performed by the exact
+// key render, per thread: each `#[test]` runs on its own thread, so a
+// thread-local count stays exact while the rest of the lib test suite
+// runs in parallel in the same process. The counter is compiled out
+// entirely outside `cfg(test)` (R2-INF-CANON-01 review finding #1).
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static SECRET_DIGEST_HASH_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `SECRET_DIGEST_HASH_CALLS`.
+#[cfg(test)]
+fn secret_digest_hash_calls() -> usize {
+    SECRET_DIGEST_HASH_CALLS.with(|calls| calls.get())
+}
+
+/// Test-only increment of `SECRET_DIGEST_HASH_CALLS`: one call per
+/// `blake3::hash` of a secret in the framed render.
+#[cfg(test)]
+fn note_secret_digest_hash() {
+    SECRET_DIGEST_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
 /// Render a subject's content key exactly, or report that it runs past
 /// `budget` bytes.
 ///
 /// Returns `Ok(Some(key))` when the render fits, `Ok(None)` when it
 /// runs past the budget (the caller then takes the digest path), and
 /// `Err` for a dangling reference. The render aborts the moment the
-/// budget is passed, so the attempt costs O(budget) work: every node
-/// emits at least one byte, and a shared subtree is re-walked only
-/// until the budget trips.
+/// budget is passed, so the attempt costs O(budget) work in rendered
+/// bytes: every node emits at least one byte, and a shared subtree is
+/// re-walked only until the budget trips. The *hashing* work is not
+/// bounded by the budget -- a shared secret would be re-hashed once
+/// per occurrence -- so the framed secret digest is memoised per node
+/// id for the duration of one render (see `render_key_prefix`):
+/// each distinct secret node is hashed at most once per render, and
+/// the total hashing is O(distinct secret bytes) (R2-INF-CANON-01
+/// review finding #1).
 fn render_key_exact(
     nodes: &[crate::ir::Inode],
     id: NodeId,
@@ -1740,6 +1777,10 @@ fn render_key_exact(
     const MAX_RENDER_STACK: usize = 65_536;
 
     let mut sink = KeySink::new(budget);
+    // Memoised framed secret digests for this render only: a shared
+    // secret node is hashed once, however often the DAG expansion
+    // visits it (R2-INF-CANON-01 review finding #1).
+    let mut secret_digests: HashMap<NodeId, [u8; 32]> = HashMap::new();
     let mut stack: Vec<RenderAction<'_>> = Vec::new();
     stack.push(RenderAction::Visit(id));
     while let Some(action) = stack.pop() {
@@ -1753,7 +1794,14 @@ fn render_key_exact(
                 let Some(node) = nodes.get(node_id.index()) else {
                     return Err(Error::EncodeDangling(node_id.0));
                 };
-                render_key_prefix(node, framed, &mut sink, &mut stack);
+                render_key_prefix(
+                    node_id,
+                    node,
+                    framed,
+                    &mut sink,
+                    &mut stack,
+                    &mut secret_digests,
+                );
             }
             RenderAction::Comma => sink.push_char(','),
             RenderAction::Seq(node, index) => {
@@ -1772,10 +1820,12 @@ fn render_key_exact(
 /// recursive calls replaced by pushes: children are pushed in reverse
 /// execution order, so the first child is on top.
 fn render_key_prefix<'a>(
+    node_id: NodeId,
     node: &'a crate::ir::Inode,
     framed: bool,
     sink: &mut KeySink,
     stack: &mut Vec<RenderAction<'a>>,
+    secret_digests: &mut HashMap<NodeId, [u8; 32]>,
 ) {
     use crate::ir::Inode as I;
     match node {
@@ -1831,8 +1881,17 @@ fn render_key_prefix<'a>(
         // A digest is order-revealing, not the bytes.
         I::Secret(secret) => {
             if framed {
-                let digest = crate::ir::hash_hex(blake3::hash(secret.expose()).as_bytes());
-                sink.push_text(framed, &format!("S:{digest}"));
+                // Memoised per node id for this render: a shared secret
+                // is hashed once, however often the DAG expansion
+                // visits it. The digest -- never the bytes -- is what
+                // the key carries, exactly as before, so the key is
+                // unchanged (R2-INF-CANON-01 review finding #1).
+                let digest = *secret_digests.entry(node_id).or_insert_with(|| {
+                    #[cfg(test)]
+                    note_secret_digest_hash();
+                    *blake3::hash(secret.expose()).as_bytes()
+                });
+                sink.push_text(framed, &format!("S:{}", crate::ir::hash_hex(&digest)));
             } else {
                 sink.push_text(framed, "SECRET");
             }
@@ -2536,8 +2595,12 @@ fn digest_type_spec(hasher: &mut blake3::Hasher, spec: &crate::ir::TypeSpec) {
     }
 }
 
-/// The primary ordering key. Kept byte-identical to the pre-tie-break form so
-/// existing canonical images keep their bytes.
+/// The primary ordering key. Kept byte-identical to the pre-tie-break form:
+/// images with no tied secret-bearing annotation subject keep their bytes.
+/// A tied secret subject is re-ordered by the framed tie-break key, which
+/// carries each secret's Blake3 digest at its position, so its bytes can
+/// change (see `content_key_framed`); whether that change is a dialect
+/// bump is a pending format decision (R2-INF-CANON-01 review finding #2).
 fn content_key(nodes: &[crate::ir::Inode], id: NodeId) -> Result<String> {
     content_key_with(nodes, id, false)
 }
@@ -2909,5 +2972,58 @@ mod redaction_cost_tests {
         let cost = redaction_cost("", &secrets);
         assert_eq!(cost, secrets.len() * 8);
         assert!(cost <= MAX_REDACTION_SCAN_BYTES);
+    }
+}
+
+#[cfg(test)]
+mod framed_secret_digest_memo_tests {
+    use super::{render_key_exact, secret_digest_hash_calls};
+    use crate::ir::{BinOp, Inode, NodeId, SecretBytes};
+
+    /// A depth-20 doubling DAG over one 64 KiB secret, wrapped in a
+    /// single-element Array: node 0 is the secret, nodes 1..=20 are
+    /// `Binary { Add, lhs: prev, rhs: prev }`, node 21 is the Array
+    /// subject. The framed render expands the shared subtree ~2^20
+    /// times, so it runs past the 1 MiB budget and aborts -- but the
+    /// work it does before aborting is the point (R2-INF-CANON-01
+    /// review finding #1: the framed render hashes the full secret
+    /// once per occurrence, with no memoisation).
+    fn doubling_dag_nodes() -> (Vec<Inode>, NodeId) {
+        let mut nodes = vec![Inode::Secret(SecretBytes::from("s".repeat(64 << 10)))];
+        let mut prev = NodeId(0);
+        for _ in 0..20 {
+            nodes.push(Inode::Binary {
+                op: BinOp::Add,
+                lhs: prev,
+                rhs: prev,
+            });
+            prev = NodeId(nodes.len() as u32 - 1);
+        }
+        nodes.push(Inode::Array {
+            elements: vec![prev],
+        });
+        let subject = NodeId(nodes.len() as u32 - 1);
+        (nodes, subject)
+    }
+
+    /// The framed render must hash each shared secret once per render,
+    /// not once per occurrence: without memoisation the same 64 KiB
+    /// secret is hashed ~13.8k times before the 1 MiB budget trips
+    /// (pre-fix this test observes that count and fails).
+    #[test]
+    fn framed_render_hashes_each_shared_secret_once() {
+        let (nodes, subject) = doubling_dag_nodes();
+        let before = secret_digest_hash_calls();
+        let key = render_key_exact(&nodes, subject, true, 1 << 20)
+            .expect("the render must not error on a valid DAG");
+        let calls = secret_digest_hash_calls() - before;
+        assert!(
+            key.is_none(),
+            "setup: the doubling-DAG render must run past the 1 MiB budget"
+        );
+        assert_eq!(
+            calls, 1,
+            "R2-INF-CANON-01 #1: the framed render hashed the shared secret              {calls} times in one render; it must hash each secret node once"
+        );
     }
 }

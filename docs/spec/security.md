@@ -58,6 +58,7 @@ that would violate one stops and needs an ADR.
 | Cross-version confusion | dialect hash refused before parsing; version fields | `Header::parse` |
 | Secret leakage through `Debug` | hand-written redacting `Debug`; `SecretBytes` has no value-bearing formatting | `ir.rs` |
 | Secret leakage through equality | `SecretBytes::eq` always false; module equality blinds payloads | `ir.rs` |
+| Secret ordering digest | the framed tie-break key carries `blake3(secret)` at its position; it is not published, and the image already commits to the secret bytes, so the content hash is already a verifier -- do not treat canonical ordering as secret-independent | `canonical::content_key_framed`, `canonical::break_key_ties` |
 | Secret leakage through exports | marker replacement; strings equal to a secret redacted; locator promotion at canonicalization | `interop::projection`, `canonical::promote_secret_locators` |
 | Secret leakage through errors | messages carry codes and positions only, never payload bytes | `error.rs` |
 | Misuse of a partial buffer | views constructible only from `Validated`; borrow prevents mutation | `view.rs` |

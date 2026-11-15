@@ -62,6 +62,14 @@ impl fmt::Display for NodeId {
 /// can never be compared for equality (the anti-oracle rule:
 /// [`SecretBytes::eq`] is always false, including for self).
 ///
+/// One level up, the canonical ordering key *does* order tied annotation
+/// subjects by `blake3(secret)` at the secret's position in the framed
+/// tie-break render (`canonical::content_key_framed`, R2-INF-CANON-01):
+/// a digest is order-revealing, not the bytes -- the secret bytes
+/// themselves never enter a key, and the image already commits to them,
+/// so the content hash is already a verifier for anyone holding the
+/// image. Do not treat canonical ordering as secret-independent.
+///
 /// `Clone` is the single sanctioned copy path (INF-08): [`Inode`] and
 /// [`InfinityModule`] derive it, so a secret is copied whenever a module is
 /// cloned, and the codec and the bridge copy it where they must. Each clone

@@ -211,6 +211,36 @@ fn layout_spec_documents_the_annotation_key_work_budget() {
         spec.contains("Aborted render attempts are charged up to the 1 MiB render budget"),
         "layout spec must state that aborted render attempts are charged to the work budget"
     );
+    assert!(
+        spec.contains("80 MiB"),
+        "layout spec must state the 80 MiB work budget (rework 4 #3)"
+    );
+    assert!(
+        spec.contains("subtree-annotation digest"),
+        "layout spec must name the subtree-annotation digest (rework 4 #1)"
+    );
+    assert!(
+        spec.contains("MAX_PASS_DIGEST_MEMO_BYTES"),
+        "layout spec must name the pass digest memo cap (rework 4 #3)"
+    );
+}
+
+/// R2-INF-CANON-01 rework 4 finding #5: the layout spec must state the
+/// final pass-memo sharing rule -- a shared subtree is hashed once per
+/// pass while its digests fit in the pass memo, and a later walk
+/// re-walks the un-memoised nodes past the cap -- not the rework 3
+/// root-only rule it supersedes.
+#[test]
+fn layout_spec_states_the_pass_memo_sharing_rule() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains("shares its nodes with later walks through a pass memo"),
+        "layout spec must state that a subtree digest walk shares its nodes with later walks"
+    );
+    assert!(
+        spec.contains("past the cap a later walk re-walks the un-memoised nodes"),
+        "layout spec must state that a later walk re-walks past the memo cap"
+    );
 }
 
 #[test]

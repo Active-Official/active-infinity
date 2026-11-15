@@ -579,3 +579,146 @@ fn p7_constraint_annotation_parts_are_injective() {
         "R2-INF-CANON-01 rework 3 #3: the two push orders must be structurally equal once the signature parts are injective"
     );
 }
+
+/// R2-INF-CANON-01 review rework 4 finding #1 (HIGH): the tie-break
+/// signature is not closed over the subtree. Subject A = Array[Int(1)]
+/// annotated Intent("same"), its child annotated Intent("aaa"); subject
+/// B = Array[Int(1)] annotated Intent("same"), its child annotated
+/// Intent("bbb"). The two subjects render identically and carry the same
+/// own annotation, so pre-fix the tie falls back to the arena id and the
+/// two build orders encode to two different (both canonical, both
+/// fixed-point) addresses. The duplicate variant adds a second
+/// Intent("same") on A, which canonicalization dedups away, so the stored
+/// annotation set is unchanged -- but pre-fix the duplicate changes the
+/// signature and selects the other image (reviewer: fwd+dup hash == rev
+/// hash).
+fn descendant_annotation_module(swapped: bool, duplicate: bool) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let build = |module: &mut InfinityModule, child_text: &str| {
+        let child = module.push(Inode::Int(1));
+        let subject = module.push(Inode::Array {
+            elements: vec![child],
+        });
+        module.annotate(subject, AnnotationKind::Intent("same".to_string()));
+        module.annotate(child, AnnotationKind::Intent(child_text.to_string()));
+        subject
+    };
+    // Only `a` is needed afterwards (the duplicate variant annotates
+    // it); `b` is built for its side effect on arena order.
+    let a = if swapped {
+        let _ = build(&mut module, "bbb");
+        build(&mut module, "aaa")
+    } else {
+        let a = build(&mut module, "aaa");
+        let _ = build(&mut module, "bbb");
+        a
+    };
+    if duplicate {
+        module.annotate(a, AnnotationKind::Intent("same".to_string()));
+    }
+    module
+}
+
+#[test]
+fn p8_descendant_annotations_break_the_tie() {
+    let forward = descendant_annotation_module(false, false);
+    let reversed = descendant_annotation_module(true, false);
+    // NOTE: no `assert_eq!(forward, reversed)` setup here -- PartialEq
+    // goes through `prepare()`, whose order-dependent tie-break IS the
+    // bug, so the two build orders are unequal pre-fix and equal
+    // post-fix. The encode equality + `structurally_eq` assertions below
+    // are the test (same pattern as p7, which notes this).
+    let a = assert_fixed_point(&forward, "p8 forward");
+    let b = assert_fixed_point(&reversed, "p8 reversed");
+    println!("p8 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p8 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p8 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 4 #1: two build orders of the same descendant-annotated content encode to different bytes"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 4 #1: the two build orders hash differently"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 4 #1: the two build orders must be structurally equal"
+    );
+    // Duplicate variant: a no-op duplicate annotation (deduped away in
+    // storage) must not move the bytes.
+    let dup = descendant_annotation_module(false, true);
+    let c = assert_fixed_point(&dup, "p8 duplicate");
+    assert_eq!(
+        c, a,
+        "R2-INF-CANON-01 rework 4 #1: a duplicate annotation that canonicalization dedups away must not change the bytes"
+    );
+}
+
+/// R2-INF-CANON-01 review rework 4 finding #3 (MEDIUM): a single
+/// maximal-size string with one annotation is unencodable -- the
+/// unframed digest walk alone charges 1 + 64 MiB against the 64 MiB work
+/// budget, plus the 1 MiB aborted-render charge, so the pass refuses a
+/// module whose strings and total bytes are inside `Limits`.
+/// NOTE on the shape: `validate.rs::check_strings` bounds the WHOLE
+/// string heap by `max_string_bytes`, so a max-size string plus any
+/// non-empty annotation text encodes but cannot validate at default
+/// Limits (heap 64 MiB + 9 > 64 MiB) -- a separate pre-existing rule,
+/// not the work budget, and not this finding. The test therefore
+/// asserts `encode()` succeeds for the reviewer's shape (the work
+/// budget no longer refuses it), and asserts the full fixed point for
+/// the same shape with an empty intent, whose heap is exactly at the
+/// maximum (64 MiB + 0) and validates.
+#[test]
+fn p8_max_string_with_one_annotation_encodes() {
+    let build = |intent: &str| {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let big = module.push(Inode::Str(
+            "x".repeat(Limits::default().max_string_bytes as usize),
+        ));
+        let subject = module.push(Inode::Array {
+            elements: vec![big],
+        });
+        module.annotate(subject, AnnotationKind::Intent(intent.to_string()));
+        module
+    };
+    // The reviewer's shape: encode must succeed (pre-fix this refused
+    // with `infinity/limit` "annotation key work", 64 MiB). NOTE: no
+    // `content_hash_hex` on this image -- it validates at default
+    // Limits, and the heap (64 MiB + 9) exceeds them, so even hashing
+    // refuses; only `encode()` itself is asserted here.
+    let image = encode(&build("same-rule"))
+        .expect("R2-INF-CANON-01 rework 4 #3: a max-size string with one annotation must encode");
+    println!("p8 max-string image bytes: {}", image.len());
+    // The same shape with an empty intent: the heap is exactly at the
+    // maximum, so the whole pipeline (validate, decode, re-encode)
+    // must work at the exact maximum too.
+    assert_fixed_point(&build(""), "p8 max-string empty-intent");
+}
+
+/// R2-INF-CANON-01 review rework 4 finding #3 (MEDIUM): two subjects
+/// sharing one 16 MiB string (the reviewer's probe shape) -- pre-fix each
+/// re-walk re-hashes the shared string, so the pass charges ~71 MiB
+/// against the 64 MiB budget and refuses; post-fix the bounded pass memo
+/// shares the string across walks and the module encodes, with a
+/// decode->encode fixed point.
+#[test]
+fn p8_two_subjects_sharing_16mib_string_fixed_point() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let big = module.push(Inode::Str("x".repeat(16 << 20)));
+    for _ in 0..2 {
+        let subject = module.push(Inode::Array {
+            elements: vec![big],
+        });
+        module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+    }
+    let image = assert_fixed_point(&module, "p8 two-16mib");
+    println!("p8 two-16mib hash: {}", content_hash_hex(&image).unwrap());
+}

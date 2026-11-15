@@ -278,8 +278,17 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
         })
         .collect::<Result<Vec<Annotation>>>()?;
 
+    // Rework 4 finding #1a (HIGH): dedup the annotations BEFORE the
+    // order is derived. `canonical_order` reads the list it is given:
+    // a duplicate annotation -- which storage dedups away, so the stored
+    // set is unchanged -- changed the tie-break signature and selected a
+    // different image for the same content. `sorted_annotations` is the
+    // same sort+dedup storage applies below, so ordering by the deduped
+    // set and storing the deduped set agree; the sort is by pre-remap
+    // node id, which is deterministic here.
+    let deduped_annotations = sorted_annotations(redacted_annotations, &HashMap::new());
     // 2. Pre-order numbering from the roots.
-    let order = canonical_order(&canonical_nodes, module, &redacted_annotations)?;
+    let order = canonical_order(&canonical_nodes, module, &deduped_annotations)?;
     let mut remap = vec![NodeId::NONE; canonical_nodes.len()];
     for (new_index, old) in order.iter().enumerate() {
         remap[old.index()] = NodeId(new_index as u32);
@@ -311,7 +320,7 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
 
     // One cumulative redaction budget for the whole metadata block: a
     // per-string ceiling multiplies by the number of annotations and entries.
-    let annotations: Vec<Annotation> = redacted_annotations
+    let annotations: Vec<Annotation> = deduped_annotations
         .iter()
         .map(|annotation| {
             let node = remap[annotation.node.index()];
@@ -1553,32 +1562,72 @@ pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 /// charges every subtree node walked and every secret/payload byte
 /// hashed, plus each ABORTED render attempt up to the 1 MiB render
 /// budget -- and fails closed with `infinity/limit` ("annotation key
-/// work") when a pass spends more than 64 MiB of it -- the same scale
-/// as `MAX_REDACTION_SCAN_BYTES` and `MAX_ANNOTATION_KEY_BYTES`.
-/// Successful renders are NOT charged here: their bytes are kept keys,
-/// already capped by `MAX_ANNOTATION_KEY_BYTES`, so charging them again
-/// would double-bill them; and an aborted attempt is charged only up
-/// to the render budget, because the single giant push that trips the
-/// budget is never copied into the buffer (rework 3 finding #4). The
-/// budget is a fixed per-pass constant, not derived from `Limits`:
-/// `encode` takes `EncodeOpts`, not `Limits`, and `prepare()` uses
+/// work") when a pass spends more than 80 MiB of it. Successful renders
+/// are NOT charged here: their bytes are kept keys, already capped by
+/// `MAX_ANNOTATION_KEY_BYTES`, so charging them again would double-bill
+/// them; and an aborted attempt is charged only up to the render
+/// budget, because the single giant push that trips the budget is never
+/// copied into the buffer (rework 3 finding #4). The budget is a fixed
+/// per-pass constant, not derived from `Limits`: `encode` takes
+/// `EncodeOpts`, not `Limits`, and `prepare()` uses
 /// `Limits::default()`, so no caller-supplied limit reaches this pass
 /// -- a derivation would only re-pick the constant.
-pub(crate) const MAX_KEY_WORK_BYTES: usize = 64 << 20;
+///
+/// The 80 MiB value is calibrated, not inherited (rework 4 finding #3,
+/// MEDIUM): 64 MiB refused legitimate modules inside `Limits` -- a
+/// single 64 MiB string with one annotation costs ~65 MiB of real work
+/// (1 MiB aborted render + 1 + 64 MiB digest walk) and two tied subjects
+/// sharing one 16 MiB string cost ~71 MiB pre-fix -- while the pinned
+/// N x shared-bytes attack shape (40 tied subjects sharing one 2 MiB
+/// string, re-review #1) costs ~88 MiB with the bounded pass memo. The
+/// feasible window is therefore [~71 MiB, ~88 MiB); 80 MiB sits inside
+/// it, covering every reviewer-pinned legitimate shape with headroom
+/// while the attack shape still refuses. Deriving the budget from
+/// `Limits::default().max_working_bytes` (512 MiB) was evaluated and
+/// rejected: 512 MiB lets the 40-subject attack shape (84-88 MiB)
+/// through, gutting the protection the budget exists for. The boundary
+/// test pins the measured consequence of this value; if it ever moves,
+/// the test must be re-measured, never silently weakened.
+pub(crate) const MAX_KEY_WORK_BYTES: usize = 80 << 20;
+
+/// Cap on each pass digest memo (`KeyWork::subtree_digests` and
+/// `KeyWork::subtree_annotation_digests`), in stored digest bytes:
+/// 1 MiB of digests is 32,768 entries. A walk shares its nodes with
+/// later walks while the memo holds less than this; past the cap the
+/// insert is skipped, so the memo stays bounded (the transient rework 3
+/// finding #7a was fixing -- one entry per node per mode, ~200 MB for a
+/// 4M-node subject) and a later walk re-walks the un-memoised nodes,
+/// charged to the work budget (rework 4 finding #3, MEDIUM).
+pub(crate) const MAX_PASS_DIGEST_MEMO_BYTES: usize = 1 << 20;
+
+/// `MAX_PASS_DIGEST_MEMO_BYTES` in entries: one digest is 32 bytes.
+const MAX_PASS_DIGEST_MEMO_ENTRIES: usize = MAX_PASS_DIGEST_MEMO_BYTES / 32;
 
 /// Shared state for one annotation-ordering pass (`canonical_order`).
 ///
-/// The framed secret digests and the subtree digests are memoised for
-/// the duration of the pass, not per render: two tied subjects sharing
-/// one secret node (or one subtree) hash it once per pass, not once per
-/// subject. `spent` is the cumulative work counter charged by
-/// `KeyWork::charge`.
+/// The framed secret digests, the subtree digests and the
+/// subtree-annotation digests are memoised for the duration of the
+/// pass, not per render: two tied subjects sharing one secret node (or
+/// one subtree) hash it once per pass, not once per subject -- while
+/// the pass memo holds less than `MAX_PASS_DIGEST_MEMO_BYTES` of
+/// digests. Past that cap a later walk re-walks the un-memoised nodes
+/// instead of reusing them, and every re-walk is charged to the work
+/// budget (rework 4 finding #3: the bounded cross-walk memo restores
+/// the sharing rework 3 finding #7a removed, with the transient capped
+/// instead of unbounded). `spent` is the cumulative work counter
+/// charged by `KeyWork::charge`.
 struct KeyWork {
     /// `blake3(secret)` per secret node id, framed renders only.
     secret_digests: HashMap<NodeId, [u8; 32]>,
     /// Subtree digests per `(root, framed)`: the framed and unframed
     /// digests of one node differ, so the mode is part of the key.
     subtree_digests: HashMap<(NodeId, bool), [u8; 32]>,
+    /// Subtree-annotation digests per node: the digest of a node's
+    /// subtree covers every node's own canonicalized annotation parts
+    /// (rework 4 finding #1). The parts are mode-independent -- a
+    /// constraint's expression is always rendered framed -- so no mode
+    /// is part of the key.
+    subtree_annotation_digests: HashMap<NodeId, [u8; 32]>,
     /// Work charged so far in this pass, in bytes (see
     /// `MAX_KEY_WORK_BYTES`).
     spent: usize,
@@ -1589,6 +1638,7 @@ impl KeyWork {
         Self {
             secret_digests: HashMap::new(),
             subtree_digests: HashMap::new(),
+            subtree_annotation_digests: HashMap::new(),
             spent: 0,
         }
     }
@@ -1671,9 +1721,11 @@ fn key_index(
 /// its depth (a doubling DAG of 60 nodes renders ~2^60 bytes), so
 /// hashing the flat render would hang where the old key refused fast.
 /// The tree hash memoises by node id in the pass cache (`KeyWork`) -- a
-/// shared subtree is hashed once per ordering pass -- and therefore
-/// costs O(subtree nodes + payload bytes) per pass, charged to the pass
-/// work budget. It mirrors
+/// shared subtree is hashed once per ordering pass while its digests
+/// fit in the pass memo (`MAX_PASS_DIGEST_MEMO_BYTES` of stored
+/// digests; past the cap a later walk re-walks the un-memoised nodes,
+/// charged to the pass work budget) -- and therefore costs O(subtree
+/// nodes + payload bytes) per pass, charged to the pass work budget. It mirrors
 /// the render's distinctions exactly (same payload, same framed-only
 /// parts; an unframed render folds every secret to one constant, a
 /// framed render carries each secret's Blake3 digest at its position
@@ -2408,16 +2460,22 @@ fn digest_payload_bytes(node: &crate::ir::Inode) -> usize {
 ///
 /// The walk is iterative (an explicit stack of frames holding a
 /// running hasher each) and memoised by node id within the walk (the
-/// local `memo`), with each walk's root shared in the pass cache
-/// (`KeyWork::subtree_digests`): a shared subtree is hashed once per
-/// walk, so a doubling DAG costs O(subtree nodes + payload bytes) per
-/// walk, never O(render bytes). Across walks a shared subtree may be
-/// re-walked -- only walk roots are shared pass-wide (rework 3
-/// finding #7a), so the pass memo stays small -- but each re-walk is
-/// charged to the pass work budget (one unit per node plus its payload
-/// bytes, see `digest_payload_bytes`), so N tied subjects sharing one
-/// subtree cannot multiply the walk N times without tripping the budget
-/// (R2-INF-CANON-01 re-review #1).
+/// local `memo`), with every popped frame shared in the pass cache
+/// (`KeyWork::subtree_digests`) while the memo holds less than
+/// `MAX_PASS_DIGEST_MEMO_BYTES` of digests: a shared subtree is hashed
+/// once per walk, so a doubling DAG costs O(subtree nodes + payload
+/// bytes) per walk, never O(render bytes), and across walks a shared
+/// subtree is reused instead of re-walked. Past the memo cap a later
+/// walk re-walks the un-memoised nodes -- but each re-walk is charged
+/// to the pass work budget (one unit per node plus its payload bytes,
+/// see `digest_payload_bytes`), so N tied subjects sharing one subtree
+/// cannot multiply the walk N times without tripping the budget
+/// (R2-INF-CANON-01 re-review #1). Rework 3 finding #7a's root-only
+/// rule is superseded by this bounded sharing (rework 4 finding #3):
+/// root-only re-hashed a shared string once per subject per mode,
+/// which moved the work-budget boundary down and refused modules
+/// inside `Limits`; the cap -- not root-only -- is what bounds the
+/// transient now.
 fn subtree_digest(
     nodes: &[crate::ir::Inode],
     root: NodeId,
@@ -2501,18 +2559,18 @@ fn subtree_digest(
         let digest = *frame.hasher.finalize().as_bytes();
         in_progress.remove(&frame.id);
         memo.insert(frame.id, digest);
+        // Rework 4 finding #3 (MEDIUM): every popped frame is shared
+        // with the pass memo again -- rework 3 finding #7a's root-only
+        // rule is superseded (see the `subtree_digest` docs). The
+        // insert is skipped past `MAX_PASS_DIGEST_MEMO_BYTES` of stored
+        // digests, so the memo stays bounded and a later walk re-walks
+        // the un-memoised nodes, charged to the work budget.
+        if work.subtree_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
+            work.subtree_digests.insert((frame.id, framed), digest);
+        }
         if let Some(parent) = stack.last_mut() {
             parent.hasher.update(&digest);
         } else {
-            // Rework 3 finding #7a (LOW): only the walk's ROOT is
-            // shared with the pass memo. Sharing every popped frame
-            // held one entry per node per mode -- the largest transient
-            // in this path, outside `max_working_bytes` -- while the
-            // local `memo` already covers descendants within a walk.
-            // A later walk re-walks a shared subtree instead of
-            // reusing it, but the work counter charges every re-walk,
-            // so the re-walking is still bounded.
-            work.subtree_digests.insert((frame.id, framed), digest);
             return Ok(digest);
         }
     }
@@ -2921,11 +2979,44 @@ fn break_key_ties(
                 // `Intent("a|i:b")` collide with `Intent("a") + Intent("b")`
                 // and the tie fell back to the arena id (pass 2, #2).
                 key.push('#');
-                for part in annotation_signature(nodes, annotation_index, entry.1, total, work)? {
+                let (parts, billable) =
+                    annotation_signature(nodes, annotation_index, entry.1, work)?;
+                for part in &parts {
                     key.push_str(&part.len().to_string());
                     key.push(':');
-                    key.push_str(&part);
+                    key.push_str(part);
                 }
+                // Rework 4 finding #1 (HIGH): the subject's OWN parts are
+                // not enough -- two subjects that render identically and
+                // carry the same own annotation can still differ in a
+                // DESCENDANT's annotation, and the tie then fell back to
+                // the arena id: two canonical, fixed-point addresses for
+                // one content. The subtree-annotation digest closes the
+                // key over the whole subtree -- every node's own
+                // canonicalized annotation parts, folded in tree order.
+                // The content is already in the key (the framed render
+                // above), so the digest covers only the annotations:
+                // hashing the content again as well (`digest_own` per
+                // node) was evaluated and rejected -- it would charge a
+                // second full content hash per tied subject and leave no
+                // budget value that both encodes the reviewer's
+                // two-16-MiB-strings case and refuses the pinned
+                // 40-subject attack shape (see the record, section 19).
+                // Only tied subjects change bytes, so this ships with
+                // the #2 dialect decision. The root's parts are passed
+                // in (already computed above) instead of recomputed, so
+                // the digest walk charges one parts computation per
+                // node, not two for the root.
+                let annotation_digest = subtree_annotation_digest(
+                    nodes,
+                    entry.1,
+                    annotation_index,
+                    &parts,
+                    billable,
+                    work,
+                )?;
+                key.push('#');
+                key.push_str(&crate::ir::hash_hex(&annotation_digest));
                 *total = total.saturating_add(key.len());
                 if *total > MAX_ANNOTATION_KEY_BYTES {
                     return Err(Error::Limit {
@@ -2945,7 +3036,8 @@ fn break_key_ties(
     Ok(())
 }
 
-/// The redacted annotations attached to one root, in a fixed order.
+/// The redacted annotations attached to one root, in a fixed order,
+/// plus the bytes of them the caller may charge to a budget.
 ///
 /// The annotations come from the per-pass index built once in
 /// `canonical_order` (rework 3 finding #2): filtering the whole list
@@ -2956,36 +3048,42 @@ fn break_key_ties(
 /// by content, never by id: the id is remapped by the next encode, and an
 /// id-bearing signature would order the same module differently on the second
 /// pass (not a fixed point).
+///
+/// The returned billable bytes are the part bytes EXCLUDING constraint
+/// expression renders. A render is transient when the part is hashed
+/// into a subtree-annotation digest, and retained -- and billed by the
+/// caller through `key.len()` -- when the part is kept in a tie-break
+/// key, so billing it here too charged it twice against
+/// `MAX_ANNOTATION_KEY_BYTES` and refused modules whose retained keys
+/// were ~32 MiB (rework 4 finding #4, LOW). This function itself bills
+/// nothing: the caller decides what the parts are worth to its budget.
 fn annotation_signature(
     nodes: &[crate::ir::Inode],
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
     id: NodeId,
-    total: &mut usize,
     work: &mut KeyWork,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, usize)> {
     let mut parts: Vec<String> = Vec::new();
+    let mut billable = 0usize;
     // Rework 3 finding #2 (HIGH): only this subject's own annotations
     // are examined, via the per-pass index -- the old whole-list filter
     // cost O(subjects x annotations) per pass, uncharged. A node with
     // no annotations (e.g. a constraint expression that is itself
     // unannotated) has an empty signature, as before.
     let Some(own) = annotation_index.get(&id) else {
-        return Ok(parts);
+        return Ok((parts, billable));
     };
     for annotation in own.iter().copied() {
         #[cfg(test)]
         note_annotation_signature_scan();
-        let part = match &annotation.kind {
-            AnnotationKind::Intent(text) => format!("i:{text}"),
+        match &annotation.kind {
+            AnnotationKind::Intent(text) => {
+                let part = format!("i:{text}");
+                billable = billable.saturating_add(part.len());
+                parts.push(part);
+            }
             AnnotationKind::Constraint { source, expr } => {
                 let rendered = content_key_framed(nodes, *expr, work)?;
-                *total = total.saturating_add(rendered.len());
-                if *total > MAX_ANNOTATION_KEY_BYTES {
-                    return Err(Error::Limit {
-                        kind: "annotation key bytes",
-                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
-                    });
-                }
                 // Rework 3 finding #3 (MEDIUM): the part is
                 // length-prefixed on BOTH attacker-controlled
                 // strings -- the bare `c:{source}:{rendered}` join
@@ -2993,14 +3091,194 @@ fn annotation_signature(
                 // source=":q5:65535n1:x" + an Int render (both
                 // `c::q5:65535n1:x:i1:0`), giving two hashes for
                 // one content. Lengths make the split unambiguous.
-                format!("c:{}:{source}:{}:{rendered}", source.len(), rendered.len())
+                let part = format!("c:{}:{source}:{}:{rendered}", source.len(), rendered.len());
+                // Rework 4 finding #4 (LOW): the rendered expression
+                // is NOT billed here -- see the function docs. Only
+                // the framing and source bytes are billable.
+                billable = billable.saturating_add(part.len() - rendered.len());
+                parts.push(part);
             }
-            AnnotationKind::AiImmutable(flag) => format!("m:{flag}"),
-        };
-        parts.push(part);
+            AnnotationKind::AiImmutable(flag) => {
+                let part = format!("m:{flag}");
+                billable = billable.saturating_add(part.len());
+                parts.push(part);
+            }
+        }
     }
     parts.sort();
-    Ok(parts)
+    Ok((parts, billable))
+}
+
+/// One frame of the iterative subtree-annotation digest: a node whose
+/// own annotation parts are already in its hasher and whose children are
+/// being folded in, in order.
+struct AnnotationDigestFrame {
+    id: NodeId,
+    hasher: blake3::Hasher,
+    children: Vec<NodeId>,
+    next: usize,
+}
+
+impl AnnotationDigestFrame {
+    fn new(id: NodeId, children: Vec<NodeId>, parts: &[String]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        // The node's own canonicalized annotation parts, already sorted
+        // by `annotation_signature`: the count first, then each part
+        // length-prefixed, so two different part multisets can never
+        // hash alike.
+        hasher.update(&(parts.len() as u64).to_le_bytes());
+        for part in parts {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        Self {
+            id,
+            hasher,
+            children,
+            next: 0,
+        }
+    }
+}
+
+/// A digest of the annotations over a subtree, used to close the
+/// tie-break key over descendant annotations (rework 4 finding #1,
+/// HIGH).
+///
+/// The digest is a Blake3 tree hash: each node's digest covers the
+/// length-prefixed encoding of the node's own canonicalized annotation
+/// parts -- exactly the parts `annotation_signature` returns for that
+/// node, including a constraint expression rendered by content -- followed
+/// by the 32-byte digests of its children in order. Two subjects with
+/// the same framed render and the same annotation digest therefore agree
+/// on content AND on every node's annotations, and are interchangeable;
+/// two that differ in any descendant's annotation digest differently
+/// (up to a Blake3 collision, the same assumption the format already
+/// makes for content addressing).
+///
+/// The digest covers ONLY the annotations, not the content: the
+/// tie-break key already carries the framed content render, so hashing
+/// the content again here would double the digest work for tied
+/// subjects (see the call site in `break_key_ties` for the budget
+/// arithmetic that rules that out). It is mode-independent: a
+/// constraint's expression is always rendered framed, so no `framed`
+/// flag is part of the memo key.
+///
+/// The walk is iterative (an explicit stack of frames holding a running
+/// hasher each) and memoised by node id within the walk (the local
+/// `memo`), with every popped frame shared in the pass cache
+/// (`KeyWork::subtree_annotation_digests`) while the memo holds less
+/// than `MAX_PASS_DIGEST_MEMO_BYTES` of digests -- the same bounded
+/// cross-walk sharing as `subtree_digest` (rework 4 finding #3). Each
+/// node walked is charged to the pass work budget (one unit plus the
+/// annotation-part bytes hashed for it, excluding constraint expression
+/// renders, which are transient -- see `annotation_signature`), so N
+/// tied subjects sharing one annotated subtree cannot multiply the
+/// walk N times without tripping the budget.
+fn subtree_annotation_digest(
+    nodes: &[crate::ir::Inode],
+    root: NodeId,
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
+    root_parts: &[String],
+    root_billable: usize,
+    work: &mut KeyWork,
+) -> Result<[u8; 32]> {
+    let Some(root_node) = nodes.get(root.index()) else {
+        return Err(Error::EncodeDangling(root.0));
+    };
+    // Shared with the whole ordering pass: a subtree already digested
+    // for another subject is reused, never re-walked. The caller already
+    // computed the root's parts for the key, so a memo hit here costs
+    // nothing extra.
+    if let Some(digest) = work.subtree_annotation_digests.get(&root).copied() {
+        return Ok(digest);
+    }
+    // Charge the root's own walk before hashing it.
+    work.charge(1 + root_billable)?;
+    // Memoised by node id: a shared subtree is digested once per walk.
+    // Worst case the memo holds one 32-byte digest per node of the
+    // subject -- the same transient shape as `subtree_digest`'s local
+    // `memo`, and likewise outside `max_working_bytes`.
+    let mut memo: HashMap<NodeId, [u8; 32]> = HashMap::new();
+    // Defence-in-depth: a cycle cannot reach here (`prepare()`
+    // validates acyclicity before the order is derived), but without
+    // this set a cyclic graph would push frames forever.
+    let mut in_progress: HashSet<NodeId> = HashSet::new();
+    in_progress.insert(root);
+    let mut stack = vec![AnnotationDigestFrame::new(
+        root,
+        root_node.children(),
+        root_parts,
+    )];
+    while !stack.is_empty() {
+        // Short borrows only: the frame is never held across a push or
+        // a pop of the stack itself.
+        let next_child = {
+            let frame = stack
+                .last()
+                .expect("the loop only runs on a non-empty stack");
+            if frame.next < frame.children.len() {
+                Some(frame.children[frame.next])
+            } else {
+                None
+            }
+        };
+        if let Some(child) = next_child {
+            {
+                let frame = stack
+                    .last_mut()
+                    .expect("the loop only runs on a non-empty stack");
+                frame.next += 1;
+            }
+            if let Some(digest) = memo.get(&child) {
+                let frame = stack
+                    .last_mut()
+                    .expect("the loop only runs on a non-empty stack");
+                frame.hasher.update(digest);
+                continue;
+            }
+            // Shared with the whole ordering pass: a subtree already
+            // digested for another subject is reused, never re-walked.
+            if let Some(digest) = work.subtree_annotation_digests.get(&child).copied() {
+                let frame = stack
+                    .last_mut()
+                    .expect("the loop only runs on a non-empty stack");
+                frame.hasher.update(&digest);
+                memo.insert(child, digest);
+                continue;
+            }
+            if !in_progress.insert(child) {
+                return Err(Error::Cycle { node: child.0 });
+            }
+            let Some(node) = nodes.get(child.index()) else {
+                return Err(Error::EncodeDangling(child.0));
+            };
+            // Charge the walk: one unit per node plus the annotation
+            // bytes hashed for it (rework 4 finding #1).
+            let (parts, billable) = annotation_signature(nodes, annotation_index, child, work)?;
+            work.charge(1 + billable)?;
+            stack.push(AnnotationDigestFrame::new(child, node.children(), &parts));
+            continue;
+        }
+        let frame = stack
+            .pop()
+            .expect("the loop only runs on a non-empty stack");
+        let digest = *frame.hasher.finalize().as_bytes();
+        in_progress.remove(&frame.id);
+        memo.insert(frame.id, digest);
+        // Bounded cross-walk sharing (rework 4 finding #3): share every
+        // popped frame with the pass memo while it holds less than
+        // `MAX_PASS_DIGEST_MEMO_BYTES` of digests; past the cap a later
+        // walk re-walks the un-memoised nodes, charged to the work budget.
+        if work.subtree_annotation_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
+            work.subtree_annotation_digests.insert(frame.id, digest);
+        }
+        if let Some(parent) = stack.last_mut() {
+            parent.hasher.update(&digest);
+        } else {
+            return Ok(digest);
+        }
+    }
+    unreachable!("the stack starts non-empty and only empties by returning the root digest");
 }
 
 /// Deterministic pre-order numbering over the reachable graph.
@@ -3305,10 +3583,13 @@ mod redaction_cost_tests {
 #[cfg(test)]
 mod framed_secret_digest_memo_tests {
     use super::{
-        annotation_signature_scans, canonical_order, content_key, content_key_framed,
-        render_key_exact, secret_digest_hash_calls, subtree_digest, Error, KeyWork,
+        annotation_signature, annotation_signature_scans, canonical_order, content_key,
+        content_key_framed, render_key_exact, secret_digest_hash_calls, subtree_annotation_digest,
+        subtree_digest, Error, KeyWork,
     };
-    use crate::ir::{AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes};
+    use crate::ir::{
+        Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
+    };
     use crate::unit::UnitTag;
 
     /// A depth-20 doubling DAG over one 64 KiB secret, wrapped in a
@@ -3397,17 +3678,17 @@ mod framed_secret_digest_memo_tests {
     /// 40 distinct Array subjects sharing ONE 2 MiB string node, all
     /// annotated identically. Every subject's exact render runs past the
     /// 1 MiB key budget, so each render attempt is charged up to the
-    /// 1 MiB budget before aborting, and the digest walk re-walks (and
-    /// re-hashes) the shared 2 MiB string once per subject per mode
-    /// (rework 3 finding #7a: only walk roots are shared pass-wide) --
-    /// about 6 MiB per subject, so 40 subjects cost ~240 MiB, past the
-    /// 64 MiB per-pass work budget. Pre-fix (re-review #1) there was no
-    /// work counter, so the order derived (the exploit shape: N subjects
+    /// 1 MiB budget before aborting -- about 2 MiB per subject after the
+    /// first (the first subject also pays the two digest walks once,
+    /// ~4 MiB; later subjects reuse the bounded pass memo, rework 4
+    /// finding #3), so 40 subjects cost ~84 MiB, past the 80 MiB
+    /// per-pass work budget. Pre-fix (re-review #1) there was no work
+    /// counter, so the order derived (the exploit shape: N subjects
     /// x shared bytes); post-fix the pass fails closed with
     /// `infinity/limit` ("annotation key work") instead of hashing N
-    /// times (R2-INF-CANON-01 re-review #1). The ~6 MiB per subject is
-    /// measured via the pinned boundary test (10 encode, 11 refused):
-    /// 10 x 6 MiB = 60 MiB < 64 MiB <= 11 x 6 MiB = 66 MiB.
+    /// times (R2-INF-CANON-01 re-review #1). The ~2 MiB per subject is
+    /// measured via the pinned boundary test (37 encode, 38 refused):
+    /// 37 subjects cost ~78 MiB < 80 MiB <= 38 subjects at ~80 MiB.
     #[test]
     fn many_tied_subjects_sharing_one_large_string_are_refused_by_the_work_budget() {
         let mut module = InfinityModule::new();
@@ -3428,8 +3709,8 @@ mod framed_secret_digest_memo_tests {
                 );
                 assert_eq!(
                     limit,
-                    64 << 20,
-                    "R2-INF-CANON-01 re-review #1: the work budget must be 64 MiB"
+                    80 << 20,
+                    "R2-INF-CANON-01 re-review #1: the work budget must be 80 MiB"
                 );
             }
             other => panic!(
@@ -3571,23 +3852,23 @@ mod framed_secret_digest_memo_tests {
         );
     }
 
-    /// Rework 3 finding #4 (MEDIUM): the work-budget boundary, pinned
-    /// at its MEASURED post-fix value -- 10 tied subjects sharing one
-    /// 2 MiB string encode, 11 are refused with `infinity/limit`
-    /// ("annotation key work", 64 MiB). Pre-fix the boundary was 14/15
-    /// (reviewer: 14 encode, 16 refused). It moved DOWN, not up: the #4
-    /// charge correction ((b) + cap) on its own would put it at ~30/31,
-    /// but #7a's root-only pass memo re-walks -- and re-hashes -- the
-    /// shared string once per subject per mode (~4 MiB/subject on top of
-    /// the 2 MiB of capped aborted renders, ~6 MiB/subject total), so a
-    /// pass over 11 subjects spends past 64 MiB of real work. The
-    /// reviewer's #4 case (16 subjects, 32 MiB of strings) therefore
-    /// still refuses, and the 14-subject case now refuses too -- see the
-    /// record (section 18) and the coordinator follow-up: resolving
-    /// that tension needs cross-walk sharing (e.g. a bounded pass memo)
-    /// or a larger budget, neither of which this round changes. What
-    /// this test pins is the boundary AS MEASURED and the refusal code
-    /// the spec documents; it must not be weakened silently.
+    /// Rework 4 finding #3 (MEDIUM): the work-budget boundary, pinned
+    /// at its MEASURED post-fix value -- 37 tied subjects sharing one
+    /// 2 MiB string encode, 38 are refused with `infinity/limit`
+    /// ("annotation key work", 80 MiB). The rework 3 boundary was 10/11
+    /// at 64 MiB: this round restores the bounded cross-walk memo
+    /// (rework 3 #7a's root-only rule re-hashed the shared string once
+    /// per subject per mode, ~6 MiB/subject) so a later subject pays
+    /// only its two capped aborted renders (~2 MiB), and raises the
+    /// budget to 80 MiB so a single 64 MiB string with one annotation
+    /// (~65 MiB of real work) and two tied subjects sharing one 16 MiB
+    /// string (~71 MiB pre-fix) encode. The #7a x #4 conflict of record
+    /// section 18.8 is resolved by this combination -- see section 19
+    /// for the window analysis ([~71 MiB, ~88 MiB)) and why deriving
+    /// from `Limits::default().max_working_bytes` (512 MiB) was
+    /// rejected. What this test pins is the boundary AS MEASURED and
+    /// the refusal code the spec documents; it must not be weakened
+    /// silently.
     #[test]
     fn annotation_work_budget_boundary_is_pinned() {
         fn order_for(n: usize) -> Result<Vec<NodeId>, Error> {
@@ -3603,23 +3884,23 @@ mod framed_secret_digest_memo_tests {
             }
             canonical_order(module.nodes(), &module, module.annotations())
         }
-        order_for(10).expect(
-            "R2-INF-CANON-01 rework 3 #4: 10 tied subjects sharing one 2 MiB string must encode (measured boundary)",
+        order_for(37).expect(
+            "R2-INF-CANON-01 rework 4 #3: 37 tied subjects sharing one 2 MiB string must encode (measured boundary)",
         );
-        match order_for(11) {
+        match order_for(38) {
             Err(Error::Limit { kind, limit }) => {
                 assert_eq!(
                     kind, "annotation key work",
-                    "R2-INF-CANON-01 rework 3 #4: the 11-subject module must be refused by the work budget"
+                    "R2-INF-CANON-01 rework 4 #3: the 38-subject module must be refused by the work budget"
                 );
                 assert_eq!(
                     limit,
-                    64 << 20,
-                    "R2-INF-CANON-01 rework 3 #4: the work budget must be 64 MiB"
+                    80 << 20,
+                    "R2-INF-CANON-01 rework 4 #3: the work budget must be 80 MiB"
                 );
             }
             other => panic!(
-                "R2-INF-CANON-01 rework 3 #4: 11 tied subjects sharing one 2 MiB string must be refused with infinity/limit (annotation key work); got {other:?}"
+                "R2-INF-CANON-01 rework 4 #3: 38 tied subjects sharing one 2 MiB string must be refused with infinity/limit (annotation key work); got {other:?}"
             ),
         }
     }
@@ -3707,14 +3988,14 @@ mod framed_secret_digest_memo_tests {
         );
     }
 
-    /// Rework 3 finding #7a (LOW): `subtree_digests` inserts an entry
-    /// for every popped frame, i.e. per node per mode -- the largest
-    /// transient in this path, outside `max_working_bytes`. A walk
-    /// over an 11-node subtree must leave exactly ONE pass-memo entry
-    /// (its root; the local `memo` already covers descendants):
-    /// pre-fix it leaves 11 and fails.
+    /// Rework 4 finding #3 (MEDIUM): rework 3 finding #7a's root-only
+    /// rule is SUPERSEDED -- the bounded cross-walk memo shares every
+    /// node of a small walk, not just its root. A walk over an 11-node
+    /// subtree must leave exactly 11 pass-memo entries (its root and
+    /// all 10 children): under the root-only rule it leaves 1. The cap
+    /// test below pins the bound for large walks.
     #[test]
-    fn subtree_digest_pass_memo_holds_one_entry_per_walk_root() {
+    fn subtree_digest_pass_memo_shares_a_small_walk() {
         let mut nodes: Vec<Inode> = Vec::new();
         let mut fields = Vec::new();
         for index in 0..10 {
@@ -3729,8 +4010,8 @@ mod framed_secret_digest_memo_tests {
             .expect("the digest must compute for a valid subtree");
         assert_eq!(
             work.subtree_digests.len(),
-            1,
-            "R2-INF-CANON-01 rework 3 #7a: one 11-node walk left {} pass-memo entries; only the walk root may be memoised",
+            11,
+            "R2-INF-CANON-01 rework 4 #3: one 11-node walk left {} pass-memo entries; every node of a small walk must be shared",
             work.subtree_digests.len()
         );
     }
@@ -3762,5 +4043,226 @@ mod framed_secret_digest_memo_tests {
                 "R2-INF-CANON-01 rework 3 #7b: the stack valve must fail with infinity/limit; got {other:?}"
             ),
         }
+    }
+
+    /// Rework 4 finding #4 (LOW): constraint-expression renders are
+    /// charged to the 64 MiB key cap twice -- once in
+    /// `annotation_signature` (`rendered.len()`) and once in
+    /// `break_key_ties` (`key.len()`, which already contains the parts).
+    /// 34 tied subjects each carrying one Constraint whose expression
+    /// renders to ~1 MiB hold ~34 MiB of retained keys, but pre-fix the
+    /// double charge bills ~68 MiB and the pass refuses with
+    /// `infinity/limit` ("annotation key bytes"). Post-fix only the
+    /// retained bytes are billed (the caller bills `key.len()`) and the
+    /// module encodes.
+    #[test]
+    fn constraint_expression_renders_are_billed_once_against_the_key_cap() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let expr = module.push(Inode::Str("x".repeat(1_000_000)));
+        let mut subjects = Vec::with_capacity(34);
+        for _ in 0..34 {
+            let subject = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: String::new(),
+                    expr,
+                },
+            );
+            subjects.push(subject);
+        }
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("R2-INF-CANON-01 rework 4 #4: 34 tied subjects holding ~34 MiB of retained keys must encode");
+        assert!(
+            subjects.iter().all(|subject| order.contains(subject)),
+            "setup: every tied subject must be ordered"
+        );
+    }
+
+    /// Rework 4 finding #3 (MEDIUM): the pass memo is capped at
+    /// `MAX_PASS_DIGEST_MEMO_BYTES` (1 MiB) of stored digests. A walk
+    /// over a 40,000-node subtree must leave exactly 32,768 entries --
+    /// the cap -- not one per node (uncapped: 40,000) and not one
+    /// (rework 3 #7a's root-only rule, superseded here). The digest
+    /// itself is still exact: the cap only affects the pass memo, never
+    /// the returned digest (a second walk over the same root returns
+    /// the same digest).
+    #[test]
+    fn subtree_digest_pass_memo_is_capped() {
+        let mut nodes: Vec<Inode> = Vec::new();
+        let mut fields = Vec::new();
+        for index in 0..40_000 {
+            let child = nodes.len() as u32;
+            nodes.push(Inode::Int(index));
+            fields.push((format!("f{index}"), NodeId(child)));
+        }
+        let root = NodeId(nodes.len() as u32);
+        nodes.push(Inode::Table { fields });
+        let mut work = KeyWork::new();
+        let digest = subtree_digest(&nodes, root, true, &mut work)
+            .expect("the digest must compute for a valid subtree");
+        assert_eq!(
+            work.subtree_digests.len(),
+            32_768,
+            "R2-INF-CANON-01 rework 4 #3: a 40,000-node walk left {} pass-memo entries; the cap is 32,768",
+            work.subtree_digests.len()
+        );
+        let mut work2 = KeyWork::new();
+        let digest2 = subtree_digest(&nodes, root, true, &mut work2)
+            .expect("the digest must compute for a valid subtree");
+        assert_eq!(
+            digest, digest2,
+            "R2-INF-CANON-01 rework 4 #3: the capped memo must not change the digest"
+        );
+    }
+
+    /// Rework 4 finding #3 (MEDIUM) + #5 (LOW): the pass memo is
+    /// shared across walks, including for CHILDREN (the rework 3 #7a
+    /// root-only rule shared only walk roots). Two walks over Array
+    /// subjects sharing one string child: the first walk memoises the
+    /// string's digest, so the second walk adds only its own root --
+    /// the memo grows by 1 entry, not by the shared subtree.
+    #[test]
+    fn subtree_digest_pass_memo_reuses_a_shared_child() {
+        let nodes = vec![
+            Inode::Str("x".repeat(2 << 20)),
+            Inode::Array {
+                elements: vec![NodeId(0)],
+            },
+            Inode::Array {
+                elements: vec![NodeId(0)],
+            },
+        ];
+        let mut work = KeyWork::new();
+        let _digest = subtree_digest(&nodes, NodeId(1), true, &mut work)
+            .expect("the first digest must compute");
+        assert_eq!(
+            work.subtree_digests.len(),
+            2,
+            "R2-INF-CANON-01 rework 4 #3: the first walk must memoise its root and its shared child (2 entries); got {}",
+            work.subtree_digests.len()
+        );
+        let _digest = subtree_digest(&nodes, NodeId(2), true, &mut work)
+            .expect("the second digest must compute");
+        assert_eq!(
+            work.subtree_digests.len(),
+            3,
+            "R2-INF-CANON-01 rework 4 #3/#5: the second walk over a subject sharing the string child must add only its own root (3 entries total); got {}",
+            work.subtree_digests.len()
+        );
+    }
+
+    /// Rework 4 finding #1 (HIGH): the tie-break key is closed over
+    /// the subtree. Two node slices that differ ONLY in a descendant's
+    /// annotation must digest differently: subject = Array[Int(1)],
+    /// child annotated Intent("aaa") vs Intent("bbb"), same own
+    /// annotation Intent("same") on the subject. A control with
+    /// identical annotations digests identically. (The integration test
+    /// p8 proves the same thing end to end through `encode`; this pins
+    /// the digest itself.)
+    #[test]
+    fn subtree_annotation_digest_differs_when_only_a_descendant_annotation_differs() {
+        fn build_index(
+            annotations: &[Annotation],
+        ) -> std::collections::HashMap<NodeId, Vec<&Annotation>> {
+            let mut index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotation in annotations {
+                index.entry(annotation.node).or_default().push(annotation);
+            }
+            index
+        }
+        fn digest_for(child_text: &str) -> [u8; 32] {
+            let nodes = vec![
+                Inode::Int(0),
+                Inode::Int(1),
+                Inode::Array {
+                    elements: vec![NodeId(1)],
+                },
+            ];
+            let subject = NodeId(2);
+            let annotations = vec![
+                Annotation {
+                    node: subject,
+                    kind: AnnotationKind::Intent("same".to_string()),
+                },
+                Annotation {
+                    node: NodeId(1),
+                    kind: AnnotationKind::Intent(child_text.to_string()),
+                },
+            ];
+            let index = build_index(&annotations);
+            let mut work = KeyWork::new();
+            let (parts, billable) = annotation_signature(&nodes, &index, subject, &mut work)
+                .expect("the root parts must build");
+            subtree_annotation_digest(&nodes, subject, &index, &parts, billable, &mut work)
+                .expect("the digest must compute for a valid subtree")
+        }
+        let digest_aaa = digest_for("aaa");
+        let digest_bbb = digest_for("bbb");
+        assert_ne!(
+            digest_aaa, digest_bbb,
+            "R2-INF-CANON-01 rework 4 #1: the subtree-annotation digest must differ when only a descendant annotation differs"
+        );
+        assert_eq!(
+            digest_aaa,
+            digest_for("aaa"),
+            "R2-INF-CANON-01 rework 4 #1: the subtree-annotation digest must be deterministic for identical annotations"
+        );
+    }
+
+    /// Rework 4 finding #4 (LOW), descendant shape: a module with
+    /// over 64 MiB of TRANSIENT constraint-expression renders and under 64 MiB of
+    /// retained keys must encode. Two tied subjects SHARE 80 children
+    /// (Int(0..80), one node each); every child carries a Constraint
+    /// whose (shared) expression renders to ~900 KiB. The children have
+    /// distinct contents, so each has a unique primary key and no
+    /// tie-break key is ever built for them: their renders are computed
+    /// only to hash the child's annotation parts into the subjects'
+    /// subtree-annotation digests -- they are never retained -- so
+    /// ~72 MiB of transient renders must not trip the 64 MiB
+    /// retained-key cap. (Sharing the children between the subjects is
+    /// the point: distinct children per subject would tie pairwise and
+    /// retain their parts in their own tie-break keys.) The expression
+    /// is shared (one node), so its key is retained once (~900 KiB); if
+    /// `annotation_signature` billed the renders again (the pre-fix
+    /// double charge), this refuses with "annotation key bytes" -- see
+    /// negctl4 in the record.
+    #[test]
+    fn transient_constraint_renders_over_the_key_cap_still_encode() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let expr = module.push(Inode::Str("x".repeat(900_000)));
+        let mut children = Vec::with_capacity(80);
+        for index in 0..80 {
+            let child = module.push(Inode::Int(index));
+            module.annotate(
+                child,
+                AnnotationKind::Constraint {
+                    source: String::new(),
+                    expr,
+                },
+            );
+            children.push(child);
+        }
+        let mut subjects = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let subject = module.push(Inode::Array {
+                elements: children.clone(),
+            });
+            module.annotate(subject, AnnotationKind::Intent("same".to_string()));
+            subjects.push(subject);
+        }
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("R2-INF-CANON-01 rework 4 #4: ~72 MiB of transient expression renders with <64 MiB of retained keys must encode");
+        assert!(
+            subjects.iter().all(|subject| order.contains(subject)),
+            "setup: every tied subject must be ordered"
+        );
     }
 }

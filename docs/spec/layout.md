@@ -471,13 +471,21 @@ canonical image reproduces it byte for byte:
    Blake3 digest of the same content past it (INF-10); one key is kept per
    distinct subject and all of them together are capped at
    `MAX_ANNOTATION_KEY_BYTES` (64 MiB), refused with `infinity/limit` past it.
-   One ordering pass also has a cumulative work budget of 64 MiB
+   One ordering pass also has a cumulative work budget of 80 MiB
    (`MAX_KEY_WORK_BYTES`), refused with `infinity/limit`
    ("annotation key work") past it. Aborted render attempts are charged up to the 1 MiB render budget
    each, and every subtree node walked and every secret/payload byte
    hashed is charged as well; successful renders are not charged to
    the work budget, because their bytes are kept keys, already capped
-   by `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4).
+   by `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4). A subtree
+   digest walk shares its nodes with later walks through a pass memo
+   capped at 1 MiB of stored digests (`MAX_PASS_DIGEST_MEMO_BYTES`):
+   past the cap a later walk re-walks the un-memoised nodes, charged
+   to the same budget (rework 4 finding #3). The 80 MiB value is
+   calibrated so a single 64 MiB string with one annotation (~65 MiB
+   of real work) and two tied subjects sharing one 16 MiB string
+   encode, while 40 tied subjects sharing one 2 MiB string still
+   refuse; it is not derived from `Limits`.
    Subjects whose primary keys are equal are ordered by a framed tie-break
    key: the same render with length prefixes, which carries each secret's
    Blake3 digest at its position (R2-INF-CANON-01) -- the primary key folds
@@ -486,8 +494,14 @@ canonical image reproduces it byte for byte:
    order. Past 1 MiB the framed key is the Blake3 digest of the same framed
    content, so the tie-break stays position-sensitive for large subjects
    too. The annotation signature (the redacted annotation multiset) is
-   appended to the framed key; only subjects identical in framed render
-   and annotations fall back to arena id, and those are interchangeable.
+   appended to the framed key, and then the subtree-annotation digest:
+   a Blake3 tree hash of every node's own canonicalized annotation
+   parts over the whole subject subtree (rework 4 finding #1), so two
+   subjects that render identically and carry the same own annotation
+   still order by their descendants' annotations instead of falling
+   back to arena id. Only subjects identical in framed render, own
+   annotations AND descendant annotations fall back to arena id, and
+   those are interchangeable.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
    blobs (`(hash, size)`), hashes,
@@ -765,13 +779,17 @@ from a module at the node ceiling can therefore exceed it, which the validator
 reports as its node/edge ceiling error.
 
 The annotation ordering pass has its own fixed per-pass work budget
-(`MAX_KEY_WORK_BYTES`, 64 MiB, refused with `infinity/limit` under the
+(`MAX_KEY_WORK_BYTES`, 80 MiB, refused with `infinity/limit` under the
 kind "annotation key work"): it bounds the aborted render attempts
 (charged up to the 1 MiB render budget each) and the subtree and secret
-hashing one pass does (rework 3 finding #4). It is not derived from
-`Limits` -- `encode` takes `EncodeOpts`, not `Limits`, and `prepare()`
-uses `Limits::default()` -- so raising `Limits` does not raise it, and
-a module refused under this kind is refused even though its strings
+hashing one pass does (rework 3 finding #4). Subtree digests are shared
+across walks through a pass memo capped at 1 MiB of stored digests
+(`MAX_PASS_DIGEST_MEMO_BYTES`); past the cap a later walk re-walks the
+un-memoised nodes, charged to the same budget (rework 4 finding #3).
+The budget is calibrated (see §6 step 3), not derived from `Limits` --
+`encode` takes `EncodeOpts`, not `Limits`, and `prepare()` uses
+`Limits::default()` -- so raising `Limits` does not raise it, and a
+module refused under this kind is refused even though its strings
 and total bytes are inside `Limits`.
 
 ---

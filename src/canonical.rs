@@ -1602,8 +1602,10 @@ fn key_index(
 /// The tree hash memoises by node id — a shared subtree is hashed once
 /// — and therefore costs O(subtree nodes + payload bytes). It mirrors
 /// the render's distinctions exactly (same payload, same framed-only
-/// parts, secrets folded to the same constant), so a subtree's digest
-/// and its exact render agree on what counts as different content.
+/// parts; an unframed render folds every secret to one constant, a
+/// framed render carries each secret's Blake3 digest at its position
+/// — R2-INF-CANON-01), so a subtree's digest and its exact render
+/// agree on what counts as different content.
 ///
 /// The hashed form sorts before every exact render (it starts with a
 /// NUL byte, which no render's first byte can be), and the 64 MiB total
@@ -1623,12 +1625,13 @@ fn content_key_with(nodes: &[crate::ir::Inode], id: NodeId, framed: bool) -> Res
 ///
 /// The leading NUL byte is the point: no exact render starts with one
 /// (every render starts with a node tag, and even a framed secret
-/// renders as `6:SECRET`), so a hashed key can never equal — or sort
-/// among — the exact renders, and two hashed keys order by their digest
-/// alone. The mode letter keeps the framed and unframed digests
-/// visibly apart (they are computed from different content: the framed
-/// render carries length prefixes, named-unit names and schema-field
-/// slot markers the unframed one does not).
+/// renders as a length-prefixed `S:<hex digest>`), so a hashed key can
+/// never equal — or sort among — the exact renders, and two hashed keys
+/// order by their digest alone. The mode letter keeps the framed and
+/// unframed digests visibly apart (they are computed from different
+/// content: the framed render carries length prefixes, named-unit names,
+/// schema-field slot markers and secret digests at their positions the
+/// unframed one does not).
 fn hashed_key(digest: &[u8; 32], framed: bool) -> String {
     let mut key = String::with_capacity(72);
     key.push('\0');
@@ -1818,8 +1821,22 @@ fn render_key_prefix<'a>(
             sink.push_char('{');
             stack.push(RenderAction::Seq(node, 0));
         }
-        // A secret's content is never part of any key.
-        I::Secret(_) => sink.push_text(framed, "SECRET"),
+        // A secret's content is never part of any key. The unframed
+        // render folds every secret to one constant (the primary key
+        // is kept byte-identical); the framed render — used only to
+        // break ties between equal primary keys — carries the
+        // secret's Blake3 digest at its position, so two subjects that
+        // differ only in which secret sits where order differently
+        // instead of falling back to the arena id (R2-INF-CANON-01).
+        // A digest is order-revealing, not the bytes.
+        I::Secret(secret) => {
+            if framed {
+                let digest = crate::ir::hash_hex(blake3::hash(secret.expose()).as_bytes());
+                sink.push_text(framed, &format!("S:{digest}"));
+            } else {
+                sink.push_text(framed, "SECRET");
+            }
+        }
         I::SecretRef { locator } => {
             sink.push_char('S');
             stack.push(RenderAction::Visit(*locator));
@@ -2242,7 +2259,8 @@ fn digest_bool(hasher: &mut blake3::Hasher, value: bool) {
 /// digests, in `children()` order.
 ///
 /// This mirrors the exact render's distinctions exactly, and nothing
-/// else: secrets contribute the same fixed marker (never their bytes),
+/// else: an unframed secret contributes the same fixed marker, a framed
+/// one contributes its Blake3 digest (never the bytes, in either case),
 /// blob payloads contribute only their length, and no arena id is ever
 /// fed — so equal renders give equal digests, different renders give
 /// different digests (up to a Blake3 collision), and the digest can
@@ -2295,10 +2313,19 @@ fn digest_own(hasher: &mut blake3::Hasher, node: &crate::ir::Inode, framed: bool
                 digest_str(hasher, name);
             }
         }
-        // A secret's content is never part of any key.
-        I::Secret(_) => {
+        // A secret's content is never part of any key. The unframed
+        // digest folds every secret to one constant, mirroring the
+        // unframed render; the framed digest feeds the secret's Blake3
+        // digest instead, mirroring the framed render, so the hashed
+        // form of an over-budget framed key stays position-sensitive
+        // too (R2-INF-CANON-01).
+        I::Secret(secret) => {
             hasher.update(&[0x0a]);
-            digest_str(hasher, "SECRET");
+            if framed {
+                hasher.update(blake3::hash(secret.expose()).as_bytes());
+            } else {
+                digest_str(hasher, "SECRET");
+            }
         }
         I::SecretRef { .. } => {
             hasher.update(&[0x0b]);
@@ -2550,13 +2577,16 @@ fn break_key_ties(
                     continue;
                 }
                 let mut key = content_key_framed(nodes, entry.1)?;
-                // The render is not injective: it folds every secret to one
-                // constant, and two subjects that differ only in their
-                // annotations render the same. Ordering those by arena id let
-                // construction order reach the canonical bytes and the hash
-                // (cross-cutting pass 1, #1). The signature adds the redacted
-                // annotation multiset and a digest of every secret in the
-                // subtree; a digest is order-revealing, not the bytes.
+                // The render is not injective: two subjects that differ only
+                // in their annotations render the same. Ordering those by
+                // arena id let construction order reach the canonical bytes
+                // and the hash (cross-cutting pass 1, #1). The signature adds
+                // the redacted annotation multiset. Secrets need no separate
+                // digest list: the framed render carries each secret's
+                // Blake3 digest at its position, so two subjects that differ
+                // only in which secret sits where already render differently
+                // (R2-INF-CANON-01); the old sorted-digest append was
+                // position-blind and is dropped.
                 // Length-prefixed parts: the rendered annotation text can
                 // contain any separator, so an unframed join made
                 // `Intent("a|i:b")` collide with `Intent("a") + Intent("b")`
@@ -2566,11 +2596,6 @@ fn break_key_ties(
                     key.push_str(&part.len().to_string());
                     key.push(':');
                     key.push_str(&part);
-                }
-                key.push('#');
-                let digests = secret_digests(nodes, entry.1, total)?;
-                for digest in digests {
-                    key.push_str(&crate::ir::hash_hex(&digest));
                 }
                 *total = total.saturating_add(key.len());
                 if *total > MAX_ANNOTATION_KEY_BYTES {
@@ -2629,46 +2654,6 @@ fn annotation_signature(
     }
     parts.sort();
     Ok(parts)
-}
-
-/// BLAKE3 digests of every secret in a subtree, sorted.
-///
-/// The content key renders a secret as a constant, so two subjects holding
-/// different secrets tie. The digest orders them without putting the bytes into
-/// a `String` that would outlive the encoding.
-fn secret_digests(
-    nodes: &[crate::ir::Inode],
-    root: NodeId,
-    total: &mut usize,
-) -> Result<Vec<[u8; 32]>> {
-    let mut out = Vec::new();
-    if root.index() >= nodes.len() {
-        return Ok(out);
-    }
-    let mut seen = vec![false; nodes.len()];
-    let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        if id.index() >= nodes.len() || seen[id.index()] {
-            continue;
-        }
-        seen[id.index()] = true;
-        // The walk and each hash are work too: a tie group of many large
-        // subtrees would otherwise hash for free (pass 2, #5).
-        *total = total.saturating_add(1);
-        if let Inode::Secret(secret) = &nodes[id.index()] {
-            *total = total.saturating_add(32);
-            out.push(*blake3::hash(secret.expose()).as_bytes());
-        }
-        if *total > MAX_ANNOTATION_KEY_BYTES {
-            return Err(Error::Limit {
-                kind: "annotation key bytes",
-                limit: MAX_ANNOTATION_KEY_BYTES as u64,
-            });
-        }
-        stack.extend(nodes[id.index()].children());
-    }
-    out.sort();
-    Ok(out)
 }
 
 /// Deterministic pre-order numbering over the reachable graph.

@@ -18,7 +18,7 @@
 
 use active_infinity::{
     content_hash_hex, decode, decode_with, encode, validate_canonical, AnnotationKind, DecodeOpts,
-    InfinityModule, Inode, Limits, SecretBytes, UnitTag,
+    Error, InfinityModule, Inode, Limits, SecretBytes, UnitTag,
 };
 
 /// Assert a module encodes, validates canonical, decodes, and re-encodes
@@ -899,4 +899,408 @@ fn p11_sixty_annotation_image_decodes_under_strict() {
         "R2-INF-CANON-01 rework 5 #1: the 60-annotation image must decode under strict limits with canonical verification",
     );
     assert_fixed_point(&module, "p11");
+}
+
+/// R2-INF-CANON-01 rework 6 finding #2 (HIGH): the tie-break key is
+/// sharing-blind -- it expands a shared child once per occurrence, so a
+/// shared node and two distinct equal nodes hash identically. A =
+/// Array[W, W] and B = Array[P, Q], W/P/Q = Int(1), both annotated
+/// Intent("s"): the framed renders, own parts and subtree-annotation
+/// digests agree, so pre-fix the tie falls back to the arena id and the
+/// two arena orders (W,A,P,Q,B vs P,Q,B,W,A) encode to different bytes
+/// (reviewer hashes bf815d15... vs cdf8e1e8...). Post-fix the sharing
+/// structure is folded into the key and both orders encode identically.
+/// NOTE: no `assert_eq!(forward, reversed)` setup here -- PartialEq goes
+/// through `prepare()`, whose order-dependent tie-break IS the bug, so
+/// the two build orders are unequal pre-fix and equal post-fix (same
+/// pattern as p9).
+#[test]
+fn p12_shared_child_breaks_the_tie() {
+    fn sharing_blind_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let (a, b) = if swapped {
+            let p = module.push(Inode::Int(1));
+            let q = module.push(Inode::Int(1));
+            let b = module.push(Inode::Array {
+                elements: vec![p, q],
+            });
+            let w = module.push(Inode::Int(1));
+            let a = module.push(Inode::Array {
+                elements: vec![w, w],
+            });
+            (a, b)
+        } else {
+            let w = module.push(Inode::Int(1));
+            let a = module.push(Inode::Array {
+                elements: vec![w, w],
+            });
+            let p = module.push(Inode::Int(1));
+            let q = module.push(Inode::Int(1));
+            let b = module.push(Inode::Array {
+                elements: vec![p, q],
+            });
+            (a, b)
+        };
+        module.annotate(a, AnnotationKind::Intent("s".to_string()));
+        module.annotate(b, AnnotationKind::Intent("s".to_string()));
+        module
+    }
+    let forward = sharing_blind_module(false);
+    let reversed = sharing_blind_module(true);
+    let a = assert_fixed_point(&forward, "p12 forward");
+    let b = assert_fixed_point(&reversed, "p12 reversed");
+    println!("p12 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p12 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p12 bytes equal: {}", a == b);
+    assert_eq!(
+        a.len(),
+        512,
+        "R2-INF-CANON-01 rework 6 #2: the sharing-blind image must be 512 bytes (reviewer shape)"
+    );
+    assert_eq!(
+        b.len(),
+        512,
+        "R2-INF-CANON-01 rework 6 #2: the sharing-blind image must be 512 bytes (reviewer shape)"
+    );
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 6 #2: two arena orders of the same shared-child content encode to different bytes"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 6 #2: the two arena orders hash differently"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 6 #2: the two arena orders must be structurally equal"
+    );
+}
+
+/// R2-INF-CANON-01 rework 6 finding #2 (HIGH), repeat-identity
+/// variant: A = Array[W, X, W] vs B = Array[W, X, X], W/X both Int(1).
+/// The two walks visit equal digests in the order first, first, repeat,
+/// so a first/repeat marker alone cannot tell them apart -- the repeat
+/// must name WHICH earlier node it repeats (its first-visit position).
+/// Pre-fix both arena orders encode differently (arena-id fallback);
+/// post-fix identically.
+#[test]
+fn p13_repeat_position_breaks_the_tie() {
+    fn repeat_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let (a, b) = if swapped {
+            let x = module.push(Inode::Int(1));
+            let w = module.push(Inode::Int(1));
+            let b = module.push(Inode::Array {
+                elements: vec![w, x, x],
+            });
+            let a = module.push(Inode::Array {
+                elements: vec![w, x, w],
+            });
+            (a, b)
+        } else {
+            let w = module.push(Inode::Int(1));
+            let x = module.push(Inode::Int(1));
+            let a = module.push(Inode::Array {
+                elements: vec![w, x, w],
+            });
+            let b = module.push(Inode::Array {
+                elements: vec![w, x, x],
+            });
+            (a, b)
+        };
+        module.annotate(a, AnnotationKind::Intent("s".to_string()));
+        module.annotate(b, AnnotationKind::Intent("s".to_string()));
+        module
+    }
+    let forward = repeat_module(false);
+    let reversed = repeat_module(true);
+    let a = assert_fixed_point(&forward, "p13 forward");
+    let b = assert_fixed_point(&reversed, "p13 reversed");
+    println!("p13 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p13 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p13 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 6 #2: two arena orders of the same repeat-position content encode to different bytes"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 6 #2: the two arena orders hash differently"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 6 #2: the two arena orders must be structurally equal"
+    );
+}
+
+/// R2-INF-CANON-01 rework 6 finding #3 (MEDIUM): annotation-expression
+/// cycles pass the wire validator (`check_acyclic`/`check_depth` use
+/// content children only) but are refused at encode, so a lenient
+/// decode yields a module encode rejects. Two untied cyclic-expression
+/// images (a self-referential constraint and a two-node E1<->E2 cycle,
+/// both encodable because their expressions are untied: the E1/E2 pair carries distinct contents (Int(1) vs Int(2)), so no tie-break ever recurses into the cycle -- two Int(1) expressions would tie and the encoder would refuse with infinity/cycle before any image existed; and the subject carries an Intent, not a Constraint at E1, because a second annotation targeting E1 would list it twice among the expressions and the duplicate entry would run the tie-break on it alone)
+/// must be refused by lenient decode after the fix; pre-fix
+/// `decode_with(verify_canonical: false)` returns Ok.
+#[test]
+fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
+    // Self-expr variant.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let subject = module.push(Inode::Array {
+        elements: vec![root],
+    });
+    module.annotate(
+        subject,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: subject,
+        },
+    );
+    let image = encode(&module).expect("the untied self-expr module must encode");
+    let opts = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    match decode_with(&image, opts) {
+        Err(Error::Cycle { .. }) => {}
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 6 #3: lenient decode of the self-expr image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 6 #3: lenient decode of the self-expr image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+    // Two-node E1 <-> E2 cycle under one untied subject.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let e1 = module.push(Inode::Int(1));
+    let e2 = module.push(Inode::Int(2));
+    module.annotate(
+        e1,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: e2,
+        },
+    );
+    module.annotate(
+        e2,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: e1,
+        },
+    );
+    let subject = module.push(Inode::Array {
+        elements: vec![root],
+    });
+    // Intent, not a Constraint at E1: a second annotation targeting
+    // E1 would list it twice among the expressions and the duplicate
+    // entry would run the tie-break on it alone, recursing into the
+    // cycle (rework 6 fix1f).
+    module.annotate(subject, AnnotationKind::Intent("s".to_string()));
+    let image = encode(&module).expect("the untied E1<->E2 module must encode");
+    let opts = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    match decode_with(&image, opts) {
+        Err(Error::Cycle { .. }) => {}
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 6 #3: lenient decode of the E1<->E2 image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 6 #3: lenient decode of the E1<->E2 image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+}
+
+/// Rework 6 finding #1 (CRITICAL): a tied chain of constraint
+/// expressions longer than the annotation-depth cap (128) must refuse
+/// with `Error::Limit { kind: "annotation depth" }` -- on a 1 MiB
+/// stack, where the pre-fix code aborted with 0xC00000FD (measured:
+/// n=300 encodes, n=400 aborts). The 2,000-link chain is the triage's
+/// required refusal. The encode runs on a spawned 1 MiB thread, so
+/// the abort the pre-fix code would produce cannot take the test
+/// process down with it.
+#[test]
+fn p15_two_thousand_link_chain_refuses_on_a_small_stack() {
+    fn tied_chain_module(n: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut exprs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            exprs.push(module.push(Inode::Int(i as i64)));
+        }
+        for i in 0..n {
+            module.annotate(
+                exprs[i],
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[i + 1],
+                },
+            );
+        }
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(0));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[0],
+                },
+            );
+        }
+        module
+    }
+    let module = tied_chain_module(2000);
+    let result = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort");
+    match result {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 6 #1: the 2,000-link chain must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 6 #1: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 6 #1: the 2,000-link chain must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+}
+
+/// Rework 6 finding #1 (CRITICAL), regression guard: a shallow tied
+/// chain (100 links, under the 128 cap and under the measured 300-400
+/// abort threshold) must still encode on a 1 MiB stack.
+#[test]
+fn p16_shallow_chain_still_encodes_on_a_small_stack() {
+    fn tied_chain_module(n: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut exprs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            exprs.push(module.push(Inode::Int(i as i64)));
+        }
+        for i in 0..n {
+            module.annotate(
+                exprs[i],
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[i + 1],
+                },
+            );
+        }
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(0));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[0],
+                },
+            );
+        }
+        module
+    }
+    let module = tied_chain_module(100);
+    let image = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the 100-link chain must encode on a 1 MiB stack");
+    assert!(
+        !image.is_empty(),
+        "R2-INF-CANON-01 rework 6 #1: the 100-link chain must encode to a non-empty image"
+    );
+}
+
+/// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM), validator side: a
+/// 200-edge annotation chain on a DISTINCT subject encodes -- no tie
+/// break ever runs, so the encoder's recursion is never entered -- but
+/// both decode modes must refuse the image with the same
+/// `Error::Limit { kind: "annotation depth" }` the encoder would
+/// return for a tied chain that deep. The pre-fix lenient decode
+/// returned Ok for this shape.
+#[test]
+fn p17_lenient_decode_refuses_a_deep_expression_chain() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let mut exprs = Vec::with_capacity(200);
+    for i in 0..200 {
+        exprs.push(module.push(Inode::Int(i as i64)));
+    }
+    for i in 0..199 {
+        module.annotate(
+            exprs[i],
+            AnnotationKind::Constraint {
+                source: "chain".to_string(),
+                expr: exprs[i + 1],
+            },
+        );
+    }
+    let child = module.push(Inode::Int(0));
+    let subject = module.push(Inode::Array {
+        elements: vec![child],
+    });
+    module.annotate(
+        subject,
+        AnnotationKind::Constraint {
+            source: "chain".to_string(),
+            expr: exprs[0],
+        },
+    );
+    let image = encode(&module).expect("the distinct-subject 200-chain must encode");
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..Default::default()
+    };
+    match decode_with(&image, lenient) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 6 #1/#3: the 200-chain image must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 6 #1/#3: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 6 #1/#3: lenient decode of the 200-chain image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    match decode(&image) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "annotation depth");
+            assert_eq!(limit, 128);
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 6 #1/#3: default decode of the 200-chain image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
 }

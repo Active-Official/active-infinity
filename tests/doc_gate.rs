@@ -191,6 +191,14 @@ fn security_spec_names_the_secret_ordering_premise() {
         spec.contains("is an oracle export"),
         "security spec must state that an embedder returning a hash for a secret-bearing mutation is an oracle export"
     );
+    assert!(
+        spec.contains("annotations are redacted, so no secret material enters through them"),
+        "security spec must state that annotations are redacted, so no secret material enters through the annotation digest (rework 6 #7)"
+    );
+    assert!(
+        spec.contains("reaches the key through the framed render of that content"),
+        "security spec must state that a secret inside an expression's content reaches the key through the framed render (rework 6 #7)"
+    );
 }
 
 /// R2-INF-CANON-01 rework 3 finding #4: the layout spec must document
@@ -238,6 +246,14 @@ fn layout_spec_documents_the_annotation_key_work_budget() {
     assert!(
         spec.contains("cycle is refused with `infinity/cycle`"),
         "layout spec must state the annotation-expression cycle policy (rework 5 #2)"
+    );
+    assert!(
+        spec.contains("max_decoded_bytes` alone does not bound the proof"),
+        "layout spec must state that max_decoded_bytes alone does not bound the proof (rework 6 #4)"
+    );
+    assert!(
+        spec.contains("64 MiB parts / 80 MiB work + memo envelope"),
+        "layout spec must state the 64 MiB parts / 80 MiB work + memo envelope for the proof (rework 6 #4)"
     );
 }
 

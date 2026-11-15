@@ -150,6 +150,7 @@ impl<'a> Validated<'a> {
         validated.check_extensions()?;
         validated.check_reachability()?;
         validated.check_acyclic()?;
+        validated.check_annotation_depth()?;
         validated.check_depth(limits)?;
 
         if opts.verify_hash {
@@ -2433,6 +2434,54 @@ impl<'a> Validated<'a> {
     /// The depth ceiling would also stop a cycle, but it would report `depth`;
     /// a peer needs to distinguish "too deep" from "cyclic" (the text language
     /// treats a cycle as fatal before any value exists).
+    /// Annotation-expression edges as a compressed sparse row
+    /// (offsets, targets): for node `n`,
+    /// `targets[offsets[n]..offsets[n + 1]]` are the constraint-expression
+    /// targets of its annotations. Rework 6 finding #3 (MEDIUM):
+    /// `check_acyclic`/`check_depth` used content children only, so a
+    /// cyclic (or deep) expression annotation passed validation while
+    /// encode refused it. Built from the annotations section, which
+    /// `check_annotations` has already validated (every constraint
+    /// `b < node_count`, every subject in range) before these checks
+    /// run. Two linear passes, one allocation per row set -- the
+    /// per-node re-scan a naive lookup would need is quadratic on a
+    /// module with many annotations.
+    fn annotation_expr_csr(&self) -> Result<(Vec<u32>, Vec<u32>)> {
+        let count = self.node_count() as usize;
+        let ann_count = self.header.span(Section::Annotations).count;
+        // Counts are stored UNSHIFTED (offsets[n] = node n's edge
+        // count); the prefix-sum loop below turns them into starts, with
+        // offsets[count] as the total. Storing them shifted
+        // (offsets[n + 1]) with this loop moved every node's targets
+        // into the next node's range and dropped the last node's
+        // entirely -- a self-loop on the last node vanished, so
+        // check_acyclic returned Ok for it (rework 6 fix1d).
+        let mut offsets = vec![0u32; count + 1];
+        for index in 0..ann_count {
+            let (node, kind, _, _) = self.annotation(index)?;
+            if kind == crate::layout::ANN_KIND_CONSTRAINT {
+                offsets[node as usize] = offsets[node as usize].saturating_add(1);
+            }
+        }
+        let mut running = 0u32;
+        for slot in offsets.iter_mut() {
+            let here = *slot;
+            *slot = running;
+            running = running.saturating_add(here);
+        }
+        let mut targets = vec![0u32; running as usize];
+        let mut cursor = offsets.clone();
+        for index in 0..ann_count {
+            let (node, kind, _, b) = self.annotation(index)?;
+            if kind == crate::layout::ANN_KIND_CONSTRAINT {
+                let slot = &mut cursor[node as usize];
+                targets[*slot as usize] = b;
+                *slot = slot.saturating_add(1);
+            }
+        }
+        Ok((offsets, targets))
+    }
+
     fn check_acyclic(&self) -> Result<()> {
         let count = self.node_count();
         // Kahn's algorithm: peel nodes with no incoming edge. It is O(V + E)
@@ -2440,6 +2489,10 @@ impl<'a> Validated<'a> {
         // first search would re-derive a wide node's children once per edge and
         // turn a 64k-field table into a quadratic validation. Counts saturate:
         // an in-degree above `u32::MAX` needs more edges than `max_edges` allows.
+        // Rework 6 finding #3 (MEDIUM): the expression edges join the
+        // content edges here and in the peel below -- a cycle through an
+        // annotation expression is a cycle in the combined graph.
+        let (offsets, targets) = self.annotation_expr_csr()?;
         let mut incoming = vec![0u32; count as usize];
         let mut scratch: Vec<u32> = Vec::new();
         for node in 0..count {
@@ -2447,6 +2500,12 @@ impl<'a> Validated<'a> {
             self.node_children_into(&rec, &mut scratch)?;
             for child in &scratch {
                 let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
                 *slot = slot.saturating_add(1);
             }
         }
@@ -2466,6 +2525,15 @@ impl<'a> Validated<'a> {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(*child);
+                }
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }
@@ -2546,6 +2614,11 @@ impl<'a> Validated<'a> {
         // A topological sweep, so each edge is examined exactly once. The old
         // cursor walk re-derived a node's children every time its depth grew,
         // which is quadratic on wide nodes and polynomial on diamond graphs.
+        // Rework 6 finding #3 (MEDIUM): the expression edges join the
+        // content edges -- a node's depth is its depth in the combined
+        // graph, so a long expression chain counts against `max_depth`
+        // exactly as a long content chain does.
+        let (offsets, targets) = self.annotation_expr_csr()?;
         let mut incoming = vec![0u32; count as usize];
         let mut scratch: Vec<u32> = Vec::new();
         for node in 0..count {
@@ -2553,6 +2626,12 @@ impl<'a> Validated<'a> {
             self.node_children_into(&rec, &mut scratch)?;
             for child in &scratch {
                 let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
                 *slot = slot.saturating_add(1);
             }
         }
@@ -2594,6 +2673,95 @@ impl<'a> Validated<'a> {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(*child);
+                }
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                if next > limits.max_depth {
+                    return Err(Error::Depth {
+                        limit: limits.max_depth,
+                    });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
+        }
+        if processed != count {
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        Ok(())
+    }
+
+    /// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM): bound the
+    /// annotation-edge chain a module may carry, in the validator.
+    ///
+    /// The encoder refuses annotation-edge chains deeper than
+    /// `MAX_ANNOTATION_SIGNATURE_DEPTH` (128 -- the recursion in
+    /// `annotation_signature` overflowed a 1 MiB stack around 300-400
+    /// edges); the validator must refuse the same shapes, or an image
+    /// with a 200-edge chain would decode and then fail to re-encode.
+    /// A longest-path sweep over the expression edges only -- content
+    /// edges do not grow an annotation chain -- with the same error
+    /// the encoder returns, so both paths agree. A chain of 128 edges
+    /// is allowed; the 129th refuses. Runs after `check_acyclic` (the
+    /// combined graph is acyclic by then) and before `check_depth`.
+    fn check_annotation_depth(&self) -> Result<()> {
+        let count = self.node_count();
+        if count == 0 {
+            return Ok(());
+        }
+        let (offsets, targets) = self.annotation_expr_csr()?;
+        let mut incoming = vec![0u32; count as usize];
+        for node in 0..count {
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_add(1);
+            }
+        }
+        // `depth` starts at 1 per node, as in `check_depth`: the head of
+        // a 128-edge chain sits at depth 128, and its 129th target trips
+        // the cap -- the same boundary the encoder enforces.
+        let mut depth = vec![1u32; count as usize];
+        let mut queue: std::collections::VecDeque<u32> = incoming
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| node as u32)
+            .collect();
+        if queue.is_empty() {
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        let mut processed = 0u32;
+        while let Some(node) = queue.pop_front() {
+            processed += 1;
+            let next = depth[node as usize].saturating_add(1);
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                if next > crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u32 {
+                    return Err(Error::Limit {
+                        kind: "annotation depth",
+                        limit: crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                    });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }

@@ -1559,6 +1559,21 @@ fn remap_node_in_place(node: &mut Inode, remap: &[NodeId]) -> Result<()> {
 /// (`infinity/limit`) instead of driving peak memory to the sum.
 pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 
+/// Maximum annotation-edge depth one ordering pass will recurse
+/// (rework 6 finding #1, CRITICAL).
+///
+/// `annotation_signature` recurses once per constraint-expression edge,
+/// and a chain of such edges aborted a 1 MiB stack between 300 and 400
+/// edges (measured 2026-11-15: n=300 encodes, n=400 aborts with
+/// 0xC00000FD, ~3 KiB of frame per edge). The cap is therefore 128 --
+/// 128 x ~3 KiB is ~384 KiB worst case, 2.3-3.1x under the measured
+/// threshold -- not `Limits::default().max_depth` (4096), which would
+/// need ~12 MiB of stack. The validator enforces the same cap
+/// (`validate::check_annotation_depth`), so decode and encode refuse
+/// the same shapes. A chain of 128 edges is allowed; the 129th refuses
+/// with `Error::Limit { kind: "annotation depth", limit: 128 }`.
+pub(crate) const MAX_ANNOTATION_SIGNATURE_DEPTH: usize = 128;
+
 /// Cumulative work budget for one annotation-ordering pass
 /// (R2-INF-CANON-01 re-review #1 HIGH).
 ///
@@ -1605,14 +1620,22 @@ pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 /// the test must be re-measured, never silently weakened.
 pub(crate) const MAX_KEY_WORK_BYTES: usize = 80 << 20;
 
-/// Cap on each pass digest memo (`KeyWork::subtree_digests` and
+/// Cap on each pass digest memo (`KeyWork::secret_digests`,
+/// `KeyWork::subtree_digests` and
 /// `KeyWork::subtree_annotation_digests`), in stored digest bytes:
 /// 1 MiB of digests is 32,768 entries. A walk shares its nodes with
 /// later walks while the memo holds less than this; past the cap the
 /// insert is skipped, so the memo stays bounded (the transient rework 3
 /// finding #7a was fixing -- one entry per node per mode, ~200 MB for a
 /// 4M-node subject) and a later walk re-walks the un-memoised nodes,
-/// charged to the work budget (rework 4 finding #3, MEDIUM).
+/// charged to the work budget (rework 4 finding #3, MEDIUM). The
+/// secret-digest memo was the exception (rework 6 finding #6, LOW):
+/// it inserted unconditionally, so a tied subject with up to
+/// `max_secrets` zero-length secrets filled ~50-70 MB -- an empty
+/// secret charges 0 bytes, so the work budget never tripped. The
+/// digest is still computed and used past the cap, just not memoised.
+/// Each entry is one 32-byte digest plus the map overhead, so the cap
+/// bounds the memo near 1 MiB of digests.
 pub(crate) const MAX_PASS_DIGEST_MEMO_BYTES: usize = 1 << 20;
 
 /// `MAX_PASS_DIGEST_MEMO_BYTES` in entries: one digest is 32 bytes.
@@ -1945,6 +1968,17 @@ fn note_annotation_signature_parts_bytes(retained: usize) {
     MAX_ANNOTATION_SIGNATURE_PARTS_BYTES.with(|max| max.set(max.get().max(retained)));
 }
 
+/// Test-only reset of `MAX_ANNOTATION_SIGNATURE_PARTS_BYTES`.
+/// Rework 6 finding #8 (LOW): the counter is a thread high-water
+/// mark, so a test that asserts on it must reset it first -- otherwise
+/// a large parts build by an earlier test on the same thread leaks
+/// into the reading. The #1 test calls this at its start, and the
+/// scoping test below proves the reset works.
+#[cfg(test)]
+fn reset_max_annotation_signature_parts_bytes() {
+    MAX_ANNOTATION_SIGNATURE_PARTS_BYTES.with(|max| max.set(0));
+}
+
 /// Render a subject's content key exactly, or report that it runs past
 /// `budget` bytes.
 ///
@@ -2121,7 +2155,14 @@ fn render_key_prefix<'a>(
                         #[cfg(test)]
                         note_secret_digest_hash();
                         let digest = *blake3::hash(secret.expose()).as_bytes();
-                        work.secret_digests.insert(node_id, digest);
+                        // Rework 6 finding #6 (LOW): bound the memo
+                        // like the other two pass memos. Past the cap
+                        // the digest is still used for this render,
+                        // just not stored -- a later occurrence
+                        // re-hashes, charged to the work budget.
+                        if work.secret_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
+                            work.secret_digests.insert(node_id, digest);
+                        }
                         digest
                     }
                 };
@@ -2744,7 +2785,12 @@ fn digest_own(
                         #[cfg(test)]
                         note_secret_digest_hash();
                         let digest = *blake3::hash(secret.expose()).as_bytes();
-                        work.secret_digests.insert(id, digest);
+                        // Rework 6 finding #6 (LOW): bound the memo
+                        // like the other two pass memos (see the
+                        // render site above).
+                        if work.secret_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
+                            work.secret_digests.insert(id, digest);
+                        }
                         digest
                     }
                 };
@@ -3035,7 +3081,7 @@ fn break_key_ties(
                 // and the tie fell back to the arena id (pass 2, #2).
                 key.push('#');
                 let (parts, billable) =
-                    annotation_signature(nodes, annotation_index, entry.1, work, &mut visiting)?;
+                    annotation_signature(nodes, annotation_index, entry.1, work, &mut visiting, 0)?;
                 for part in &parts {
                     key.push_str(&part.len().to_string());
                     key.push(':');
@@ -3066,13 +3112,29 @@ fn break_key_ties(
                     nodes,
                     entry.1,
                     annotation_index,
-                    &parts,
-                    billable,
+                    (&parts, billable),
                     work,
                     &mut visiting,
+                    0,
                 )?;
                 key.push('#');
                 key.push_str(&crate::ir::hash_hex(&annotation_digest));
+                // Rework 6 finding #2 (HIGH): the sharing-structure
+                // digest closes the key over HOW the subject shares
+                // its nodes. The render, the signature and the
+                // annotation digest above all expand a shared child
+                // once per occurrence, so without this a shared node
+                // and two distinct equal nodes tied and the order fell
+                // back to the arena id. The digest is computed fresh
+                // per subject (its repeat positions are
+                // walk-prefix dependent) and charged to the pass work
+                // budget; it changes tie-break bytes for tied
+                // subjects, so it ships with the pending #2 dialect
+                // decision.
+                let sharing_digest =
+                    sharing_structure_digest(nodes, annotation_index, entry.1, work)?;
+                key.push('#');
+                key.push_str(&crate::ir::hash_hex(&sharing_digest));
                 *total = total.saturating_add(key.len());
                 if *total > MAX_ANNOTATION_KEY_BYTES {
                     return Err(Error::Limit {
@@ -3138,6 +3200,7 @@ fn annotation_signature(
     id: NodeId,
     work: &mut KeyWork,
     visiting: &mut HashSet<NodeId>,
+    depth: usize,
 ) -> Result<(Vec<String>, usize)> {
     let mut parts: Vec<String> = Vec::new();
     let mut billable = 0usize;
@@ -3146,6 +3209,18 @@ fn annotation_signature(
     // the build before the parts outgrow the cap -- and so the test
     // counter can observe the largest parts vector one call built.
     let mut retained = 0usize;
+    // Rework 6 finding #1 (CRITICAL): bound the annotation-edge
+    // recursion. `depth` counts constraint-expression edges from the
+    // tie-break subject; past the cap the call refuses instead of
+    // growing the stack until it overflows (a 300-400 edge chain
+    // aborted a 1 MiB stack pre-fix). The check is first: a node past
+    // the cap refuses even before the cycle guard runs.
+    if depth > MAX_ANNOTATION_SIGNATURE_DEPTH {
+        return Err(Error::Limit {
+            kind: "annotation depth",
+            limit: MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+        });
+    }
     // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard.
     // `visiting` is the chain of nodes whose annotation digest is being
     // computed up the stack (this call, plus every ancestor
@@ -3233,16 +3308,22 @@ fn annotation_signature(
                 // prefix is needed to keep the part unambiguous. This
                 // changes tie-break bytes for tied subjects; it ships
                 // with the pending #2 dialect decision.
-                let (expr_parts, expr_billable) =
-                    annotation_signature(nodes, annotation_index, *expr, work, visiting)?;
+                let (expr_parts, expr_billable) = annotation_signature(
+                    nodes,
+                    annotation_index,
+                    *expr,
+                    work,
+                    visiting,
+                    depth + 1,
+                )?;
                 let expr_digest = subtree_annotation_digest(
                     nodes,
                     *expr,
                     annotation_index,
-                    &expr_parts,
-                    expr_billable,
+                    (&expr_parts, expr_billable),
                     work,
                     visiting,
+                    depth + 1,
                 )?;
                 // Rework 3 finding #3 (MEDIUM): the part is
                 // length-prefixed on BOTH attacker-controlled
@@ -3393,11 +3474,16 @@ fn subtree_annotation_digest(
     nodes: &[crate::ir::Inode],
     root: NodeId,
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
-    root_parts: &[String],
-    root_billable: usize,
+    root_sig: (&[String], usize),
     work: &mut KeyWork,
     visiting: &mut HashSet<NodeId>,
+    depth: usize,
 ) -> Result<[u8; 32]> {
+    // The root's signature is one value -- the parts plus the billable
+    // bytes of a single `annotation_signature` call -- so it arrives
+    // as one tuple (rework 6 fix1b: the separate params plus the depth
+    // bound put this function over clippy's 7-argument limit).
+    let (root_parts, root_billable) = root_sig;
     let Some(root_node) = nodes.get(root.index()) else {
         return Err(Error::EncodeDangling(root.0));
     };
@@ -3485,7 +3571,11 @@ fn subtree_annotation_digest(
             // Charge the walk: one unit per node plus the annotation
             // bytes hashed for it (rework 4 finding #1).
             let (parts, billable) =
-                annotation_signature(nodes, annotation_index, child, work, visiting)?;
+                // Content edges do not grow an annotation chain: the
+                // child is reached from this walk's root by content, so
+                // its own expression edges are counted from the same
+                // depth the root was counted from.
+                annotation_signature(nodes, annotation_index, child, work, visiting, depth)?;
             work.charge(1 + billable)?;
             stack.push(AnnotationDigestFrame::new(child, node.children(), &parts));
             continue;
@@ -3511,6 +3601,92 @@ fn subtree_annotation_digest(
         }
     }
     unreachable!("the stack starts non-empty and only empties by returning the root digest");
+}
+
+/// The sharing-structure digest of a subject's combined graph
+/// (rework 6 finding #2, HIGH).
+///
+/// The framed render, the annotation signature and the
+/// subtree-annotation digest all expand a shared child once per
+/// occurrence, so a shared node and two distinct equal nodes hash
+/// identically -- `Array[W, W]` and `Array[P, Q]` with W/P/Q all
+/// `Int(1)` tied, and the tie fell back to the arena id, so two arena
+/// orders of one content encoded to different bytes (the
+/// `bf815d15...` vs `cdf8e1e8...` hashes). This digest folds the
+/// sharing structure into the tie key: an iterative pre-order walk
+/// over the subject's combined graph (content children in order, then
+/// annotation-expression edges sorted by framed subtree digest),
+/// emitting per occurrence the node's framed subtree digest, a
+/// first-visit / repeat marker, and the position of the node's FIRST
+/// visit -- so a repeat names which node it repeats, and two subjects
+/// that differ only in which node repeats where digest differently.
+/// First-visit-only expansion, so the walk terminates even on cycles;
+/// the per-occurrence digest comes from the pass memo
+/// (`subtree_digest`, framed), never re-walked. Each visit charges 1
+/// to the pass work budget. The digest is walk-prefix dependent by
+/// construction (a repeat's first-visit position depends on what the
+/// walk saw before it), so it is computed fresh per subject and never
+/// memoised across walks.
+///
+/// Residual (rework 6, follow-up): two annotation expressions of one
+/// node with the SAME subtree digest but different sharing structure
+/// keep annotation-list order, which is arena-dependent; sorting by
+/// digest alone cannot order them. The reported shapes carry no
+/// expression edges, so this does not affect them.
+fn sharing_structure_digest(
+    nodes: &[crate::ir::Inode],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
+    root: NodeId,
+    work: &mut KeyWork,
+) -> Result<[u8; 32]> {
+    if nodes.get(root.index()).is_none() {
+        return Err(Error::EncodeDangling(root.0));
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut first_pos: HashMap<NodeId, u64> = HashMap::new();
+    let mut position: u64 = 0;
+    let mut stack: Vec<NodeId> = vec![root];
+    while let Some(id) = stack.pop() {
+        // Charge the visit: one unit per occurrence, first or repeat.
+        work.charge(1)?;
+        let digest = subtree_digest(nodes, id, true, work)?;
+        let is_first = !first_pos.contains_key(&id);
+        if is_first {
+            first_pos.insert(id, position);
+        }
+        let first = first_pos[&id];
+        if is_first {
+            hasher.update(&[0x01]);
+        } else {
+            hasher.update(&[0x00]);
+        }
+        hasher.update(&first.to_le_bytes());
+        hasher.update(&digest);
+        if is_first {
+            // Expand once: the annotation-expression edges, sorted by
+            // their framed subtree digest (arena-independent; equal
+            // digests keep annotation-list order -- see the residual
+            // above), then the content children in order. Pushed
+            // reversed so they pop in order, children first.
+            let mut expr_digests: Vec<(NodeId, [u8; 32])> = Vec::new();
+            if let Some(anns) = annotation_index.get(&id) {
+                for ann in anns {
+                    if let AnnotationKind::Constraint { expr, .. } = &ann.kind {
+                        expr_digests.push((*expr, subtree_digest(nodes, *expr, true, work)?));
+                    }
+                }
+            }
+            expr_digests.sort_by_key(|(_, digest)| *digest);
+            for (expr, _) in expr_digests.into_iter().rev() {
+                stack.push(expr);
+            }
+            for child in nodes[id.index()].children().into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        position = position.saturating_add(1);
+    }
+    Ok(*hasher.finalize().as_bytes())
 }
 
 /// Deterministic pre-order numbering over the reachable graph.
@@ -3831,9 +4007,11 @@ mod redaction_cost_tests {
 mod framed_secret_digest_memo_tests {
     use super::{
         annotation_signature, annotation_signature_scans, canonical_order, content_key,
-        content_key_framed, max_annotation_signature_parts_bytes, render_key_exact,
-        secret_digest_hash_calls, subtree_annotation_digest, subtree_digest, Error, KeyWork,
-        MAX_ANNOTATION_KEY_BYTES,
+        content_key_framed, max_annotation_signature_parts_bytes,
+        note_annotation_signature_parts_bytes, render_key_exact,
+        reset_max_annotation_signature_parts_bytes, secret_digest_hash_calls,
+        subtree_annotation_digest, subtree_digest, Error, KeyWork, MAX_ANNOTATION_KEY_BYTES,
+        MAX_PASS_DIGEST_MEMO_ENTRIES,
     };
     use crate::ir::{
         Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
@@ -4447,16 +4625,16 @@ mod framed_secret_digest_memo_tests {
             let mut work = KeyWork::new();
             let mut visiting = std::collections::HashSet::new();
             let (parts, billable) =
-                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting)
+                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting, 0)
                     .expect("the root parts must build");
             subtree_annotation_digest(
                 &nodes,
                 subject,
                 &index,
-                &parts,
-                billable,
+                (&parts, billable),
                 &mut work,
                 &mut visiting,
+                0,
             )
             .expect("the digest must compute for a valid subtree")
         }
@@ -4538,6 +4716,10 @@ mod framed_secret_digest_memo_tests {
     /// 1 MiB render budget).
     #[test]
     fn annotation_signature_parts_are_bounded_by_the_key_cap() {
+        // Rework 6 finding #8 (LOW): reset the thread high-water mark
+        // first -- an earlier test on this thread may have built large
+        // parts, and the assertion below reads this test's calls only.
+        reset_max_annotation_signature_parts_bytes();
         let mut module = InfinityModule::new();
         let root = module.push(Inode::Int(0));
         module.set_root(Some(root));
@@ -4680,16 +4862,16 @@ mod framed_secret_digest_memo_tests {
             let mut work = KeyWork::new();
             let mut visiting = std::collections::HashSet::new();
             let (parts, billable) =
-                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting)
+                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting, 0)
                     .expect("the root parts must build");
             subtree_annotation_digest(
                 &nodes,
                 subject,
                 &index,
-                &parts,
-                billable,
+                (&parts, billable),
                 &mut work,
                 &mut visiting,
+                0,
             )
             .expect("the digest must compute for a valid subtree")
         }
@@ -4825,6 +5007,105 @@ mod framed_secret_digest_memo_tests {
         assert_eq!(
             deduped[1], subjects[1],
             "R2-INF-CANON-01 rework 5 #5: the deduped order must place the \"b\" subject first"
+        );
+    }
+    /// Rework 6 finding #6 (LOW): `KeyWork::secret_digests` is inserted
+    /// unconditionally and never charged for a zero-length secret, so a
+    /// tied subject with up to `max_secrets` (1M default) zero-length
+    /// secrets fills ~50-70 MB at ~1 byte charged per node, outside the
+    /// documented 64/80 MiB proof envelope. 40,000 distinct empty
+    /// secrets rendered framed through one pass must leave at most
+    /// `MAX_PASS_DIGEST_MEMO_ENTRIES` memo entries (the same cap as the
+    /// other two pass memos); pre-fix the memo holds all 40,000. The
+    /// renders must still carry the right digest for every secret -- the
+    /// cap only drops the memo entry, never the hash. The digest path
+    /// (`digest_own`, via `subtree_digest`) is pinned the same way with
+    /// a fresh pass.
+    #[test]
+    fn secret_digests_memo_is_bounded() {
+        let empty_hex = crate::ir::hash_hex(blake3::hash(b"").as_bytes());
+        // Render path: 40,000 distinct empty-secret nodes, one pass.
+        let mut work = KeyWork::new();
+        let nodes: Vec<Inode> = (0..40_000)
+            .map(|_| Inode::Secret(SecretBytes::from("")))
+            .collect();
+        for (index, _) in nodes.iter().enumerate() {
+            let rendered = render_key_exact(&nodes, NodeId(index as u32), true, 1 << 20, &mut work)
+                .expect("the render must succeed")
+                .expect("the empty-secret render must fit");
+            assert!(
+                rendered.contains(&empty_hex),
+                "R2-INF-CANON-01 rework 6 #6: the framed render of an empty secret must carry the blake3 of the empty string"
+            );
+        }
+        assert!(
+            work.secret_digests.len() <= MAX_PASS_DIGEST_MEMO_ENTRIES,
+            "R2-INF-CANON-01 rework 6 #6: the secret-digest memo held {} entries for 40,000 empty secrets; it must stay within the pass-memo cap of {}",
+            work.secret_digests.len(),
+            MAX_PASS_DIGEST_MEMO_ENTRIES
+        );
+        // Digest path: one table holding 40,000 empty secrets, one pass.
+        let mut fields = Vec::with_capacity(40_000);
+        for index in 0..40_000 {
+            fields.push((format!("f{index}"), NodeId(index as u32)));
+        }
+        let mut digest_nodes = nodes;
+        digest_nodes.push(Inode::Table { fields });
+        let table = NodeId((digest_nodes.len() - 1) as u32);
+        let mut work = KeyWork::new();
+        let _digest = subtree_digest(&digest_nodes, table, true, &mut work)
+            .expect("the digest must compute for a valid subtree");
+        assert!(
+            work.secret_digests.len() <= MAX_PASS_DIGEST_MEMO_ENTRIES,
+            "R2-INF-CANON-01 rework 6 #6: the secret-digest memo held {} entries on the digest path; it must stay within the pass-memo cap of {}",
+            work.secret_digests.len(),
+            MAX_PASS_DIGEST_MEMO_ENTRIES
+        );
+    }
+
+    /// Rework 6 finding #8 (LOW): the parts-bytes counter is a thread
+    /// high-water mark, so an assertion on it is meaningless unless the
+    /// test resets it first. This test proves the reset works: note a
+    /// huge value (simulating an earlier test on this thread having
+    /// built large parts), reset, read 0, then run one small signature
+    /// call and assert the max is that call's bytes only -- not the
+    /// noted 100 MB.
+    #[test]
+    fn max_annotation_signature_parts_bytes_is_scoped_by_reset() {
+        note_annotation_signature_parts_bytes(100_000_000);
+        reset_max_annotation_signature_parts_bytes();
+        assert_eq!(
+            max_annotation_signature_parts_bytes(),
+            0,
+            "R2-INF-CANON-01 rework 6 #8: the reset must clear the thread high-water mark"
+        );
+        // One small signature call: a subject with a single short Intent.
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let subject = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(subject, AnnotationKind::Intent("s".to_string()));
+        let mut index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+            std::collections::HashMap::new();
+        for ann in module.annotations() {
+            index.entry(ann.node).or_default().push(ann);
+        }
+        let mut work = KeyWork::new();
+        let mut visiting = std::collections::HashSet::new();
+        let (parts, _) =
+            annotation_signature(module.nodes(), &index, subject, &mut work, &mut visiting, 0)
+                .expect("the small signature must build");
+        assert_eq!(
+            parts,
+            vec!["i:s".to_string()],
+            "R2-INF-CANON-01 rework 6 #8: the small signature must be one part"
+        );
+        assert_eq!(
+            max_annotation_signature_parts_bytes(),
+            "i:s".len(),
+            "R2-INF-CANON-01 rework 6 #8: after the reset, the max must be this call's bytes only, not the noted 100 MB"
         );
     }
 }

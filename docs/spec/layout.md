@@ -512,10 +512,17 @@ canonical image reproduces it byte for byte:
    edges too (rework 5 finding #2): each constraint part binds the
    expression node's annotation digest, computed recursively, so two
    subjects differing only in an expression node's own annotations
-   still order by the digest instead of falling back to arena id. Only
-   subjects identical in framed render, own annotations, descendant
-   annotations AND annotation-expression annotations fall back to
-   arena id, and those are interchangeable. An annotation-expression
+   still order by the digest instead of falling back to arena id.
+   The sharing-structure digest is appended last (rework 6 finding
+   #2): a Blake3 hash of the subject's combined graph walked once
+   per occurrence, marking each node first-visit or repeat with the
+   position of its first visit, so two subjects that differ only in
+   which node is shared -- `Array[W, W]` vs `Array[P, Q]` with W/P/Q
+   equal -- still order by structure instead of falling back to arena
+   id. Only subjects identical in framed render, own annotations,
+   descendant annotations, annotation-expression annotations AND
+   sharing structure fall back to arena id, and those are
+   interchangeable. An annotation-expression
    cycle is refused with `infinity/cycle` at encode time.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
@@ -544,9 +551,16 @@ on trust. Canonicality is proved by decoding and re-encoding and comparing
 bytes; the proof is on by default (INF-02), so the default entry points
 (`decode`, `validate`, `decode_provenance`, `decode_annotations`,
 `content_hash`) refuse a structurally valid image that is not exactly the
-canonical encoding of its own content (`infinity/not-canonical`). The proof's
-allocation is bounded by `Limits::max_decoded_bytes` (INF-01), so the extra
-work an attacker can force with a single request is capped instead of open.
+canonical encoding of its own content (`infinity/not-canonical`). The
+re-encoded image itself is bounded by `Limits::max_decoded_bytes`
+(INF-01), but the proof's annotation-key work is bounded separately:
+retained tie-break parts are capped incrementally at 64 MiB and the
+ordering pass's work at 80 MiB (rework 5 finding #1). The envelope
+is 64 MiB parts / 80 MiB work + memo envelope, so a ~1 MiB image can
+still spend up to ~64 MiB of parts and ~80 MiB of key work during
+the proof, and `max_decoded_bytes` alone does not bound the proof.
+The extra work an attacker can force with a single request is capped
+by that envelope instead of open.
 The structural validation underneath the proof is bounded by
 `Limits::max_working_bytes` (INF-06).
 
@@ -778,7 +792,9 @@ stored count, so a hostile image whose node references outnumber its edge table
 cannot grow the comparison toward the total-reference bound. The provenance
 projection guard uses the same budget. The canonical proof's decode+encode is
 not in this budget: its decode leg is bounded by `max_decoded_bytes` and its
-encode leg builds a second image of about the input size. The total-byte and
+encode leg re-encodes the module, which can spend up to ~64 MiB of retained
+parts and ~80 MiB of key work proving a ~1 MiB image (§6.1) -- not a
+second image of about the input size. The total-byte and
 string-heap ceilings are checked before anything is decoded, and the depth
 ceiling applies to **every** root (module root, bindings, annotation subjects) —
 a second shallow root cannot hide a deep chain. Defaults accept

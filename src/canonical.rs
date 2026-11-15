@@ -1542,6 +1542,62 @@ fn remap_node_in_place(node: &mut Inode, remap: &[NodeId]) -> Result<()> {
 /// (`infinity/limit`) instead of driving peak memory to the sum.
 pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 
+/// Cumulative work budget for one annotation-ordering pass
+/// (R2-INF-CANON-01 re-review #1 HIGH).
+///
+/// The per-key ceiling (`MAX_ANNOTATION_KEY_BYTES`) bounds the keys a
+/// pass *keeps*; it does not bound the work a pass *does*. A module with
+/// N tied subjects sharing one large secret (or one large subtree) made
+/// every subject re-hash the shared bytes -- N x shared bytes of Blake3
+/// -- while charging only the ~72-byte framed key each. This budget
+/// charges every rendered byte, every subtree node walked, and every
+/// secret/payload byte hashed, and fails closed with `infinity/limit`
+/// ("annotation key work") when a pass spends more than 64 MiB of it --
+/// the same scale as `MAX_REDACTION_SCAN_BYTES` and
+/// `MAX_ANNOTATION_KEY_BYTES`.
+pub(crate) const MAX_KEY_WORK_BYTES: usize = 64 << 20;
+
+/// Shared state for one annotation-ordering pass (`canonical_order`).
+///
+/// The framed secret digests and the subtree digests are memoised for
+/// the duration of the pass, not per render: two tied subjects sharing
+/// one secret node (or one subtree) hash it once per pass, not once per
+/// subject. `spent` is the cumulative work counter charged by
+/// `KeyWork::charge`.
+struct KeyWork {
+    /// `blake3(secret)` per secret node id, framed renders only.
+    secret_digests: HashMap<NodeId, [u8; 32]>,
+    /// Subtree digests per `(root, framed)`: the framed and unframed
+    /// digests of one node differ, so the mode is part of the key.
+    subtree_digests: HashMap<(NodeId, bool), [u8; 32]>,
+    /// Work charged so far in this pass, in bytes (see
+    /// `MAX_KEY_WORK_BYTES`).
+    spent: usize,
+}
+
+impl KeyWork {
+    fn new() -> Self {
+        Self {
+            secret_digests: HashMap::new(),
+            subtree_digests: HashMap::new(),
+            spent: 0,
+        }
+    }
+
+    /// Charge `amount` bytes of key work to this pass, failing closed
+    /// with `infinity/limit` when the pass budget is spent.
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.spent = self.spent.saturating_add(amount);
+        if self.spent > MAX_KEY_WORK_BYTES {
+            return Err(Error::Limit {
+                kind: "annotation key work",
+                limit: MAX_KEY_WORK_BYTES as u64,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Render a subject's content key once and remember its position.
 ///
 /// Keys are kept in one `Vec` and referenced by index, so a subject annotated
@@ -1552,11 +1608,12 @@ fn key_index(
     keys: &mut Vec<String>,
     index: &mut HashMap<NodeId, usize>,
     total: &mut usize,
+    work: &mut KeyWork,
 ) -> Result<usize> {
     if let Some(found) = index.get(&id) {
         return Ok(*found);
     }
-    let key = content_key(nodes, id)?;
+    let key = content_key(nodes, id, work)?;
     *total = total.saturating_add(key.len());
     if *total > MAX_ANNOTATION_KEY_BYTES {
         return Err(Error::Limit {
@@ -1604,8 +1661,10 @@ fn key_index(
 /// render: the flat render of a shared subtree can be exponential in
 /// its depth (a doubling DAG of 60 nodes renders ~2^60 bytes), so
 /// hashing the flat render would hang where the old key refused fast.
-/// The tree hash memoises by node id — a shared subtree is hashed once
-/// — and therefore costs O(subtree nodes + payload bytes). It mirrors
+/// The tree hash memoises by node id in the pass cache (`KeyWork`) -- a
+/// shared subtree is hashed once per ordering pass -- and therefore
+/// costs O(subtree nodes + payload bytes) per pass, charged to the pass
+/// work budget. It mirrors
 /// the render's distinctions exactly (same payload, same framed-only
 /// parts; an unframed render folds every secret to one constant, a
 /// framed render carries each secret's Blake3 digest at its position
@@ -1617,12 +1676,20 @@ fn key_index(
 /// (`MAX_ANNOTATION_KEY_BYTES`) still bounds all keys together: a module
 /// with tens of thousands of near-1 MiB subjects is still refused
 /// instead of driving peak memory to the sum.
-fn content_key_with(nodes: &[crate::ir::Inode], id: NodeId, framed: bool) -> Result<String> {
+fn content_key_with(
+    nodes: &[crate::ir::Inode],
+    id: NodeId,
+    framed: bool,
+    work: &mut KeyWork,
+) -> Result<String> {
     const KEY_BYTES: usize = 1 << 20;
 
-    match render_key_exact(nodes, id, framed, KEY_BYTES)? {
+    match render_key_exact(nodes, id, framed, KEY_BYTES, work)? {
         Some(key) => Ok(key),
-        None => Ok(hashed_key(&subtree_digest(nodes, id, framed)?, framed)),
+        None => Ok(hashed_key(
+            &subtree_digest(nodes, id, framed, work)?,
+            framed,
+        )),
     }
 }
 
@@ -1757,15 +1824,19 @@ fn note_secret_digest_hash() {
 /// re-walked only until the budget trips. The *hashing* work is not
 /// bounded by the budget -- a shared secret would be re-hashed once
 /// per occurrence -- so the framed secret digest is memoised per node
-/// id for the duration of one render (see `render_key_prefix`):
-/// each distinct secret node is hashed at most once per render, and
-/// the total hashing is O(distinct secret bytes) (R2-INF-CANON-01
-/// review finding #1).
+/// id for the duration of the whole ordering pass (see
+/// `render_key_prefix` and `KeyWork`): each distinct secret node is
+/// hashed at most once per pass, and the total hashing is O(distinct
+/// secret bytes) per pass (R2-INF-CANON-01 review finding #1, re-review
+/// finding #1). The rendered bytes of every attempt -- including an
+/// aborted one -- are charged to the pass work budget (`KeyWork`), so
+/// N tied subjects cannot multiply one render's work N times.
 fn render_key_exact(
     nodes: &[crate::ir::Inode],
     id: NodeId,
     framed: bool,
     budget: usize,
+    work: &mut KeyWork,
 ) -> Result<Option<String>> {
     // Defence-in-depth: a cycle cannot reach here (`prepare()`
     // validates acyclicity before the order is derived), but a cyclic
@@ -1777,10 +1848,9 @@ fn render_key_exact(
     const MAX_RENDER_STACK: usize = 65_536;
 
     let mut sink = KeySink::new(budget);
-    // Memoised framed secret digests for this render only: a shared
-    // secret node is hashed once, however often the DAG expansion
-    // visits it (R2-INF-CANON-01 review finding #1).
-    let mut secret_digests: HashMap<NodeId, [u8; 32]> = HashMap::new();
+    // The framed secret digests are memoised for the whole ordering
+    // pass in `work`: a shared secret node is hashed once, however many
+    // tied subjects render it (R2-INF-CANON-01 re-review #1).
     let mut stack: Vec<RenderAction<'_>> = Vec::new();
     stack.push(RenderAction::Visit(id));
     while let Some(action) = stack.pop() {
@@ -1794,14 +1864,7 @@ fn render_key_exact(
                 let Some(node) = nodes.get(node_id.index()) else {
                     return Err(Error::EncodeDangling(node_id.0));
                 };
-                render_key_prefix(
-                    node_id,
-                    node,
-                    framed,
-                    &mut sink,
-                    &mut stack,
-                    &mut secret_digests,
-                );
+                render_key_prefix(node_id, node, framed, &mut sink, &mut stack, work)?;
             }
             RenderAction::Comma => sink.push_char(','),
             RenderAction::Seq(node, index) => {
@@ -1809,9 +1872,14 @@ fn render_key_exact(
             }
         }
         if sink.over {
+            // An aborted attempt still did the work: charge the bytes it
+            // rendered before the budget tripped (R2-INF-CANON-01
+            // re-review #1).
+            work.charge(sink.total)?;
             return Ok(None);
         }
     }
+    work.charge(sink.total)?;
     Ok(Some(sink.buf))
 }
 
@@ -1825,8 +1893,8 @@ fn render_key_prefix<'a>(
     framed: bool,
     sink: &mut KeySink,
     stack: &mut Vec<RenderAction<'a>>,
-    secret_digests: &mut HashMap<NodeId, [u8; 32]>,
-) {
+    work: &mut KeyWork,
+) -> Result<()> {
     use crate::ir::Inode as I;
     match node {
         I::Null => sink.push_char('n'),
@@ -1881,16 +1949,25 @@ fn render_key_prefix<'a>(
         // A digest is order-revealing, not the bytes.
         I::Secret(secret) => {
             if framed {
-                // Memoised per node id for this render: a shared secret
-                // is hashed once, however often the DAG expansion
-                // visits it. The digest -- never the bytes -- is what
-                // the key carries, exactly as before, so the key is
-                // unchanged (R2-INF-CANON-01 review finding #1).
-                let digest = *secret_digests.entry(node_id).or_insert_with(|| {
-                    #[cfg(test)]
-                    note_secret_digest_hash();
-                    *blake3::hash(secret.expose()).as_bytes()
-                });
+                // Memoised per node id for the duration of the whole
+                // ordering pass (`KeyWork`): a shared secret is hashed
+                // once, however many tied subjects render it. The
+                // digest -- never the bytes -- is what the key carries,
+                // exactly as before, so the key is unchanged
+                // (R2-INF-CANON-01 review finding #1, re-review
+                // finding #1). The secret bytes are charged to the pass
+                // work budget once, when first hashed.
+                let digest = match work.secret_digests.get(&node_id) {
+                    Some(digest) => *digest,
+                    None => {
+                        work.charge(secret.expose().len())?;
+                        #[cfg(test)]
+                        note_secret_digest_hash();
+                        let digest = *blake3::hash(secret.expose()).as_bytes();
+                        work.secret_digests.insert(node_id, digest);
+                        digest
+                    }
+                };
                 sink.push_text(framed, &format!("S:{}", crate::ir::hash_hex(&digest)));
             } else {
                 sink.push_text(framed, "SECRET");
@@ -1998,6 +2075,7 @@ fn render_key_prefix<'a>(
             }
         }
     }
+    Ok(())
 }
 
 /// Write a constraint's payload, exactly as the old render did: the
@@ -2206,6 +2284,59 @@ impl DigestFrame {
     }
 }
 
+/// The payload bytes `digest_own` hashes for one node: the string
+/// and secret bytes (the secret's digest, never the bytes, is what the
+/// hash carries -- but the hash still reads every secret byte), the
+/// field names, and the literal parts. Scalars cost one unit of work
+/// (charged by the caller); the count here is the byte length only
+/// (R2-INF-CANON-01 re-review #1).
+fn digest_payload_bytes(node: &crate::ir::Inode) -> usize {
+    use crate::ir::Inode as I;
+    match node {
+        I::Str(value) => value.len(),
+        I::Secret(secret) => secret.expose().len(),
+        I::Table { fields } => fields.iter().map(|(name, _)| name.len()).sum(),
+        I::Env { name, .. } => name.len(),
+        I::Ident(name) => name.len(),
+        I::Interpolate { parts } => parts
+            .iter()
+            .map(|part| match part {
+                InterpPart::Literal(literal) => literal.len(),
+                InterpPart::Expr(_) => 0,
+            })
+            .sum(),
+        I::Binary { op, .. } => op.as_str().len(),
+        I::Unary { op, .. } => op.as_str().len(),
+        I::Constrained { constraint, .. } => match constraint {
+            crate::ir::Constraint::MinMax { .. } | crate::ir::Constraint::Odd => 0,
+            crate::ir::Constraint::Enum(items) => items.iter().map(String::len).sum(),
+            crate::ir::Constraint::Pattern(pattern) => pattern.len(),
+            crate::ir::Constraint::Custom(value) => value.len(),
+        },
+        I::Patch(op) => match op {
+            PatchOp::Set { path, .. } | PatchOp::Remove { path } => path.len(),
+            PatchOp::Rename { from, to } => from.len() + to.len(),
+        },
+        I::SchemaField(spec) => {
+            let deprecated = spec.deprecated.as_ref().map_or(0, String::len);
+            let types = match &spec.typ {
+                TypeSpec::Enum(members) => members.iter().map(String::len).sum(),
+                _ => 0,
+            };
+            deprecated + types
+        }
+        I::SchemaTable { fields, .. } => fields.iter().map(|(name, _)| name.len()).sum(),
+        I::Semantic { tag, .. } => tag.as_str().len(),
+        I::Blob { media_type, .. } => media_type.len(),
+        I::Quantity {
+            unit: UnitTag::Named(name),
+            ..
+        } => name.len(),
+        I::Quantity { .. } => 0,
+        _ => 0,
+    }
+}
+
 /// A content digest for a subtree, used as the ordering key when the
 /// exact render runs past 1 MiB.
 ///
@@ -2219,13 +2350,29 @@ impl DigestFrame {
 /// addressing); two with equal renders have equal digests.
 ///
 /// The walk is iterative (an explicit stack of frames holding a
-/// running hasher each) and memoised by node id, so a shared subtree
-/// is hashed once: a doubling DAG costs O(subtree nodes + payload
-/// bytes), never O(render bytes).
-fn subtree_digest(nodes: &[crate::ir::Inode], root: NodeId, framed: bool) -> Result<[u8; 32]> {
+/// running hasher each) and memoised by node id in the pass cache
+/// (`KeyWork::subtree_digests`), so a shared subtree is hashed once
+/// per ordering pass: a doubling DAG costs O(subtree nodes + payload
+/// bytes), never O(render bytes). Each node the walk hashes is charged
+/// to the pass work budget (one unit per node plus its payload bytes,
+/// see `digest_payload_bytes`), so N tied subjects sharing one subtree
+/// cannot multiply the walk N times (R2-INF-CANON-01 re-review #1).
+fn subtree_digest(
+    nodes: &[crate::ir::Inode],
+    root: NodeId,
+    framed: bool,
+    work: &mut KeyWork,
+) -> Result<[u8; 32]> {
     let Some(root_node) = nodes.get(root.index()) else {
         return Err(Error::EncodeDangling(root.0));
     };
+    // Shared with the whole ordering pass: a subtree already hashed for
+    // another subject is reused, never re-walked.
+    if let Some(digest) = work.subtree_digests.get(&(root, framed)).copied() {
+        return Ok(digest);
+    }
+    // Charge the root's own walk before hashing it.
+    work.charge(1 + digest_payload_bytes(root_node))?;
     // Memoised by node id: a shared subtree is hashed once. Worst case
     // the memo holds one 32-byte digest per node of the subject — a
     // pathological 4M-node single subject costs ~200 MB transient — but
@@ -2265,12 +2412,25 @@ fn subtree_digest(nodes: &[crate::ir::Inode], root: NodeId, framed: bool) -> Res
                 frame.hasher.update(digest);
                 continue;
             }
+            // Shared with the whole ordering pass: a subtree already
+            // hashed for another subject is reused, never re-walked.
+            if let Some(digest) = work.subtree_digests.get(&(child, framed)).copied() {
+                let frame = stack
+                    .last_mut()
+                    .expect("the loop only runs on a non-empty stack");
+                frame.hasher.update(&digest);
+                memo.insert(child, digest);
+                continue;
+            }
             if !in_progress.insert(child) {
                 return Err(Error::Cycle { node: child.0 });
             }
             let Some(node) = nodes.get(child.index()) else {
                 return Err(Error::EncodeDangling(child.0));
             };
+            // Charge the walk: one unit per node plus its payload bytes
+            // (R2-INF-CANON-01 re-review #1).
+            work.charge(1 + digest_payload_bytes(node))?;
             stack.push(DigestFrame::new(child, node, framed));
             continue;
         }
@@ -2280,6 +2440,8 @@ fn subtree_digest(nodes: &[crate::ir::Inode], root: NodeId, framed: bool) -> Res
         let digest = *frame.hasher.finalize().as_bytes();
         in_progress.remove(&frame.id);
         memo.insert(frame.id, digest);
+        // Share the completed digest with the whole ordering pass.
+        work.subtree_digests.insert((frame.id, framed), digest);
         if let Some(parent) = stack.last_mut() {
             parent.hasher.update(&digest);
         } else {
@@ -2601,13 +2763,17 @@ fn digest_type_spec(hasher: &mut blake3::Hasher, spec: &crate::ir::TypeSpec) {
 /// carries each secret's Blake3 digest at its position, so its bytes can
 /// change (see `content_key_framed`); whether that change is a dialect
 /// bump is a pending format decision (R2-INF-CANON-01 review finding #2).
-fn content_key(nodes: &[crate::ir::Inode], id: NodeId) -> Result<String> {
-    content_key_with(nodes, id, false)
+fn content_key(nodes: &[crate::ir::Inode], id: NodeId, work: &mut KeyWork) -> Result<String> {
+    content_key_with(nodes, id, false, work)
 }
 
 /// An injective render, used only to break ties between equal primary keys.
-fn content_key_framed(nodes: &[crate::ir::Inode], id: NodeId) -> Result<String> {
-    content_key_with(nodes, id, true)
+fn content_key_framed(
+    nodes: &[crate::ir::Inode],
+    id: NodeId,
+    work: &mut KeyWork,
+) -> Result<String> {
+    content_key_with(nodes, id, true, work)
 }
 
 /// Break ties between entries whose primary keys are equal.
@@ -2622,6 +2788,7 @@ fn break_key_ties(
     annotations: &[Annotation],
     entries: &mut [(usize, NodeId)],
     total: &mut usize,
+    work: &mut KeyWork,
 ) -> Result<()> {
     let mut start = 0;
     while start < entries.len() {
@@ -2639,7 +2806,7 @@ fn break_key_ties(
                 if !seen.insert(entry.1) {
                     continue;
                 }
-                let mut key = content_key_framed(nodes, entry.1)?;
+                let mut key = content_key_framed(nodes, entry.1, work)?;
                 // The render is not injective: two subjects that differ only
                 // in their annotations render the same. Ordering those by
                 // arena id let construction order reach the canonical bytes
@@ -2655,7 +2822,7 @@ fn break_key_ties(
                 // `Intent("a|i:b")` collide with `Intent("a") + Intent("b")`
                 // and the tie fell back to the arena id (pass 2, #2).
                 key.push('#');
-                for part in annotation_signature(nodes, annotations, entry.1, total)? {
+                for part in annotation_signature(nodes, annotations, entry.1, total, work)? {
                     key.push_str(&part.len().to_string());
                     key.push(':');
                     key.push_str(&part);
@@ -2692,6 +2859,7 @@ fn annotation_signature(
     annotations: &[Annotation],
     id: NodeId,
     total: &mut usize,
+    work: &mut KeyWork,
 ) -> Result<Vec<String>> {
     let mut parts: Vec<String> = Vec::new();
     for annotation in annotations
@@ -2701,7 +2869,7 @@ fn annotation_signature(
         let part = match &annotation.kind {
             AnnotationKind::Intent(text) => format!("i:{text}"),
             AnnotationKind::Constraint { source, expr } => {
-                let rendered = content_key_framed(nodes, *expr)?;
+                let rendered = content_key_framed(nodes, *expr, work)?;
                 *total = total.saturating_add(rendered.len());
                 if *total > MAX_ANNOTATION_KEY_BYTES {
                     return Err(Error::Limit {
@@ -2725,7 +2893,10 @@ fn annotation_signature(
 /// subjects and constraint expressions in content order. Ordering any of them by
 /// numeric id (or by the order they were added) would let arena construction and
 /// `annotate` call order leak into the canonical bytes: two modules with the same
-/// content would hash differently.
+/// content would hash differently. All of the ordering keys share one pass
+/// memo and work budget (`KeyWork`): a secret or subtree shared by many
+/// tied subjects is hashed once per pass, and the work the pass does is
+/// charged once against the pass budget (R2-INF-CANON-01 re-review #1).
 fn canonical_order(
     nodes: &[Inode],
     module: &InfinityModule,
@@ -2741,6 +2912,11 @@ fn canonical_order(
     // An annotation subject may be a node nothing else reaches, so its position
     // in the annotation list is the only thing that could order it. Order by the
     // subtree's content instead; equal keys mean interchangeable subtrees.
+    // One shared memo + work budget for the whole ordering pass: the
+    // framed secret digests and subtree digests are computed once per
+    // pass, and the work every key costs is charged once against the
+    // pass budget (R2-INF-CANON-01 re-review #1).
+    let mut work = KeyWork::new();
     let mut keys: Vec<String> = Vec::new();
     let mut index: HashMap<NodeId, usize> = HashMap::new();
     let mut total = 0usize;
@@ -2748,14 +2924,28 @@ fn canonical_order(
         .iter()
         .map(|annotation| {
             Ok((
-                key_index(nodes, annotation.node, &mut keys, &mut index, &mut total)?,
+                key_index(
+                    nodes,
+                    annotation.node,
+                    &mut keys,
+                    &mut index,
+                    &mut total,
+                    &mut work,
+                )?,
                 annotation.node,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     // Same order as sorting the `(key, id)` pairs: key bytes, then the id.
     subjects.sort_by(|a, b| keys[a.0].cmp(&keys[b.0]).then_with(|| a.1.cmp(&b.1)));
-    break_key_ties(nodes, &keys, annotations, &mut subjects, &mut total)?;
+    break_key_ties(
+        nodes,
+        &keys,
+        annotations,
+        &mut subjects,
+        &mut total,
+        &mut work,
+    )?;
     roots.extend(subjects.into_iter().map(|(_, id)| id));
     let mut exprs: Vec<(usize, NodeId)> = annotations
         .iter()
@@ -2765,13 +2955,13 @@ fn canonical_order(
         })
         .map(|expr| {
             Ok((
-                key_index(nodes, expr, &mut keys, &mut index, &mut total)?,
+                key_index(nodes, expr, &mut keys, &mut index, &mut total, &mut work)?,
                 expr,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     exprs.sort_by(|a, b| keys[a.0].cmp(&keys[b.0]).then_with(|| a.1.cmp(&b.1)));
-    break_key_ties(nodes, &keys, annotations, &mut exprs, &mut total)?;
+    break_key_ties(nodes, &keys, annotations, &mut exprs, &mut total, &mut work)?;
     roots.extend(exprs.into_iter().map(|(_, id)| id));
 
     let mut order = Vec::with_capacity(nodes.len());
@@ -2977,8 +3167,12 @@ mod redaction_cost_tests {
 
 #[cfg(test)]
 mod framed_secret_digest_memo_tests {
-    use super::{render_key_exact, secret_digest_hash_calls};
-    use crate::ir::{BinOp, Inode, NodeId, SecretBytes};
+    use super::{
+        canonical_order, content_key, content_key_framed, render_key_exact,
+        secret_digest_hash_calls, Error, KeyWork,
+    };
+    use crate::ir::{AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes};
+    use crate::unit::UnitTag;
 
     /// A depth-20 doubling DAG over one 64 KiB secret, wrapped in a
     /// single-element Array: node 0 is the secret, nodes 1..=20 are
@@ -3014,7 +3208,8 @@ mod framed_secret_digest_memo_tests {
     fn framed_render_hashes_each_shared_secret_once() {
         let (nodes, subject) = doubling_dag_nodes();
         let before = secret_digest_hash_calls();
-        let key = render_key_exact(&nodes, subject, true, 1 << 20)
+        let mut work = KeyWork::new();
+        let key = render_key_exact(&nodes, subject, true, 1 << 20, &mut work)
             .expect("the render must not error on a valid DAG");
         let calls = secret_digest_hash_calls() - before;
         assert!(
@@ -3024,6 +3219,179 @@ mod framed_secret_digest_memo_tests {
         assert_eq!(
             calls, 1,
             "R2-INF-CANON-01 #1: the framed render hashed the shared secret              {calls} times in one render; it must hash each secret node once"
+        );
+    }
+
+    /// Two distinct Array subjects sharing ONE secret node, annotated
+    /// identically: their unframed primary keys are the same byte string
+    /// (both fold the secret to `SECRET`), so they form one tie group
+    /// and `break_key_ties` renders each one framed. Pre-fix each framed
+    /// render builds its own secret-digest memo, so the shared secret is
+    /// hashed twice across the pass; post-fix the memo is shared across
+    /// the pass and it is hashed once (R2-INF-CANON-01 re-review #1).
+    #[test]
+    fn two_tied_subjects_sharing_one_secret_hash_it_once_per_pass() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let secret = module.push(Inode::Secret(SecretBytes::from("shared-secret-value")));
+        let subject_a = module.push(Inode::Array {
+            elements: vec![secret],
+        });
+        let subject_b = module.push(Inode::Array {
+            elements: vec![secret],
+        });
+        module.annotate(subject_a, AnnotationKind::Intent("same-rule".to_string()));
+        module.annotate(subject_b, AnnotationKind::Intent("same-rule".to_string()));
+        let before = secret_digest_hash_calls();
+        let order = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the order must derive for a valid module");
+        let calls = secret_digest_hash_calls() - before;
+        assert!(
+            order.contains(&subject_a) && order.contains(&subject_b),
+            "setup: both tied subjects must be ordered"
+        );
+        assert_eq!(
+            calls, 1,
+            "R2-INF-CANON-01 re-review #1: the shared secret was hashed {calls} times across the ordering pass; it must be hashed once per pass"
+        );
+    }
+
+    /// 40 distinct Array subjects sharing ONE 2 MiB string node, all
+    /// annotated identically. Every subject's exact render runs past the
+    /// 1 MiB key budget, so each render attempt costs ~2 MiB of work
+    /// before aborting -- 40 subjects cost ~80 MiB, past the 64 MiB
+    /// per-pass work budget. Pre-fix there is no work counter, so the
+    /// order derives (the exploit shape: N subjects x shared bytes);
+    /// post-fix the pass fails closed with `infinity/limit`
+    /// ("annotation key work") instead of hashing N times
+    /// (R2-INF-CANON-01 re-review #1).
+    #[test]
+    fn many_tied_subjects_sharing_one_large_string_are_refused_by_the_work_budget() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let big = module.push(Inode::Str("x".repeat(2 << 20)));
+        for _ in 0..40 {
+            let subject = module.push(Inode::Array {
+                elements: vec![big],
+            });
+            module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+        }
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "R2-INF-CANON-01 re-review #1: the many-subject module must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    64 << 20,
+                    "R2-INF-CANON-01 re-review #1: the work budget must be 64 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 re-review #1: the many-tied-subject module must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+    }
+
+    /// Two subjects differing only in secret placement order by digest:
+    /// S1 = Table{a: Secret(X), b: Secret(Y)}, S2 = Table{a: Secret(Y),
+    /// b: Secret(X)}. Their framed keys must order by the Blake3 digest
+    /// at the first differing position (`a`): whichever secret has the
+    /// smaller hex digest sorts its subject first. If the framed render
+    /// ever went back to folding secrets to a constant, the two keys
+    /// would be equal and this test would fail (R2-INF-CANON-01
+    /// re-review #3: the key is a comparison oracle on the digest, so
+    /// the order it imposes must be pinned, not just the build-order
+    /// invariance the integration tests assert).
+    #[test]
+    fn tied_subjects_differing_only_in_secret_placement_order_by_digest() {
+        fn table_nodes(first: SecretBytes, second: SecretBytes) -> (Vec<Inode>, NodeId) {
+            let mut nodes = vec![Inode::Secret(first), Inode::Secret(second)];
+            nodes.push(Inode::Table {
+                fields: vec![("a".to_string(), NodeId(0)), ("b".to_string(), NodeId(1))],
+            });
+            (nodes, NodeId(2))
+        }
+        let x = SecretBytes::from("secret-X-value-001");
+        let y = SecretBytes::from("secret-Y-value-001");
+        let (nodes_xy, table_xy) = table_nodes(x.clone(), y.clone());
+        let (nodes_yx, table_yx) = table_nodes(y.clone(), x.clone());
+        // One pass state per arena: the memo is keyed by `NodeId`, which
+        // is arena-relative, so a `KeyWork` must never span two node
+        // slices (`canonical_order` creates one per pass over one
+        // arena). Sharing one here served the first arena's digest for
+        // the second arena's NodeId(0) and made the two keys identical.
+        let key_xy = content_key_framed(&nodes_xy, table_xy, &mut KeyWork::new())
+            .expect("the framed key must render");
+        let key_yx = content_key_framed(&nodes_yx, table_yx, &mut KeyWork::new())
+            .expect("the framed key must render");
+        assert_ne!(
+            key_xy, key_yx,
+            "R2-INF-CANON-01 re-review #3: two subjects differing only in secret placement must have different framed keys"
+        );
+        let hex_x = crate::ir::hash_hex(blake3::hash(x.expose()).as_bytes());
+        let hex_y = crate::ir::hash_hex(blake3::hash(y.expose()).as_bytes());
+        assert_ne!(
+            hex_x, hex_y,
+            "setup: the two secrets must have different digests"
+        );
+        assert_eq!(
+            key_xy < key_yx,
+            hex_x < hex_y,
+            "R2-INF-CANON-01 re-review #3: the framed keys must order by the digest at the first differing position (a)"
+        );
+    }
+
+    /// A mixed exact/hashed framed group: two subjects with identical
+    /// unframed primary keys whose framed keys take different paths.
+    /// Named units share one discriminant, so the unframed renders are
+    /// identical; the framed render carries the unit NAME, so the
+    /// subject with a 1.5 MiB name runs past the 1 MiB budget and takes
+    /// the hashed framed path while the short-named subject renders
+    /// exactly. (R2-INF-CANON-01 re-review #6(d); the integration test
+    /// p6d pins the build-order invariance of the same pair.)
+    #[test]
+    fn mixed_exact_hashed_framed_keys_share_one_primary_key() {
+        fn subject_nodes(name: String) -> (Vec<Inode>, NodeId) {
+            let mut nodes = vec![Inode::Int(0)];
+            nodes.push(Inode::Quantity {
+                value: NodeId(0),
+                unit: UnitTag::Named(name),
+            });
+            nodes.push(Inode::Secret(SecretBytes::from("secret-X-value-001")));
+            nodes.push(Inode::Table {
+                fields: vec![("q".to_string(), NodeId(1)), ("p".to_string(), NodeId(2))],
+            });
+            (nodes, NodeId(3))
+        }
+        let (nodes_big, table_big) = subject_nodes("n".repeat(1_500_000));
+        let (nodes_small, table_small) = subject_nodes("m".to_string());
+        let primary_big =
+            content_key(&nodes_big, table_big, &mut KeyWork::new()).expect("primary key");
+        let primary_small =
+            content_key(&nodes_small, table_small, &mut KeyWork::new()).expect("primary key");
+        assert_eq!(
+            primary_big, primary_small,
+            "setup: the two subjects must share one unframed primary key"
+        );
+        let framed_big =
+            content_key_framed(&nodes_big, table_big, &mut KeyWork::new()).expect("framed key");
+        let framed_small =
+            content_key_framed(&nodes_small, table_small, &mut KeyWork::new()).expect("framed key");
+        assert!(
+            framed_big.starts_with('\0'),
+            "R2-INF-CANON-01 re-review #6(d): the 1.5 MiB-named subject's framed key must take the hashed path"
+        );
+        assert!(
+            !framed_small.starts_with('\0'),
+            "R2-INF-CANON-01 re-review #6(d): the short-named subject's framed key must render exactly"
+        );
+        assert_ne!(
+            framed_big, framed_small,
+            "setup: the framed keys must differ"
         );
     }
 }

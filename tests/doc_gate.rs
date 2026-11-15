@@ -168,6 +168,24 @@ fn security_spec_lists_every_invariant() {
     }
 }
 
+/// R2-INF-CANON-01 re-review finding #3: the "Secret ordering digest"
+/// row must name the premise the verifier claim rests on -- the content
+/// hash is already a verifier only for a caller who already holds the
+/// image -- and the conditional comparison oracle (a mutating surface
+/// that returns a hash must be treated as an oracle export).
+#[test]
+fn security_spec_names_the_secret_ordering_premise() {
+    let spec = fs::read_to_string(repo_path("docs/spec/security.md")).expect("security spec");
+    assert!(
+        spec.contains("for a caller who already holds the image"),
+        "security spec must name the caller-must-already-hold-the-image premise for the secret ordering digest"
+    );
+    assert!(
+        spec.contains("must be treated as an oracle export"),
+        "security spec must state that a mutating surface returning a hash is an oracle export"
+    );
+}
+
 #[test]
 fn review_program_is_documented_and_has_a_record() {
     let scope = fs::read_to_string(repo_path("docs/hardening/REVIEW-SCOPE.md")).expect("scope");

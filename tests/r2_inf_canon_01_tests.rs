@@ -18,7 +18,7 @@
 
 use active_infinity::{
     content_hash_hex, decode, encode, validate_canonical, AnnotationKind, InfinityModule, Inode,
-    Limits, SecretBytes,
+    Limits, SecretBytes, UnitTag,
 };
 
 /// Assert a module encodes, validates canonical, decodes, and re-encodes
@@ -189,5 +189,318 @@ fn p2_large_subject_framed_secret_key_is_position_sensitive() {
         content_hash_hex(&a).unwrap(),
         content_hash_hex(&b).unwrap(),
         "R2-INF-CANON-01 #3: large tied subjects hash differently"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #3: the framed tie-break key is a
+/// comparison oracle on `blake3(secret)` -- two subjects differing only
+/// in secret placement order BY DIGEST. The order is observable through
+/// the public API: the decoded module's nodes sit in canonical order,
+/// and the two subjects' `a` secrets have different lengths (1 vs 32
+/// bytes, public via `SecretBytes::len`), so the first subject in the
+/// decoded module is the one whose `a` secret has the smaller digest.
+/// The expected order is computed from the digests in the test itself
+/// (blake3 is a dev-dependency). The assertion pins the digest order,
+/// not just build-order invariance (p1).
+fn secret_placement_digest_order_module(swapped: bool) -> InfinityModule {
+    // S1 = Table{a: Secret(short), b: Secret(long)};
+    // S2 = Table{a: Secret(long), b: Secret(short)}
+    let build_table = |module: &mut InfinityModule, first: &str, second: &str| {
+        let s_first = module.push(Inode::Secret(SecretBytes::from(first)));
+        let s_second = module.push(Inode::Secret(SecretBytes::from(second)));
+        module.push(Inode::Table {
+            fields: vec![("a".to_string(), s_first), ("b".to_string(), s_second)],
+        })
+    };
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let short = "s";
+    let long = "llllllllllllllllllllllllllllllll";
+    let (s1, s2) = if swapped {
+        let s2 = build_table(&mut module, long, short);
+        let s1 = build_table(&mut module, short, long);
+        (s1, s2)
+    } else {
+        let s1 = build_table(&mut module, short, long);
+        let s2 = build_table(&mut module, long, short);
+        (s1, s2)
+    };
+    module.annotate(s1, AnnotationKind::Intent("same-rule".to_string()));
+    module.annotate(s2, AnnotationKind::Intent("same-rule".to_string()));
+    module
+}
+
+/// The length of the secret at field `a` of the FIRST table subject of
+/// a decoded module, in canonical (decoded node) order: 1 for the short
+/// secret, 32 for the long one.
+fn first_subject_a_secret_len(decoded: &InfinityModule) -> usize {
+    let tables: Vec<&Inode> = decoded
+        .nodes()
+        .iter()
+        .filter(|node| matches!(node, Inode::Table { .. }))
+        .collect();
+    assert_eq!(tables.len(), 2, "setup: exactly two table subjects");
+    let Inode::Table { fields } = tables[0] else {
+        panic!("setup: the first subject must be a table");
+    };
+    let (_, a_id) = fields
+        .iter()
+        .find(|(name, _)| name == "a")
+        .expect("setup: field a");
+    let Inode::Secret(secret) = &decoded.nodes()[a_id.index()] else {
+        panic!("setup: field a must hold a secret");
+    };
+    secret.len()
+}
+
+#[test]
+fn p3_secret_placement_orders_subjects_by_digest() {
+    let short = "s";
+    let long = "llllllllllllllllllllllllllllllll";
+    let hex_short = blake3::hash(short.as_bytes()).to_string();
+    let hex_long = blake3::hash(long.as_bytes()).to_string();
+    assert_ne!(
+        hex_short, hex_long,
+        "setup: the two secrets must have different digests"
+    );
+    let expected_first_len = if hex_short < hex_long { 1 } else { 32 };
+    println!(
+        "p3 blake3(short)={hex_short} blake3(long)={hex_long} expected_first_len={expected_first_len}"
+    );
+    for swapped in [false, true] {
+        let module = secret_placement_digest_order_module(swapped);
+        let image = assert_fixed_point(&module, "p3");
+        let decoded = decode(&image).expect("decode");
+        assert_eq!(
+            first_subject_a_secret_len(&decoded),
+            expected_first_len,
+            "R2-INF-CANON-01 re-review #3: the first subject in canonical order must be the one whose `a` secret has the smaller digest"
+        );
+    }
+    // Build-order invariance as well: the two build orders encode identically.
+    let a = encode(&secret_placement_digest_order_module(false)).expect("encode forward");
+    let b = encode(&secret_placement_digest_order_module(true)).expect("encode reversed");
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 re-review #3: equal modules encode to different bytes"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #6(a): the exact path (under
+/// 1 MiB) for same-placement/different-secret -- two small tied
+/// subjects that differ only in which secret value sits at the same
+/// field. Both keys render exactly; the tie must break on the digest,
+/// not the arena id.
+fn same_placement_different_secret_module(swapped: bool) -> InfinityModule {
+    let build = |module: &mut InfinityModule, secret: &str| {
+        let p = module.push(Inode::Secret(SecretBytes::from(secret)));
+        module.push(Inode::Table {
+            fields: vec![("a".to_string(), p)],
+        })
+    };
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let (s1, s2) = if swapped {
+        let s2 = build(&mut module, "secret-Y-value-001");
+        let s1 = build(&mut module, "secret-X-value-001");
+        (s1, s2)
+    } else {
+        let s1 = build(&mut module, "secret-X-value-001");
+        let s2 = build(&mut module, "secret-Y-value-001");
+        (s1, s2)
+    };
+    module.annotate(s1, AnnotationKind::Intent("same-rule".to_string()));
+    module.annotate(s2, AnnotationKind::Intent("same-rule".to_string()));
+    module
+}
+
+#[test]
+fn p6a_exact_path_same_placement_different_secret() {
+    let forward = same_placement_different_secret_module(false);
+    let reversed = same_placement_different_secret_module(true);
+    assert_eq!(forward, reversed, "setup: structurally equal");
+    let a = assert_fixed_point(&forward, "p6a forward");
+    let b = assert_fixed_point(&reversed, "p6a reversed");
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 re-review #6(a): exact-path tied subjects with different secrets encode to different bytes"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #6(b): the SECOND secret position
+/// is pinned -- the two subjects differ ONLY at field `b` (the same
+/// secret sits at `a`). A tie-break that hashed only field `a` would
+/// tie, fall back to the arena id, and give different bytes for
+/// opposite build orders.
+fn second_position_module(swapped: bool) -> InfinityModule {
+    let build = |module: &mut InfinityModule, second: &str| {
+        let a = module.push(Inode::Secret(SecretBytes::from("secret-X-value-001")));
+        let b = module.push(Inode::Secret(SecretBytes::from(second)));
+        module.push(Inode::Table {
+            fields: vec![("a".to_string(), a), ("b".to_string(), b)],
+        })
+    };
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let (s1, s2) = if swapped {
+        let s2 = build(&mut module, "secret-Z-value-001");
+        let s1 = build(&mut module, "secret-Y-value-001");
+        (s1, s2)
+    } else {
+        let s1 = build(&mut module, "secret-Y-value-001");
+        let s2 = build(&mut module, "secret-Z-value-001");
+        (s1, s2)
+    };
+    module.annotate(s1, AnnotationKind::Intent("same-rule".to_string()));
+    module.annotate(s2, AnnotationKind::Intent("same-rule".to_string()));
+    module
+}
+
+#[test]
+fn p6b_second_secret_position_is_pinned() {
+    let forward = second_position_module(false);
+    let reversed = second_position_module(true);
+    assert_eq!(forward, reversed, "setup: structurally equal");
+    let a = assert_fixed_point(&forward, "p6b forward");
+    let b = assert_fixed_point(&reversed, "p6b reversed");
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 re-review #6(b): subjects differing only at the second secret position encode to different bytes"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #6(c): a tie group with THREE
+/// subjects -- the same secret multiset rotated across three fields.
+/// All three build rotations must encode identically.
+fn three_subject_module(rotation: usize) -> InfinityModule {
+    let defs: [[&str; 3]; 3] = [
+        [
+            "secret-X-value-001",
+            "secret-Y-value-001",
+            "secret-Z-value-001",
+        ],
+        [
+            "secret-Y-value-001",
+            "secret-Z-value-001",
+            "secret-X-value-001",
+        ],
+        [
+            "secret-Z-value-001",
+            "secret-X-value-001",
+            "secret-Y-value-001",
+        ],
+    ];
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    for k in 0..3 {
+        let def = defs[(rotation + k) % 3];
+        let mut fields = Vec::new();
+        for (name, secret) in ["a", "b", "c"].iter().zip(def.iter()) {
+            let s = module.push(Inode::Secret(SecretBytes::from(*secret)));
+            fields.push((name.to_string(), s));
+        }
+        let subject = module.push(Inode::Table { fields });
+        module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+    }
+    module
+}
+
+#[test]
+fn p6c_three_subject_tie_group() {
+    let a = assert_fixed_point(&three_subject_module(0), "p6c rot0");
+    let b = assert_fixed_point(&three_subject_module(1), "p6c rot1");
+    let c = assert_fixed_point(&three_subject_module(2), "p6c rot2");
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 re-review #6(c): three-subject tie groups encode differently by rotation"
+    );
+    assert_eq!(
+        b, c,
+        "R2-INF-CANON-01 re-review #6(c): three-subject tie groups encode differently by rotation"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #6(d): a MIXED exact/hashed framed
+/// group -- two tied subjects whose framed keys take different paths.
+/// Named units share one discriminant, so the two subjects' unframed
+/// primary keys are identical; but the framed render carries the unit
+/// NAME, so the subject with a 1.5 MiB name runs past the 1 MiB budget
+/// and takes the hashed framed path while the short-named subject
+/// renders exactly. The tie must still break deterministically.
+fn mixed_exact_hashed_module(swapped: bool) -> InfinityModule {
+    let build = |module: &mut InfinityModule, name: String| {
+        let value = module.push(Inode::Int(0));
+        let q = module.push(Inode::Quantity {
+            value,
+            unit: UnitTag::Named(name),
+        });
+        let p = module.push(Inode::Secret(SecretBytes::from("secret-X-value-001")));
+        module.push(Inode::Table {
+            fields: vec![("q".to_string(), q), ("p".to_string(), p)],
+        })
+    };
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let (s1, s2) = if swapped {
+        let s2 = build(&mut module, "n".repeat(1_500_000));
+        let s1 = build(&mut module, "m".to_string());
+        (s1, s2)
+    } else {
+        let s1 = build(&mut module, "m".to_string());
+        let s2 = build(&mut module, "n".repeat(1_500_000));
+        (s1, s2)
+    };
+    module.annotate(s1, AnnotationKind::Intent("same-rule".to_string()));
+    module.annotate(s2, AnnotationKind::Intent("same-rule".to_string()));
+    module
+}
+
+#[test]
+fn p6d_mixed_exact_hashed_framed_group() {
+    let forward = mixed_exact_hashed_module(false);
+    let reversed = mixed_exact_hashed_module(true);
+    assert_eq!(forward, reversed, "setup: structurally equal");
+    let a = assert_fixed_point(&forward, "p6d forward");
+    let b = assert_fixed_point(&reversed, "p6d reversed");
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 re-review #6(d): a mixed exact/hashed framed tie group encodes to different bytes"
+    );
+}
+
+/// R2-INF-CANON-01 re-review finding #6(e): a NON-TIED secret-bearing
+/// annotated module keeps its primary-key bytes -- the content hash is
+/// pinned. A single annotated subject never enters the tie-break, so
+/// the framed key must not move its bytes. The golden hash is captured
+/// from the run (see the `println!` below) and then pinned: the rework
+/// changes how OFTEN digests are computed, never the keys, so the
+/// golden value must not change without a dialect decision (review
+/// finding #2).
+#[test]
+fn p6e_non_tied_secret_subject_keeps_its_primary_key_bytes() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let secret = module.push(Inode::Secret(SecretBytes::from("secret-X-value-001")));
+    let subject = module.push(Inode::Table {
+        fields: vec![("a".to_string(), secret)],
+    });
+    module.annotate(subject, AnnotationKind::Intent("same-rule".to_string()));
+    let image = assert_fixed_point(&module, "p6e");
+    let hash = content_hash_hex(&image).unwrap();
+    // Golden pin: captured from the post-fix run
+    // (f2-r2infcanon01-rework2-newtests.log). A single annotated subject
+    // never enters the tie-break, so its primary-key bytes -- and hence
+    // this hash -- must not move; any change needs a dialect decision
+    // (review finding #2).
+    assert_eq!(
+        hash,
+        "b826e4a8e7d800d73e1eb748061417ccbeea5303d68b7fdeb849e38359876683",
+        "R2-INF-CANON-01 re-review #6(e): a non-tied secret-bearing annotated module changed its primary-key bytes"
     );
 }

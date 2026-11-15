@@ -316,12 +316,14 @@ fn a_subject_rendering_one_byte_past_one_mib_uses_the_digest() {
 
 #[test]
 fn a_large_subject_holding_a_secret_encodes_and_keeps_it() {
-    // A secret inside an over-ceiling subject: the key renders it as
-    // the constant (never the bytes — the same rule as the exact
+    // A secret inside an over-ceiling subject: the unframed key renders
+    // it as the constant (never the bytes -- the same rule as the exact
     // render), the secret survives the round trip, and the image is a
-    // fixed point. The digest must not become a new oracle: it folds
-    // secrets exactly as the render does (R2-INF-CANON-01's placement
-    // blindness is unchanged by this fix and stays that finding's).
+    // fixed point. The unframed digest folds secrets exactly as the
+    // render does; the framed digest carries `blake3(secret)` at
+    // position instead (R2-INF-CANON-01: the framed key is
+    // position-sensitive, so it is a comparison oracle on the digest --
+    // see docs/spec/security.md, "Secret ordering digest").
     let mut module = InfinityModule::new();
     let root = module.push(Inode::Int(0));
     module.set_root(Some(root));

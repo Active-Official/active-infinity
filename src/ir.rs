@@ -67,8 +67,20 @@ impl fmt::Display for NodeId {
 /// tie-break render (`canonical::content_key_framed`, R2-INF-CANON-01):
 /// a digest is order-revealing, not the bytes -- the secret bytes
 /// themselves never enter a key, and the image already commits to them,
-/// so the content hash is already a verifier for anyone holding the
-/// image. Do not treat canonical ordering as secret-independent.
+/// so the content hash is already a verifier for a caller who already
+/// holds the image (that premise is load-bearing: a caller who does not
+/// hold the image learns nothing from the hash alone). The key is a
+/// *comparison* oracle, not just order-revealing: a mutating surface
+/// that lets a caller annotate an existing secret-bearing subject, add
+/// a sibling with a chosen secret, and observe the canonical bytes or
+/// merely the content hash/receipt exports `H(target) < H(guess)`,
+/// which recovers the 256-bit digest by bisection in ~256 probes --
+/// after which the digest is an offline verifier for a low-entropy
+/// secret. No such mutating surface exists in this crate; any future
+/// one that returns a hash must be treated as an oracle export. The
+/// same premise covers the timing channel (`String::cmp` over hex
+/// digests leaks prefix length). Do not treat canonical ordering as
+/// secret-independent, and do not weaken canonicality to fix it.
 ///
 /// `Clone` is the single sanctioned copy path (INF-08): [`Inode`] and
 /// [`InfinityModule`] derive it, so a secret is copied whenever a module is

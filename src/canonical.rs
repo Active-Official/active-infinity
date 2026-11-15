@@ -256,8 +256,16 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // ordering by the raw text while storing the redacted one would make the
     // image a different fixed point (the same rule as the deprecation note
     // above).
-    let redacted_annotations: Vec<Annotation> = module
-        .annotations()
+    // Rework 5 finding #6 (LOW): dedup the raw annotation list BEFORE
+    // the redaction loop, with the same key `sorted_annotations`
+    // applies. Redaction scans every annotation (cost = secrets x
+    // text x 8 per annotation), so N identical duplicates spent N
+    // times the budget for a canonical form of one annotation; dedup
+    // again after redaction below, since redaction can map distinct
+    // texts onto one.
+    let deduped_raw_annotations =
+        sorted_annotations(module.annotations().to_vec(), &HashMap::new());
+    let redacted_annotations: Vec<Annotation> = deduped_raw_annotations
         .iter()
         .map(|annotation| {
             let kind: Result<AnnotationKind> =
@@ -1563,7 +1571,14 @@ pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 /// hashed, plus each ABORTED render attempt up to the 1 MiB render
 /// budget -- and fails closed with `infinity/limit` ("annotation key
 /// work") when a pass spends more than 80 MiB of it. Successful renders
-/// are NOT charged here: their bytes are kept keys, already capped by
+/// are charged here when they are computed for an annotation signature
+/// (rework 5 finding #3): the framed expression render is transient --
+/// hashed into the subtree-annotation digest and dropped, or copied
+/// into the tie key while the render work itself is never counted as a
+/// kept key -- so `annotation_signature` charges `rendered.len()` to
+/// this budget after `content_key_framed` succeeds. A successful render
+/// whose bytes ARE the kept key (a subject's own primary key) stays
+/// uncharged: those bytes are already capped by
 /// `MAX_ANNOTATION_KEY_BYTES`, so charging them again would double-bill
 /// them; and an aborted attempt is charged only up to the render
 /// budget, because the single giant push that trips the budget is never
@@ -1902,6 +1917,34 @@ fn note_annotation_signature_scan() {
     ANNOTATION_SIGNATURE_SCANS.with(|calls| calls.set(calls.get() + 1));
 }
 
+// Test-only maximum of the retained-parts bytes built by one
+// `annotation_signature` call, per thread (same pattern as
+// `SECRET_DIGEST_HASH_CALLS`): the parts of one call are the bytes one
+// subject's signature holds at once, so the maximum over a pass bounds
+// the allocation the signature itself performs (R2-INF-CANON-01 rework
+// 5 finding #1: the parts must stay within one key cap plus one part).
+// The counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static MAX_ANNOTATION_SIGNATURE_PARTS_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `MAX_ANNOTATION_SIGNATURE_PARTS_BYTES`.
+#[cfg(test)]
+fn max_annotation_signature_parts_bytes() -> usize {
+    MAX_ANNOTATION_SIGNATURE_PARTS_BYTES.with(|max| max.get())
+}
+
+/// Test-only record of an `annotation_signature` call's retained-parts
+/// bytes: keeps the largest value seen on this thread.
+#[cfg(test)]
+fn note_annotation_signature_parts_bytes(retained: usize) {
+    MAX_ANNOTATION_SIGNATURE_PARTS_BYTES.with(|max| max.set(max.get().max(retained)));
+}
+
 /// Render a subject's content key exactly, or report that it runs past
 /// `budget` bytes.
 ///
@@ -1918,14 +1961,19 @@ fn note_annotation_signature_scan() {
 /// hashed at most once per pass, and the total hashing is O(distinct
 /// secret bytes) per pass (R2-INF-CANON-01 review finding #1, re-review
 /// finding #1). Only ABORTED attempts are charged to the pass work
-/// budget (`KeyWork`): a successful render's bytes are already counted
-/// by `MAX_ANNOTATION_KEY_BYTES` as a kept key, so charging them again
-/// would double-bill them -- and an aborted attempt is charged only up
-/// to the render budget, because the single giant push that trips the
-/// budget is never copied into the buffer (rework 3 finding #4). N tied
-/// subjects still cannot multiply one render's work N times: each
-/// aborted attempt costs up to one budget of real work, and the pass
-/// budget trips past 64 MiB of it.
+/// budget (`KeyWork`) by this function: a successful render's bytes are
+/// already counted by `MAX_ANNOTATION_KEY_BYTES` as a kept key, so
+/// charging them again here would double-bill them -- and an aborted
+/// attempt is charged only up to the render budget, because the single
+/// giant push that trips the budget is never copied into the buffer
+/// (rework 3 finding #4). The exception is a successful render computed
+/// for an annotation signature: `annotation_signature` charges
+/// `rendered.len()` itself (rework 5 finding #3), because that render
+/// is transient -- hashed into the subtree-annotation digest and
+/// dropped, or copied into the tie key while the render work itself is
+/// never counted as a kept key. N tied subjects still cannot multiply
+/// one render's work N times: each aborted attempt costs up to one
+/// budget of real work, and the pass budget trips past 64 MiB of it.
 fn render_key_exact(
     nodes: &[crate::ir::Inode],
     id: NodeId,
@@ -2959,6 +3007,13 @@ fn break_key_ties(
             let mut seen = std::collections::HashSet::new();
             let mut framed: std::collections::HashMap<NodeId, String> =
                 std::collections::HashMap::new();
+            // Rework 5 finding #2 (HIGH): the annotation-edge visiting
+            // set for this tie group, shared by the root signature and
+            // the subtree-annotation digest walk below (and, through
+            // them, by every nested expression digest). It is empty
+            // between subjects: every call removes its own id on its
+            // Ok return.
+            let mut visiting: HashSet<NodeId> = HashSet::new();
             for entry in &entries[start..end] {
                 if !seen.insert(entry.1) {
                     continue;
@@ -2980,7 +3035,7 @@ fn break_key_ties(
                 // and the tie fell back to the arena id (pass 2, #2).
                 key.push('#');
                 let (parts, billable) =
-                    annotation_signature(nodes, annotation_index, entry.1, work)?;
+                    annotation_signature(nodes, annotation_index, entry.1, work, &mut visiting)?;
                 for part in &parts {
                     key.push_str(&part.len().to_string());
                     key.push(':');
@@ -3014,6 +3069,7 @@ fn break_key_ties(
                     &parts,
                     billable,
                     work,
+                    &mut visiting,
                 )?;
                 key.push('#');
                 key.push_str(&crate::ir::hash_hex(&annotation_digest));
@@ -3055,22 +3111,62 @@ fn break_key_ties(
 /// caller through `key.len()` -- when the part is kept in a tie-break
 /// key, so billing it here too charged it twice against
 /// `MAX_ANNOTATION_KEY_BYTES` and refused modules whose retained keys
-/// were ~32 MiB (rework 4 finding #4, LOW). This function itself bills
-/// nothing: the caller decides what the parts are worth to its budget.
+/// were ~32 MiB (rework 4 finding #4, LOW). Two charges do happen here,
+/// and neither double-bills: each successful constraint render is
+/// charged to the pass work budget (`KeyWork`, rework 5 finding #3 --
+/// that is work, not retained bytes), and the retained-key cap is
+/// enforced incrementally (rework 5 finding #1): before retaining each
+/// part the function refuses with `infinity/limit` ("annotation key
+/// bytes") when the running parts total would pass
+/// `MAX_ANNOTATION_KEY_BYTES`. Without that check one node with hundreds
+/// of large constraint expressions retained hundreds of megabytes of
+/// parts before the caller ever saw the total. A constraint part also
+/// binds the expression node's annotation digest (rework 5 finding #2,
+/// HIGH): the part carries the Blake3 digest of the expression subtree's
+/// annotations, computed recursively, so two subjects whose expressions
+/// render identically but differ in an expression node's annotations
+/// order differently instead of falling back to the arena id. An
+/// annotation-edge cycle -- an expression edge back onto a node whose
+/// annotation digest is already being computed (`visiting`) -- is
+/// refused with `Error::Cycle`; `validate_structure` does not reject
+/// such cycles, so this is the encode-time policy, recorded in the
+/// record (the shape encodes pre-fix; only tied subjects reach this
+/// path, untied cyclic shapes still encode).
 fn annotation_signature(
     nodes: &[crate::ir::Inode],
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
     id: NodeId,
     work: &mut KeyWork,
+    visiting: &mut HashSet<NodeId>,
 ) -> Result<(Vec<String>, usize)> {
     let mut parts: Vec<String> = Vec::new();
     let mut billable = 0usize;
+    // Rework 5 finding #1 (CRITICAL): the running retained-parts bytes
+    // of this call, so the key-cap check (added with the fix) can stop
+    // the build before the parts outgrow the cap -- and so the test
+    // counter can observe the largest parts vector one call built.
+    let mut retained = 0usize;
+    // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard.
+    // `visiting` is the chain of nodes whose annotation digest is being
+    // computed up the stack (this call, plus every ancestor
+    // `annotation_signature` / `subtree_annotation_digest` call that
+    // reached it through a constraint expression). An expression edge
+    // back onto that chain is a cycle in the combined content+annotation
+    // graph -- `validate_structure` does not reject such cycles, so the
+    // encode-time policy is to refuse them with `Error::Cycle` (the
+    // same error the digest walk returns for a content cycle). The id
+    // is removed on every Ok return below; Err returns abort the whole
+    // ordering pass, so a dirty set on those paths is never observed.
+    if !visiting.insert(id) {
+        return Err(Error::Cycle { node: id.0 });
+    }
     // Rework 3 finding #2 (HIGH): only this subject's own annotations
     // are examined, via the per-pass index -- the old whole-list filter
     // cost O(subjects x annotations) per pass, uncharged. A node with
     // no annotations (e.g. a constraint expression that is itself
     // unannotated) has an empty signature, as before.
     let Some(own) = annotation_index.get(&id) else {
+        visiting.remove(&id);
         return Ok((parts, billable));
     };
     for annotation in own.iter().copied() {
@@ -3080,10 +3176,74 @@ fn annotation_signature(
             AnnotationKind::Intent(text) => {
                 let part = format!("i:{text}");
                 billable = billable.saturating_add(part.len());
+                // Rework 5 finding #1 (CRITICAL): enforce the
+                // retained-key cap incrementally, BEFORE the part is
+                // retained. The old code built all parts and checked
+                // only in `break_key_ties`, so one node with 200 x
+                // 900 KiB constraint expressions retained ~180 MiB of
+                // parts before anything tripped. The check bills the
+                // full part (including the rendered expression)
+                // against the cap the caller retains under; the work
+                // budget (finding #3) bills the render work
+                // separately, so no byte is billed twice to the same
+                // budget (rework 4 finding #4).
+                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
+                    return Err(Error::Limit {
+                        kind: "annotation key bytes",
+                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
+                    });
+                }
+                retained = retained.saturating_add(part.len());
+                #[cfg(test)]
+                note_annotation_signature_parts_bytes(retained);
                 parts.push(part);
             }
             AnnotationKind::Constraint { source, expr } => {
                 let rendered = content_key_framed(nodes, *expr, work)?;
+                // Rework 5 finding #3 (HIGH): a successful render is
+                // charged to the pass work budget here, before the part
+                // is retained. The render is transient when the part is
+                // hashed into a subtree-annotation digest and dropped,
+                // so the old "kept keys are already capped" premise
+                // (rework 3 finding #4, option (b)) does not cover it:
+                // leaving it uncharged let two tied subjects sharing
+                // 200 children do ~180 MB of render work for a ~1 MB
+                // image. The retained bytes are still billed once
+                // only, by the caller through `key.len()` -- this
+                // charge is work, not retained bytes, so the rework 4
+                // finding #4 double-billing fix is untouched. An
+                // over-budget render already paid up to the render
+                // budget plus the digest walk inside
+                // `content_key_framed`; charging the 65-byte digest key
+                // as well is negligible.
+                work.charge(rendered.len())?;
+                // Rework 5 finding #2 (HIGH): bind the expression
+                // node's own annotation digest into the part. A
+                // constraint's part used to carry only a render of the
+                // expression CONTENT, so two subjects whose expressions
+                // rendered identically but carried different annotations
+                // on the expression node fell back to the arena id
+                // (the same class as rework 4 finding #1, one
+                // annotation edge further out). The digest is computed
+                // recursively -- the expression's own parts (which bind
+                // ITS expressions' digests) plus the annotation digest
+                // over its content subtree -- so the closure covers
+                // annotations at any depth under an annotation edge.
+                // The digest hex is fixed 64 characters, so no length
+                // prefix is needed to keep the part unambiguous. This
+                // changes tie-break bytes for tied subjects; it ships
+                // with the pending #2 dialect decision.
+                let (expr_parts, expr_billable) =
+                    annotation_signature(nodes, annotation_index, *expr, work, visiting)?;
+                let expr_digest = subtree_annotation_digest(
+                    nodes,
+                    *expr,
+                    annotation_index,
+                    &expr_parts,
+                    expr_billable,
+                    work,
+                    visiting,
+                )?;
                 // Rework 3 finding #3 (MEDIUM): the part is
                 // length-prefixed on BOTH attacker-controlled
                 // strings -- the bare `c:{source}:{rendered}` join
@@ -3091,21 +3251,68 @@ fn annotation_signature(
                 // source=":q5:65535n1:x" + an Int render (both
                 // `c::q5:65535n1:x:i1:0`), giving two hashes for
                 // one content. Lengths make the split unambiguous.
-                let part = format!("c:{}:{source}:{}:{rendered}", source.len(), rendered.len());
+                let part = format!(
+                    "c:{}:{source}:{}:{rendered}:{}",
+                    source.len(),
+                    rendered.len(),
+                    crate::ir::hash_hex(&expr_digest)
+                );
                 // Rework 4 finding #4 (LOW): the rendered expression
                 // is NOT billed here -- see the function docs. Only
-                // the framing and source bytes are billable.
+                // the framing, source and expression-digest bytes are
+                // billable.
                 billable = billable.saturating_add(part.len() - rendered.len());
+                // Rework 5 finding #1 (CRITICAL): enforce the
+                // retained-key cap incrementally, BEFORE the part is
+                // retained. The old code built all parts and checked
+                // only in `break_key_ties`, so one node with 200 x
+                // 900 KiB constraint expressions retained ~180 MiB of
+                // parts before anything tripped. The check bills the
+                // full part (including the rendered expression)
+                // against the cap the caller retains under; the work
+                // budget (finding #3) bills the render work
+                // separately, so no byte is billed twice to the same
+                // budget (rework 4 finding #4).
+                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
+                    return Err(Error::Limit {
+                        kind: "annotation key bytes",
+                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
+                    });
+                }
+                retained = retained.saturating_add(part.len());
+                #[cfg(test)]
+                note_annotation_signature_parts_bytes(retained);
                 parts.push(part);
             }
             AnnotationKind::AiImmutable(flag) => {
                 let part = format!("m:{flag}");
                 billable = billable.saturating_add(part.len());
+                // Rework 5 finding #1 (CRITICAL): enforce the
+                // retained-key cap incrementally, BEFORE the part is
+                // retained. The old code built all parts and checked
+                // only in `break_key_ties`, so one node with 200 x
+                // 900 KiB constraint expressions retained ~180 MiB of
+                // parts before anything tripped. The check bills the
+                // full part (including the rendered expression)
+                // against the cap the caller retains under; the work
+                // budget (finding #3) bills the render work
+                // separately, so no byte is billed twice to the same
+                // budget (rework 4 finding #4).
+                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
+                    return Err(Error::Limit {
+                        kind: "annotation key bytes",
+                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
+                    });
+                }
+                retained = retained.saturating_add(part.len());
+                #[cfg(test)]
+                note_annotation_signature_parts_bytes(retained);
                 parts.push(part);
             }
         }
     }
     parts.sort();
+    visiting.remove(&id);
     Ok((parts, billable))
 }
 
@@ -3170,10 +3377,18 @@ impl AnnotationDigestFrame {
 /// than `MAX_PASS_DIGEST_MEMO_BYTES` of digests -- the same bounded
 /// cross-walk sharing as `subtree_digest` (rework 4 finding #3). Each
 /// node walked is charged to the pass work budget (one unit plus the
-/// annotation-part bytes hashed for it, excluding constraint expression
-/// renders, which are transient -- see `annotation_signature`), so N
-/// tied subjects sharing one annotated subtree cannot multiply the
-/// walk N times without tripping the budget.
+/// annotation-part bytes hashed for it; constraint expression renders
+/// are charged to the same budget by `annotation_signature`, rework 5
+/// finding #3), so N tied subjects sharing one annotated subtree cannot
+/// multiply the walk N times without tripping the budget.
+/// The digest is closed over annotation-expression edges through the
+/// parts themselves (rework 5 finding #2): every constraint part binds
+/// the expression node's annotation digest, computed recursively by
+/// `annotation_signature`, so an expression node's own annotations --
+/// and, recursively, annotations under its expressions -- are in the
+/// key. The walk itself follows content `children()` only; an
+/// annotation-edge cycle is refused with `Error::Cycle` by the
+/// `visiting` guard shared with `annotation_signature`.
 fn subtree_annotation_digest(
     nodes: &[crate::ir::Inode],
     root: NodeId,
@@ -3181,10 +3396,24 @@ fn subtree_annotation_digest(
     root_parts: &[String],
     root_billable: usize,
     work: &mut KeyWork,
+    visiting: &mut HashSet<NodeId>,
 ) -> Result<[u8; 32]> {
     let Some(root_node) = nodes.get(root.index()) else {
         return Err(Error::EncodeDangling(root.0));
     };
+    // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard for
+    // this walk's root -- a node already being digested up the stack
+    // (its parts are being computed by an ancestor
+    // `annotation_signature` call, or it is the root of an enclosing
+    // walk) is a cycle in the combined content+annotation graph,
+    // refused with `Error::Cycle`. Checked before the pass-memo hit: a
+    // node in progress cannot have a completed digest memoised, so a
+    // hit here would be a stale reuse, not a legitimate share. The root
+    // is removed on the Ok return below; Err returns abort the whole
+    // ordering pass, so a dirty set on those paths is never observed.
+    if visiting.contains(&root) {
+        return Err(Error::Cycle { node: root.0 });
+    }
     // Shared with the whole ordering pass: a subtree already digested
     // for another subject is reused, never re-walked. The caller already
     // computed the root's parts for the key, so a memo hit here costs
@@ -3192,6 +3421,7 @@ fn subtree_annotation_digest(
     if let Some(digest) = work.subtree_annotation_digests.get(&root).copied() {
         return Ok(digest);
     }
+    visiting.insert(root);
     // Charge the root's own walk before hashing it.
     work.charge(1 + root_billable)?;
     // Memoised by node id: a shared subtree is digested once per walk.
@@ -3254,7 +3484,8 @@ fn subtree_annotation_digest(
             };
             // Charge the walk: one unit per node plus the annotation
             // bytes hashed for it (rework 4 finding #1).
-            let (parts, billable) = annotation_signature(nodes, annotation_index, child, work)?;
+            let (parts, billable) =
+                annotation_signature(nodes, annotation_index, child, work, visiting)?;
             work.charge(1 + billable)?;
             stack.push(AnnotationDigestFrame::new(child, node.children(), &parts));
             continue;
@@ -3275,6 +3506,7 @@ fn subtree_annotation_digest(
         if let Some(parent) = stack.last_mut() {
             parent.hasher.update(&digest);
         } else {
+            visiting.remove(&root);
             return Ok(digest);
         }
     }
@@ -3291,11 +3523,26 @@ fn subtree_annotation_digest(
 /// memo and work budget (`KeyWork`): a secret or subtree shared by many
 /// tied subjects is hashed once per pass, and the work the pass does is
 /// charged once against the pass budget (R2-INF-CANON-01 re-review #1).
+/// The annotation list is deduped here (rework 5 finding #5): the dedup
+/// contract used to live only in `prepare`, so any other caller handing
+/// in duplicates changed tie-break signatures and the selected order for
+/// the same content.
 fn canonical_order(
     nodes: &[Inode],
     module: &InfinityModule,
     annotations: &[Annotation],
 ) -> Result<Vec<NodeId>> {
+    // Rework 5 finding #5 (LOW): dedup the annotation list here, so the
+    // dedup contract is enforced by `canonical_order` itself and not
+    // only by its one caller (`prepare` dedups before calling). A
+    // duplicate annotation would otherwise appear twice in `subjects`
+    // and in the annotation index, shifting the later parts by one
+    // position in the tie-break key and flipping the order of tied
+    // subjects for the same content. The dedup is the same sort+dedup
+    // `prepare` applies, so the two callers agree; `prepare`'s pre-dedup
+    // is now idempotent.
+    let annotations = sorted_annotations(annotations.to_vec(), &HashMap::new());
+    let annotations = annotations.as_slice();
     let mut roots: Vec<NodeId> = Vec::new();
     if let Some(root) = module.root() {
         roots.push(root);
@@ -3584,8 +3831,9 @@ mod redaction_cost_tests {
 mod framed_secret_digest_memo_tests {
     use super::{
         annotation_signature, annotation_signature_scans, canonical_order, content_key,
-        content_key_framed, render_key_exact, secret_digest_hash_calls, subtree_annotation_digest,
-        subtree_digest, Error, KeyWork,
+        content_key_framed, max_annotation_signature_parts_bytes, render_key_exact,
+        secret_digest_hash_calls, subtree_annotation_digest, subtree_digest, Error, KeyWork,
+        MAX_ANNOTATION_KEY_BYTES,
     };
     use crate::ir::{
         Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
@@ -4197,10 +4445,20 @@ mod framed_secret_digest_memo_tests {
             ];
             let index = build_index(&annotations);
             let mut work = KeyWork::new();
-            let (parts, billable) = annotation_signature(&nodes, &index, subject, &mut work)
-                .expect("the root parts must build");
-            subtree_annotation_digest(&nodes, subject, &index, &parts, billable, &mut work)
-                .expect("the digest must compute for a valid subtree")
+            let mut visiting = std::collections::HashSet::new();
+            let (parts, billable) =
+                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting)
+                    .expect("the root parts must build");
+            subtree_annotation_digest(
+                &nodes,
+                subject,
+                &index,
+                &parts,
+                billable,
+                &mut work,
+                &mut visiting,
+            )
+            .expect("the digest must compute for a valid subtree")
         }
         let digest_aaa = digest_for("aaa");
         let digest_bbb = digest_for("bbb");
@@ -4263,6 +4521,310 @@ mod framed_secret_digest_memo_tests {
         assert!(
             subjects.iter().all(|subject| order.contains(subject)),
             "setup: every tied subject must be ordered"
+        );
+    }
+
+    /// Rework 5 finding #1 (CRITICAL): `annotation_signature` built the
+    /// parts for ALL of a node's annotations and only then did
+    /// `break_key_ties` check the 64 MiB key cap, so one node with 200
+    /// Constraint annotations sharing one 900 KiB expression retained
+    /// ~180 MiB of parts before anything tripped (reviewer: n=100 ->
+    /// 252.4 MiB peak, n=200 -> 503.0 MiB, n=400 -> 1004.3 MiB). Two
+    /// tied subjects each carrying 200 constraints (distinct sources,
+    /// one shared 900 KiB expression) must be refused with
+    /// `infinity/limit` ("annotation key bytes"), and the largest parts
+    /// vector any single signature call built must stay within one key
+    /// cap plus one part (a single rendered expression can be up to the
+    /// 1 MiB render budget).
+    #[test]
+    fn annotation_signature_parts_are_bounded_by_the_key_cap() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let expr = module.push(Inode::Str("x".repeat(900_000)));
+        for _ in 0..2 {
+            let subject = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            for index in 0..200 {
+                module.annotate(
+                    subject,
+                    AnnotationKind::Constraint {
+                        source: format!("s{index}"),
+                        expr,
+                    },
+                );
+            }
+        }
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key bytes",
+                    "R2-INF-CANON-01 rework 5 #1: the many-constraint module must be refused by the key-bytes cap"
+                );
+                assert_eq!(
+                    limit,
+                    64 << 20,
+                    "R2-INF-CANON-01 rework 5 #1: the key-bytes cap must be 64 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 5 #1: the many-constraint module must be refused with infinity/limit (annotation key bytes); got {other:?}"
+            ),
+        }
+        let max_parts = max_annotation_signature_parts_bytes();
+        assert!(
+            max_parts <= MAX_ANNOTATION_KEY_BYTES + (1 << 20),
+            "R2-INF-CANON-01 rework 5 #1: one signature call built {max_parts} bytes of parts; it must stay within one key cap plus one part"
+        );
+    }
+
+    /// Rework 5 finding #3 (HIGH): successful constraint-expression
+    /// renders were never charged to the work budget --
+    /// `render_key_exact` leaves them uncharged because "their bytes
+    /// are kept keys", but for `annotation_signature` the framed
+    /// expression render is transient (hashed into the
+    /// subtree-annotation digest and dropped). Two tied subjects
+    /// sharing 200 children, each child annotated Constraint{expr: one
+    /// shared 900 KiB Str}, must be refused with `infinity/limit`
+    /// ("annotation key work"): ~180 MB of render work for a ~1 MB
+    /// image (reviewer: k=200 -> Ok, 209 ms, ~180 MB of render work).
+    /// The 80 x 900 KB = 72 MB transient test above stays the
+    /// near-boundary control (72 MB < 80 MiB).
+    #[test]
+    fn successful_constraint_renders_are_charged_to_the_work_budget() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let expr = module.push(Inode::Str("x".repeat(900_000)));
+        let mut children = Vec::with_capacity(200);
+        for index in 0..200 {
+            let child = module.push(Inode::Int(index));
+            module.annotate(
+                child,
+                AnnotationKind::Constraint {
+                    source: String::new(),
+                    expr,
+                },
+            );
+            children.push(child);
+        }
+        for _ in 0..2 {
+            let subject = module.push(Inode::Array {
+                elements: children.clone(),
+            });
+            module.annotate(subject, AnnotationKind::Intent("same".to_string()));
+        }
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "R2-INF-CANON-01 rework 5 #3: the many-render module must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    80 << 20,
+                    "R2-INF-CANON-01 rework 5 #3: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 5 #3: the many-render module must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+    }
+
+    /// Rework 5 finding #2 (HIGH): the subtree-annotation digest must
+    /// differ when only an EXPRESSION node's own annotation differs.
+    /// Subject = Array[Int(1)] annotated Constraint{source:"", expr:
+    /// ea}; ea = Int(1) annotated Intent("aaa") vs Intent("bbb"). The
+    /// two expressions render identically, so without the digest bound
+    /// into the constraint part the two subjects would digest alike
+    /// (the r2 p9 test proves the same thing end to end through
+    /// `encode`; this pins the digest itself).
+    #[test]
+    fn subtree_annotation_digest_differs_when_only_an_expression_annotation_differs() {
+        fn build_index(
+            annotations: &[Annotation],
+        ) -> std::collections::HashMap<NodeId, Vec<&Annotation>> {
+            let mut index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotation in annotations {
+                index.entry(annotation.node).or_default().push(annotation);
+            }
+            index
+        }
+        fn digest_for(expr_text: &str) -> [u8; 32] {
+            let nodes = vec![
+                Inode::Int(1),
+                Inode::Int(1),
+                Inode::Array {
+                    elements: vec![NodeId(1)],
+                },
+            ];
+            let subject = NodeId(2);
+            let expr = NodeId(0);
+            let annotations = vec![
+                Annotation {
+                    node: subject,
+                    kind: AnnotationKind::Constraint {
+                        source: String::new(),
+                        expr,
+                    },
+                },
+                Annotation {
+                    node: expr,
+                    kind: AnnotationKind::Intent(expr_text.to_string()),
+                },
+            ];
+            let index = build_index(&annotations);
+            let mut work = KeyWork::new();
+            let mut visiting = std::collections::HashSet::new();
+            let (parts, billable) =
+                annotation_signature(&nodes, &index, subject, &mut work, &mut visiting)
+                    .expect("the root parts must build");
+            subtree_annotation_digest(
+                &nodes,
+                subject,
+                &index,
+                &parts,
+                billable,
+                &mut work,
+                &mut visiting,
+            )
+            .expect("the digest must compute for a valid subtree")
+        }
+        let digest_aaa = digest_for("aaa");
+        let digest_bbb = digest_for("bbb");
+        assert_ne!(
+            digest_aaa, digest_bbb,
+            "R2-INF-CANON-01 rework 5 #2: the subtree-annotation digest must differ when only an expression node's own annotation differs"
+        );
+        assert_eq!(
+            digest_aaa,
+            digest_for("aaa"),
+            "R2-INF-CANON-01 rework 5 #2: the subtree-annotation digest must be deterministic for identical expression annotations"
+        );
+    }
+
+    /// Rework 5 finding #2 (HIGH): annotation-edge cycles are refused
+    /// at encode time. E1 Constraint{expr: E2}, E2 Constraint{expr:
+    /// E1}, two tied subjects annotated Constraint{expr: E1}; and a
+    /// self-referential variant (twin subjects annotated
+    /// Constraint{expr: themselves}). `validate_structure` does not
+    /// reject such cycles -- the shapes encode, decode and validate
+    /// pre-fix (probe: cyclic image hash 9663763d..., fixed point
+    /// holds) -- so the encode-time `Error::Cycle` refusal is the
+    /// policy, and this test pins it. Only tied subjects reach this
+    /// path: untied cyclic shapes still encode.
+    #[test]
+    fn annotation_expression_cycle_is_refused() {
+        // Two-node cycle E1 <-> E2.
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let e1 = module.push(Inode::Int(1));
+        let e2 = module.push(Inode::Int(1));
+        module.annotate(
+            e1,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: e2,
+            },
+        );
+        module.annotate(
+            e2,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: e1,
+            },
+        );
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(1));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: String::new(),
+                    expr: e1,
+                },
+            );
+        }
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Cycle { .. }) => {}
+            other => panic!(
+                "R2-INF-CANON-01 rework 5 #2: the annotation-expression cycle must be refused with Error::Cycle; got {other:?}"
+            ),
+        }
+        // Self-referential variant: twin subjects annotated
+        // Constraint{expr: themselves}.
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        for _ in 0..2 {
+            let subject = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: String::new(),
+                    expr: subject,
+                },
+            );
+        }
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Cycle { .. }) => {}
+            other => panic!(
+                "R2-INF-CANON-01 rework 5 #2: the self-referential constraint expression must be refused with Error::Cycle; got {other:?}"
+            ),
+        }
+    }
+
+    /// Rework 5 finding #5 (LOW): `canonical_order` dedups the
+    /// annotation list it is given, so a duplicated list orders the
+    /// same as the deduped list. The dedup contract used to live only
+    /// in `prepare`; a duplicated annotation shifted the later parts
+    /// by one position in the tie-break key and could flip the order
+    /// of tied subjects (here S1 = ["a","x"], S2 = ["a","b"]: deduped
+    /// S2 sorts first, but with S1's "a" duplicated S1's second part
+    /// becomes "a" and S1 sorts first).
+    #[test]
+    fn canonical_order_dedups_a_duplicated_annotation_list() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut subjects = Vec::new();
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(1));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            subjects.push(subject);
+        }
+        module.annotate(subjects[0], AnnotationKind::Intent("a".to_string()));
+        module.annotate(subjects[0], AnnotationKind::Intent("x".to_string()));
+        module.annotate(subjects[1], AnnotationKind::Intent("a".to_string()));
+        module.annotate(subjects[1], AnnotationKind::Intent("b".to_string()));
+        let deduped = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("order must compute");
+        let mut duplicated = module.annotations().to_vec();
+        duplicated.push(Annotation {
+            node: subjects[0],
+            kind: AnnotationKind::Intent("a".to_string()),
+        });
+        let with_dup =
+            canonical_order(module.nodes(), &module, &duplicated).expect("order must compute");
+        assert_eq!(
+            deduped, with_dup,
+            "R2-INF-CANON-01 rework 5 #5: canonical_order must order a duplicated annotation list exactly like the deduped list"
+        );
+        // The deduped order itself is S2 before S1: the tied subjects
+        // differ only in their second annotation part ("b" < "x").
+        assert_eq!(
+            deduped[1], subjects[1],
+            "R2-INF-CANON-01 rework 5 #5: the deduped order must place the \"b\" subject first"
         );
     }
 }

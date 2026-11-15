@@ -475,9 +475,18 @@ canonical image reproduces it byte for byte:
    (`MAX_KEY_WORK_BYTES`), refused with `infinity/limit`
    ("annotation key work") past it. Aborted render attempts are charged up to the 1 MiB render budget
    each, and every subtree node walked and every secret/payload byte
-   hashed is charged as well; successful renders are not charged to
-   the work budget, because their bytes are kept keys, already capped
-   by `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4). A subtree
+   hashed is charged as well. A successful render is charged too when
+   it is computed for an annotation signature (rework 5 finding #3):
+   the framed expression render is transient there -- hashed into the
+   subtree-annotation digest and dropped, or copied into the tie key
+   while the render work itself is never counted as a kept key -- so
+   only a render whose bytes ARE the kept key (a subject's own primary
+   key) stays uncharged, and those bytes are already capped by
+   `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4). The retained
+   annotation parts themselves are capped incrementally at
+   `MAX_ANNOTATION_KEY_BYTES` as they are built (rework 5 finding
+   #1): one node with 200 x 900 KiB annotation expressions is refused
+   at ~64 MiB of parts, not after allocating all of them. A subtree
    digest walk shares its nodes with later walks through a pass memo
    capped at 1 MiB of stored digests (`MAX_PASS_DIGEST_MEMO_BYTES`):
    past the cap a later walk re-walks the un-memoised nodes, charged
@@ -499,9 +508,15 @@ canonical image reproduces it byte for byte:
    parts over the whole subject subtree (rework 4 finding #1), so two
    subjects that render identically and carry the same own annotation
    still order by their descendants' annotations instead of falling
-   back to arena id. Only subjects identical in framed render, own
-   annotations AND descendant annotations fall back to arena id, and
-   those are interchangeable.
+   back to arena id. The digest is closed over annotation-expression
+   edges too (rework 5 finding #2): each constraint part binds the
+   expression node's annotation digest, computed recursively, so two
+   subjects differing only in an expression node's own annotations
+   still order by the digest instead of falling back to arena id. Only
+   subjects identical in framed render, own annotations, descendant
+   annotations AND annotation-expression annotations fall back to
+   arena id, and those are interchangeable. An annotation-expression
+   cycle is refused with `infinity/cycle` at encode time.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
    blobs (`(hash, size)`), hashes,

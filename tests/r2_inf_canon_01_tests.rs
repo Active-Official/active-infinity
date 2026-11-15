@@ -17,8 +17,8 @@
 //! (R2-INF-CANON-02/03/04, CONF-1) and are NOT included here.
 
 use active_infinity::{
-    content_hash_hex, decode, encode, validate_canonical, AnnotationKind, InfinityModule, Inode,
-    Limits, SecretBytes, UnitTag,
+    content_hash_hex, decode, decode_with, encode, validate_canonical, AnnotationKind, DecodeOpts,
+    InfinityModule, Inode, Limits, SecretBytes, UnitTag,
 };
 
 /// Assert a module encodes, validates canonical, decodes, and re-encodes
@@ -721,4 +721,182 @@ fn p8_two_subjects_sharing_16mib_string_fixed_point() {
     }
     let image = assert_fixed_point(&module, "p8 two-16mib");
     println!("p8 two-16mib hash: {}", content_hash_hex(&image).unwrap());
+}
+
+/// R2-INF-CANON-01 review rework 5 finding #2 (HIGH): the tie-break is
+/// still not closed over annotation-expression nodes. Subject A =
+/// Array[Int(1)] annotated Constraint{source:"", expr: ea}, subject B
+/// identical with expr: eb; ea/eb are Int(1) annotated Intent("aaa") /
+/// Intent("bbb"). The two subjects render identically and carry equal
+/// own parts, so pre-fix the tie falls back to the arena id and the two
+/// build orders encode to two different (both canonical, both
+/// fixed-point) addresses with different hashes (reviewer: fwd
+/// 58f01267b3232845540afa3278df24baad209b9fffa7c27839c201c3e3bde78b, rev
+/// ef809211c6911ae1fd3bffc39485cf2c9805f3e23c0b7582dfb0d96afc7100a4). The
+/// duplicate variant adds a second Constraint{source:"", expr: ea} on A,
+/// which canonicalization dedups away, so the bytes must not move.
+fn annotation_expression_module(swapped: bool, duplicate: bool) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let build = |module: &mut InfinityModule, expr_text: &str| {
+        let expr = module.push(Inode::Int(1));
+        module.annotate(expr, AnnotationKind::Intent(expr_text.to_string()));
+        let child = module.push(Inode::Int(1));
+        let subject = module.push(Inode::Array {
+            elements: vec![child],
+        });
+        module.annotate(
+            subject,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr,
+            },
+        );
+        (subject, expr)
+    };
+    // Only `a` / `a_expr` are needed afterwards (the duplicate variant
+    // annotates `a` again); `b` is built for its side effect on arena
+    // order.
+    let (a, a_expr) = if swapped {
+        let _ = build(&mut module, "bbb");
+        build(&mut module, "aaa")
+    } else {
+        let (a, a_expr) = build(&mut module, "aaa");
+        let _ = build(&mut module, "bbb");
+        (a, a_expr)
+    };
+    if duplicate {
+        module.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: a_expr,
+            },
+        );
+    }
+    module
+}
+
+#[test]
+fn p9_annotation_expression_annotations_break_the_tie() {
+    let forward = annotation_expression_module(false, false);
+    let reversed = annotation_expression_module(true, false);
+    // NOTE: no `assert_eq!(forward, reversed)` setup here -- PartialEq
+    // goes through `prepare()`, whose order-dependent tie-break IS the
+    // bug, so the two build orders are unequal pre-fix and equal
+    // post-fix. The encode equality + `structurally_eq` assertions below
+    // are the test (same pattern as p8).
+    let a = assert_fixed_point(&forward, "p9 forward");
+    let b = assert_fixed_point(&reversed, "p9 reversed");
+    println!("p9 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p9 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p9 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 5 #2: two build orders of the same annotation-expression content encode to different bytes"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 5 #2: the two build orders hash differently"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 5 #2: the two build orders must be structurally equal"
+    );
+    // Duplicate variant: a no-op duplicate constraint (deduped away in
+    // storage) must not move the bytes.
+    let dup = annotation_expression_module(false, true);
+    let c = assert_fixed_point(&dup, "p9 duplicate");
+    assert_eq!(
+        c, a,
+        "R2-INF-CANON-01 rework 5 #2: a duplicate constraint that canonicalization dedups away must not change the bytes"
+    );
+}
+
+/// Rework 5 finding #6 (LOW): duplicates must not spend the redaction
+/// budget before dedup. 200,000 identical 64-byte Intent annotations on
+/// one subject, plus one 10-byte secret: pre-fix the redaction scan
+/// costs 200,000 x 512 (~100 MiB) and refuses with "redaction scan
+/// bytes"; post-fix the raw list is deduped first and the module
+/// encodes, byte-identical to the single-annotation module.
+#[test]
+fn p10_duplicate_annotations_do_not_spend_the_redaction_budget() {
+    fn build(dupes: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let secret = module.push(Inode::Secret(SecretBytes::from("secret-123")));
+        let subject = module.push(Inode::Array {
+            elements: vec![secret],
+        });
+        let text = "x".repeat(64);
+        for _ in 0..dupes {
+            module.annotate(subject, AnnotationKind::Intent(text.clone()));
+        }
+        let root = module.push(Inode::Array {
+            elements: vec![subject],
+        });
+        module.set_root(Some(root));
+        module
+    }
+    let single = encode(&build(1)).expect("the single-annotation module must encode");
+    let many = encode(&build(200_000)).expect(
+        "R2-INF-CANON-01 rework 5 #6: 200k duplicate annotations must encode once deduped before redaction",
+    );
+    assert_eq!(
+        single, many,
+        "R2-INF-CANON-01 rework 5 #6: the 200k-duplicate module must be byte-identical to the single-annotation module"
+    );
+}
+
+/// Rework 5 finding #1 (CRITICAL): the 60-annotation reviewer shape
+/// still decodes under `Limits::strict()` with canonical verification
+/// after the incremental parts cap and the render-work charge. One
+/// subject carries 60 constraints sharing one 900 KiB expression,
+/// tied with an unannotated twin of the same content; the image is
+/// 901,824 bytes. Post-fix the parts (~54 MiB) sit under the 64 MiB
+/// cap and the work (~55 MiB) under the 80 MiB budget, so the shape
+/// must still decode -- a peak-RSS assertion under
+/// strict.max_decoded_bytes is impossible (parts alone can be ~54 MiB),
+/// so the allocation bound is pinned deterministically by the lib
+/// parts-counter test instead and `layout.rs` corrects the claim.
+#[test]
+fn p11_sixty_annotation_image_decodes_under_strict() {
+    let mut module = InfinityModule::new();
+    let int0 = module.push(Inode::Int(0));
+    let expr = module.push(Inode::Str("x".repeat(900_000)));
+    let a = module.push(Inode::Array {
+        elements: vec![int0],
+    });
+    for index in 0..60 {
+        module.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: format!("s{index}"),
+                expr,
+            },
+        );
+    }
+    let b = module.push(Inode::Array {
+        elements: vec![int0],
+    });
+    let top = module.push(Inode::Array {
+        elements: vec![a, b],
+    });
+    module.set_root(Some(top));
+    let image = encode(&module).expect("the 60-annotation module must encode");
+    assert_eq!(
+        image.len(),
+        901_824,
+        "R2-INF-CANON-01 rework 5 #1: the 60-annotation image must be 901,824 bytes"
+    );
+    let opts = DecodeOpts {
+        limits: Limits::strict(),
+        verify_canonical: true,
+        ..DecodeOpts::default()
+    };
+    decode_with(&image, opts).expect(
+        "R2-INF-CANON-01 rework 5 #1: the 60-annotation image must decode under strict limits with canonical verification",
+    );
+    assert_fixed_point(&module, "p11");
 }

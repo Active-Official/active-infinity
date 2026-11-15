@@ -649,8 +649,14 @@ pub struct DecodeOpts {
     /// migration paths that must accept slack set this to `false`
     /// explicitly (`DecodeOpts { verify_canonical: false, .. }`) — the
     /// opt-out is deliberate and auditable. The proof re-encodes once inside
-    /// validation; its allocation is bounded by `Limits::max_decoded_bytes`
-    /// (INF-01), so the proof cannot itself become a decode bomb.
+    /// validation; the re-encoded image itself is bounded by
+    /// `Limits::max_decoded_bytes` (INF-01), but the proof's annotation-key
+    /// work is bounded separately: retained tie-break parts are capped
+    /// incrementally at `MAX_ANNOTATION_KEY_BYTES` (64 MiB) and the
+    /// ordering pass's work at `MAX_KEY_WORK_BYTES` (80 MiB) (rework 5
+    /// finding #1) -- so a ~1 MiB image can still spend up to ~64 MiB of
+    /// parts and ~80 MiB of key work during the proof, and
+    /// `max_decoded_bytes` alone does not bound the proof.
     pub verify_canonical: bool,
 }
 

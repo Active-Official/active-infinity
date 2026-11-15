@@ -223,6 +223,22 @@ fn layout_spec_documents_the_annotation_key_work_budget() {
         spec.contains("MAX_PASS_DIGEST_MEMO_BYTES"),
         "layout spec must name the pass digest memo cap (rework 4 #3)"
     );
+    assert!(
+        spec.contains("A successful render is charged too when"),
+        "layout spec must state that successful renders computed for an annotation signature are charged to the work budget (rework 5 #3)"
+    );
+    assert!(
+        spec.contains("capped incrementally at"),
+        "layout spec must state that retained annotation parts are capped incrementally (rework 5 #1)"
+    );
+    assert!(
+        spec.contains("closed over annotation-expression"),
+        "layout spec must state that the subtree-annotation digest is closed over annotation-expression edges (rework 5 #2)"
+    );
+    assert!(
+        spec.contains("cycle is refused with `infinity/cycle`"),
+        "layout spec must state the annotation-expression cycle policy (rework 5 #2)"
+    );
 }
 
 /// R2-INF-CANON-01 rework 4 finding #5: the layout spec must state the

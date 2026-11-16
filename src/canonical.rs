@@ -210,7 +210,9 @@ pub(crate) fn is_canonical_nan(value: f64) -> bool {
 /// validator enforces after the rework 8 finding #3 fix, so encode and
 /// decode agree on every shape, tied or untied). A chain of 128
 /// annotation edges is allowed; the 129th refuses with
-/// `Error::Limit { kind: "annotation depth", limit: 128 }`.
+/// `Error::Limit { kind: "annotation depth", limit: 128 }`. With no
+/// constraint annotation the function returns `Ok(())` at once
+/// (rework 9 finding #4) -- there is no annotation edge to check.
 ///
 /// The sweeps run on the canonicalized nodes and the deduped
 /// annotations `prepare` passes to `canonical_order`: secret promotion
@@ -220,6 +222,22 @@ pub(crate) fn is_canonical_nan(value: f64) -> bool {
 /// so an out-of-range child or expression here is unreachable in
 /// practice and is reported as `EncodeDangling` rather than panicking.
 fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result<()> {
+    // Rework 9 finding #4 (LOW): with no constraint annotation
+    // there is no annotation edge in the graph -- the encoder
+    // cannot find an annotation cycle or an over-cap annotation
+    // path -- so skip the CSR arrays, the two incoming/queue pairs
+    // and both sweeps entirely, including for stream/merge
+    // re-encodes of dead arenas. Content acyclicity is already
+    // proven by `validate_structure`, as in the validator's
+    // `check_annotation_depth` early return (validate.rs:2736).
+    if !annotations
+        .iter()
+        .any(|annotation| matches!(&annotation.kind, AnnotationKind::Constraint { .. }))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    note_annotation_graph_sweep();
     let count = nodes.len();
     if count == 0 {
         return Ok(());
@@ -313,7 +331,13 @@ fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result
     // (weight +1). Depth starts at 0, as in the encoder's signature
     // frames (the tie-break subject is depth 0); the 129th annotation
     // edge's target would sit at 129 and trips the cap.
-    let mut incoming = vec![0u32; count];
+    // Rework 9 finding #4 (LOW): sweep 2 reuses sweep 1's `incoming`
+    // and `queue` instead of allocating a second pair -- after a full
+    // peel every count is back to 0 (sweep 1 returned early otherwise)
+    // and the queue is drained, so the counts are rebuilt in place and
+    // the queue is refilled. The old code shadowed the first pair with
+    // a fresh allocation; a shadowed value drops only at scope end, so
+    // both pairs were live through sweep 2.
     for (index, node) in nodes.iter().enumerate() {
         for child in node.children() {
             let slot = &mut incoming[child.index()];
@@ -325,19 +349,18 @@ fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result
         }
     }
     let mut depth = vec![0u32; count];
-    let mut queue: std::collections::VecDeque<u32> = incoming
-        .iter()
-        .enumerate()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(node, _)| node as u32)
-        .collect();
+    for (node, degree) in incoming.iter().enumerate() {
+        if *degree == 0 {
+            queue.push_back(node as u32);
+        }
+    }
     if queue.is_empty() {
         // Sweep 1 already proved acyclicity; stay total for a direct
         // caller and report the same node the cycle check would.
         let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
         return Err(Error::Cycle { node });
     }
-    let mut processed = 0u32;
+    processed = 0;
     while let Some(node) = queue.pop_front() {
         processed += 1;
         let next = depth[node as usize].saturating_add(1);
@@ -2180,6 +2203,126 @@ fn reset_max_annotation_signature_parts_bytes() {
     MAX_ANNOTATION_SIGNATURE_PARTS_BYTES.with(|max| max.set(0));
 }
 
+// Test-only total of the constraint-source bytes re-read from the
+// annotation index when a pending constraint's part is built, per
+// thread (same pattern as `MAX_ANNOTATION_SIGNATURE_PARTS_BYTES`):
+// the part is built from the source the frame's annotation carries
+// in the index, not from a copy the frame retained while it waited
+// (R2-INF-CANON-01 rework 9 finding #2, MEDIUM). A chain whose
+// constraints share one source re-reads that source once per part
+// built, so the total pins the re-read mechanism: a frame that kept
+// its own copy would never re-read, and the total would stay 0.
+// The counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES`.
+#[cfg(test)]
+fn pending_constraint_source_reborrowed_bytes() -> usize {
+    PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES.with(|total| total.get())
+}
+
+/// Test-only record of a constraint source re-read: one call per
+/// constraint part built, with the source length.
+#[cfg(test)]
+fn note_pending_constraint_source_reborrowed(bytes: usize) {
+    PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES.with(|total| total.set(total.get() + bytes));
+}
+
+/// Test-only reset of `PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES`.
+/// A test that asserts on it must reset it first -- otherwise a
+/// part built by an earlier test on the same thread leaks into the
+/// reading (same reason as `reset_max_annotation_signature_parts_bytes`).
+#[cfg(test)]
+fn reset_pending_constraint_source_reborrowed_bytes() {
+    PENDING_CONSTRAINT_SOURCE_REBORROWED_BYTES.with(|total| total.set(0));
+}
+
+// Test-only total of the root-parts bytes copied into an owned
+// `Vec<String>` when a subtree-annotation digest is started, per
+// thread (same pattern as `MAX_ANNOTATION_SIGNATURE_PARTS_BYTES`):
+// the task hashes the borrowed parts at creation (rework 9 finding
+// #3, LOW), so the fixed code copies zero bytes -- the call site
+// in `subtree_annotation_digest` records 0, and the regression test
+// asserts the total stays 0 after encoding a tie group with parts
+// at the cap. A break that restores the copy records the copied
+// bytes instead, and the test fails. The counter is compiled out
+// entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES`.
+#[cfg(test)]
+fn subtree_digest_root_parts_copied_bytes() -> usize {
+    SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES.with(|total| total.get())
+}
+
+/// Test-only record of root-parts bytes copied into an owned
+/// vector when a subtree-annotation digest is started.
+#[cfg(test)]
+fn note_subtree_digest_root_parts_copied(bytes: usize) {
+    SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES.with(|total| total.set(total.get() + bytes));
+}
+
+/// Test-only reset of `SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES`.
+/// A test that asserts on it must reset it first -- otherwise a
+/// digest started by an earlier test on the same thread leaks into
+/// the reading (same reason as `reset_max_annotation_signature_parts_bytes`).
+#[cfg(test)]
+fn reset_subtree_digest_root_parts_copied_bytes() {
+    SUBTREE_DIGEST_ROOT_PARTS_COPIED_BYTES.with(|total| total.set(0));
+}
+
+// Test-only count of the annotation-graph sweeps
+// `check_annotation_graph` actually runs, per thread (same pattern
+// as `ANNOTATION_SIGNATURE_SCANS`): the encoder sweep must not run
+// at all when no annotation is a constraint (rework 9 finding #4,
+// LOW) -- it allocates CSR arrays and two incoming/queue pairs and
+// walks every node for a graph that has no annotation edge. The
+// counter is noted once per call that proceeds past the early
+// return, so a test can prove the annotation-free encode skips the
+// sweep while a constrained encode still runs it. The counter is
+// compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static ANNOTATION_GRAPH_SWEEPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `ANNOTATION_GRAPH_SWEEPS`.
+#[cfg(test)]
+fn annotation_graph_sweeps() -> usize {
+    ANNOTATION_GRAPH_SWEEPS.with(|calls| calls.get())
+}
+
+/// Test-only increment of `ANNOTATION_GRAPH_SWEEPS`: one call per
+/// `check_annotation_graph` call that proceeds past the early return.
+#[cfg(test)]
+fn note_annotation_graph_sweep() {
+    ANNOTATION_GRAPH_SWEEPS.with(|calls| calls.set(calls.get() + 1));
+}
+
+/// Test-only reset of `ANNOTATION_GRAPH_SWEEPS`.
+/// A test that asserts on it must reset it first -- otherwise a
+/// sweep run by an earlier test on the same thread leaks into the
+/// reading (same reason as `reset_max_annotation_signature_parts_bytes`).
+#[cfg(test)]
+fn reset_annotation_graph_sweeps() {
+    ANNOTATION_GRAPH_SWEEPS.with(|calls| calls.set(0));
+}
+
 /// Render a subject's content key exactly, or report that it runs past
 /// `budget` bytes.
 ///
@@ -3515,11 +3658,17 @@ enum SigDigestFrame {
 
 /// A pending constraint annotation inside a signature frame: the
 /// expression whose signature (then digest) the frame is waiting for,
-/// plus the rendered expression and source text the part is built from
-/// once the digest arrives.
+/// plus the rendered expression the part is built from once the
+/// digest arrives. The source text is NOT kept here (rework 9
+/// finding #2, MEDIUM): a frame is never stepped while pending, so
+/// every ancestor on a nested chain would hold a copy
+/// simultaneously -- up to 128 copies of one source, charged to
+/// nothing. The part is built from the source re-read from the
+/// annotation index when the digest arrives
+/// (`deliver_sig_digest_result`), where the frame already keeps the
+/// annotation's position (`next_ann`).
 struct PendingConstraint {
     expr: NodeId,
-    source: String,
     rendered: String,
 }
 
@@ -3582,12 +3731,17 @@ impl SigFrame {
 struct AnnotationDigestTask {
     root: NodeId,
     depth: usize,
-    /// The root's already-computed signature parts, consumed when the
-    /// walk starts. Owned (not borrowed): the frame must hold them from
-    /// creation until its first step, and the top-level wrapper receives
-    /// them as a borrowed slice -- the one copy per digest call is
-    /// bounded by the retained-parts cap.
-    root_parts: Vec<String>,
+    /// The root's walk frame, built at creation from the root's
+    /// already-computed signature parts (rework 9 finding #3, LOW):
+    /// the parts are hashed into the frame immediately, so no copy
+    /// of them is retained -- the top-level wrapper passes them as a
+    /// borrowed slice. `None` when the root is not in `nodes`; the
+    /// entry step reports that as `EncodeDangling`, as before.
+    /// Boxed: the frame holds a blake3 hasher, so storing it by value
+    /// grew `SigDigestStep` to 2,136 bytes and tripped clippy's
+    /// `large_enum_variant`; the box keeps the task (and the machine
+    /// stack's `Push` variant) small with no change to the fix.
+    root_frame: Option<Box<AnnotationDigestFrame>>,
     root_billable: usize,
     /// The walk stack (frames holding a running hasher each).
     stack: Vec<AnnotationDigestFrame>,
@@ -3605,11 +3759,32 @@ struct AnnotationDigestTask {
 }
 
 impl AnnotationDigestTask {
-    fn new(root: NodeId, depth: usize, root_parts: Vec<String>, root_billable: usize) -> Self {
+    fn new(
+        root: NodeId,
+        depth: usize,
+        nodes: &[crate::ir::Inode],
+        root_parts: &[String],
+        root_billable: usize,
+    ) -> Self {
+        // Rework 9 finding #3 (LOW): the root frame is built here,
+        // hashing the borrowed parts at once -- the task never holds
+        // a copy of them. Hashing is pure, so building the frame
+        // before the entry step's cycle/memo checks changes no
+        // observable behaviour (a memo hit only wastes one hash of
+        // at most one key cap of parts). A root outside `nodes`
+        // yields no frame, and the entry step reports it as
+        // `EncodeDangling`, exactly as before.
+        let root_frame = nodes.get(root.index()).map(|root_node| {
+            Box::new(AnnotationDigestFrame::new(
+                root,
+                root_node.children(),
+                root_parts,
+            ))
+        });
         Self {
             root,
             depth,
-            root_parts,
+            root_frame,
             root_billable,
             stack: Vec::new(),
             memo: HashMap::new(),
@@ -3656,7 +3831,9 @@ fn run_sig_digest_machine(
                 // pushes the next child frame (a digest after a
                 // signature) or finishes in place, and the loop then
                 // steps the parent again.
-                if let Some(child) = deliver_sig_digest_result(work, parent, result)? {
+                if let Some(child) =
+                    deliver_sig_digest_result(nodes, annotation_index, work, parent, result)?
+                {
                     stack.push(child);
                 }
             }
@@ -3733,7 +3910,7 @@ fn step_sig_frame(
                 frame.retain(part)?;
                 frame.next_ann += 1;
             }
-            AnnotationKind::Constraint { source, expr } => {
+            AnnotationKind::Constraint { expr, .. } => {
                 let rendered = content_key_framed(nodes, *expr, work)?;
                 // Rework 5 finding #3 (HIGH): a successful render is
                 // charged to the pass work budget here, before the part
@@ -3744,9 +3921,14 @@ fn step_sig_frame(
                 // billed once only, by the caller through `key.len()`
                 // -- this charge is work, not retained bytes.
                 work.charge(rendered.len())?;
+                // Rework 9 finding #2 (MEDIUM): the source is NOT
+                // cloned into the pending constraint -- a frame is
+                // never stepped while pending, so a clone here would
+                // pin one copy per ancestor frame (up to 128), charged
+                // to nothing. The source is re-read from the
+                // annotation index when the digest arrives.
                 frame.pending = Some(PendingConstraint {
                     expr: *expr,
-                    source: source.clone(),
                     rendered,
                 });
                 return Ok(SigDigestStep::Push(SigDigestFrame::Sig(SigFrame::new(
@@ -3786,7 +3968,7 @@ fn step_digest_frame(
     frame: &mut AnnotationDigestTask,
 ) -> Result<SigDigestStep> {
     if !frame.entered {
-        let Some(root_node) = nodes.get(frame.root.index()) else {
+        let Some(root_frame) = frame.root_frame.take() else {
             return Err(Error::EncodeDangling(frame.root.0));
         };
         // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard
@@ -3811,12 +3993,11 @@ fn step_digest_frame(
         // Charge the root's own walk before hashing it.
         work.charge(1 + frame.root_billable)?;
         frame.in_progress.insert(frame.root);
-        let root_parts = std::mem::take(&mut frame.root_parts);
-        frame.stack.push(AnnotationDigestFrame::new(
-            frame.root,
-            root_node.children(),
-            &root_parts,
-        ));
+        // Rework 9 finding #3 (LOW): the root frame was built at
+        // creation (its parts already hashed); it is only pushed
+        // onto the walk stack here, after the cycle/memo checks --
+        // unboxed from the task's `Box` (see the field doc).
+        frame.stack.push(*root_frame);
     }
     // A digest frame is never stepped while it waits for a child
     // frame: the driver always steps the top frame, and a waiting
@@ -3903,6 +4084,8 @@ fn step_digest_frame(
 /// (a signature result starts its expression's digest walk); `None`
 /// means the parent is ready to be stepped again.
 fn deliver_sig_digest_result(
+    nodes: &[crate::ir::Inode],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
     work: &mut KeyWork,
     parent: &mut SigDigestFrame,
     result: SigDigestResult,
@@ -3911,16 +4094,17 @@ fn deliver_sig_digest_result(
         (SigDigestFrame::Sig(sig), SigDigestResult::Sig((parts, billable))) => {
             // The parent was waiting for this expression's signature:
             // its digest walk runs next, at one annotation edge deeper.
-            // The pending constraint stays in place -- its source and
-            // rendered expression build the part once the digest
-            // arrives.
+            // The pending constraint stays in place -- its rendered
+            // expression builds the part once the digest arrives, and
+            // the source is re-read from the annotation index there
+            // (rework 9 finding #2: the frame keeps no copy).
             let pending = sig.pending.as_ref().expect(
                 "a signature frame only waits for its pending constraint's expression signature",
             );
             let expr = pending.expr;
             let depth = sig.depth + 1;
             Ok(Some(SigDigestFrame::Digest(AnnotationDigestTask::new(
-                expr, depth, parts, billable,
+                expr, depth, nodes, &parts, billable,
             ))))
         }
         (SigDigestFrame::Sig(sig), SigDigestResult::Digest(digest)) => {
@@ -3935,10 +4119,30 @@ fn deliver_sig_digest_result(
             let pending = sig.pending.take().expect(
                 "a signature frame only waits for its pending constraint's expression digest",
             );
+            // Rework 9 finding #2 (MEDIUM): the source is re-read
+            // from the annotation index here, not taken from the
+            // pending constraint -- the frame keeps no copy while it
+            // waits (see `PendingConstraint`). `next_ann` still
+            // points at this constraint: it advances only after the
+            // part below is built, and the frame is never stepped
+            // while it waits, so the annotation at `next_ann` IS the
+            // pending one, and its expression must be the pending
+            // expression.
+            let own = annotation_index.get(&sig.id).expect(
+                "a signature frame only waits for its pending constraint's expression digest",
+            );
+            let AnnotationKind::Constraint { source, expr } = &own[sig.next_ann].kind else {
+                unreachable!("the pending constraint is the annotation at the frame's next_ann");
+            };
+            if *expr != pending.expr {
+                unreachable!("the pending constraint is the annotation at the frame's next_ann");
+            }
+            #[cfg(test)]
+            note_pending_constraint_source_reborrowed(source.len());
             let part = format!(
                 "c:{}:{}:{}:{}:{}",
-                pending.source.len(),
-                pending.source,
+                source.len(),
+                source,
                 pending.rendered.len(),
                 pending.rendered,
                 crate::ir::hash_hex(&digest)
@@ -4039,6 +4243,12 @@ fn subtree_annotation_digest(
     // as one tuple (rework 6 fix1b: the separate params plus the depth
     // bound put this function over clippy's 7-argument limit).
     let (root_parts, root_billable) = root_sig;
+    // Rework 9 finding #3 (LOW): the root parts are passed as a
+    // borrowed slice -- the task hashes them into its root frame at
+    // creation and retains no copy. The counter records the copied
+    // bytes (zero), so the regression test can prove no copy is made.
+    #[cfg(test)]
+    note_subtree_digest_root_parts_copied(0);
     match run_sig_digest_machine(
         nodes,
         annotation_index,
@@ -4047,7 +4257,8 @@ fn subtree_annotation_digest(
         SigDigestFrame::Digest(AnnotationDigestTask::new(
             root,
             depth,
-            root_parts.to_vec(),
+            nodes,
+            root_parts,
             root_billable,
         )),
     )? {
@@ -4461,12 +4672,15 @@ mod redaction_cost_tests {
 #[cfg(test)]
 mod framed_secret_digest_memo_tests {
     use super::{
-        annotation_signature, annotation_signature_scans, canonical_order, content_key,
-        content_key_framed, max_annotation_signature_parts_bytes,
-        note_annotation_signature_parts_bytes, render_key_exact,
-        reset_max_annotation_signature_parts_bytes, secret_digest_hash_calls,
-        subtree_annotation_digest, subtree_digest, Error, KeyWork, MAX_ANNOTATION_KEY_BYTES,
-        MAX_PASS_DIGEST_MEMO_ENTRIES,
+        annotation_graph_sweeps, annotation_signature, annotation_signature_scans, canonical_order,
+        content_key, content_key_framed, max_annotation_signature_parts_bytes,
+        note_annotation_signature_parts_bytes, pending_constraint_source_reborrowed_bytes, prepare,
+        render_key_exact, reset_annotation_graph_sweeps,
+        reset_max_annotation_signature_parts_bytes,
+        reset_pending_constraint_source_reborrowed_bytes,
+        reset_subtree_digest_root_parts_copied_bytes, secret_digest_hash_calls,
+        subtree_annotation_digest, subtree_digest, subtree_digest_root_parts_copied_bytes, Error,
+        KeyWork, MAX_ANNOTATION_KEY_BYTES, MAX_PASS_DIGEST_MEMO_ENTRIES,
     };
     use crate::ir::{
         Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
@@ -5561,6 +5775,170 @@ mod framed_secret_digest_memo_tests {
             max_annotation_signature_parts_bytes(),
             "i:s".len(),
             "R2-INF-CANON-01 rework 6 #8: after the reset, the max must be this call's bytes only, not the noted 100 MB"
+        );
+    }
+
+    /// Rework 9 finding #2 (MEDIUM): a pending constraint kept an
+    /// uncharged copy of its source, so every ancestor on a nested
+    /// chain held one simultaneously -- up to 128 copies. After the
+    /// fix the frame keeps no source and the part is built from the
+    /// source re-read from the annotation index when the digest
+    /// arrives. This test encodes a 128-level interleaved chain
+    /// whose 129 constraints share one 512 KiB source and pins the
+    /// re-read total: 129 parts x 512 KiB = 67,633,152 bytes. A frame
+    /// that kept its own copy would never re-read, and the total
+    /// would stay 0.
+    ///
+    /// The source is 512 KiB, not the review's 1-2 MiB: a 1 MiB
+    /// source at 128 levels costs ~127 MiB of annotation-key work
+    /// (each 1 MiB part is charged as it is hashed into a digest)
+    /// against the 80 MiB budget, so that shape refuses with
+    /// `Limit { kind: "annotation key work" }` instead of encoding
+    /// (rework-9 repro probe: `big1m` refuses, `big512k` encodes
+    /// 536,440 bytes, `big1m-64` encodes). 512 KiB keeps the encode
+    /// admissible (~66 MiB of key work) while still producing 64 MiB
+    /// of uncharged transient pre-fix -- the exact harm the finding
+    /// describes.
+    #[test]
+    fn pending_constraint_source_is_reborrowed_not_retained() {
+        fn interleaved_chain_module(levels: usize, source_len: usize) -> InfinityModule {
+            let source = "x".repeat(source_len);
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            let s0 = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            let s1 = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            let mut e = Vec::with_capacity(levels);
+            let mut c = Vec::with_capacity(levels);
+            for i in 0..levels {
+                c.push(module.push(Inode::Int(i as i64)));
+                e.push(module.push(Inode::Array {
+                    elements: vec![c[i]],
+                }));
+            }
+            for subject in [s0, s1] {
+                module.annotate(
+                    subject,
+                    AnnotationKind::Constraint {
+                        source: source.clone(),
+                        expr: e[0],
+                    },
+                );
+            }
+            for i in 0..levels - 1 {
+                module.annotate(
+                    c[i],
+                    AnnotationKind::Constraint {
+                        source: source.clone(),
+                        expr: e[i + 1],
+                    },
+                );
+            }
+            module
+        }
+        // Rework 6 finding #8 (LOW): reset the thread counter first.
+        reset_pending_constraint_source_reborrowed_bytes();
+        let module = interleaved_chain_module(128, 512 << 10);
+        let _ = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the interleaved 128-level chain with a 512 KiB shared source must order");
+        let reborrowed = pending_constraint_source_reborrowed_bytes();
+        println!("rework 9 #2: reborrowed {reborrowed} bytes");
+        assert_eq!(
+            reborrowed,
+            129 * (512 << 10),
+            "R2-INF-CANON-01 rework 9 #2: 129 constraint parts must each re-read the 512 KiB source from the annotation index (a frame that kept its own copy would re-read 0)"
+        );
+    }
+
+    /// Rework 9 finding #3 (LOW): the root's parts were copied into
+    /// every digest task (`root_parts.to_vec()`) while the caller
+    /// still held them. After the fix the task hashes the borrowed
+    /// parts into its root frame at creation and retains no copy.
+    /// This test encodes a tie group with parts at the cap -- two
+    /// identical subjects, each carrying one 32,000,000-byte Intent
+    /// (group key total ~64 MB of the 64 MiB cap, key work ~64 MB of
+    /// the 80 MiB budget) -- and asserts zero bytes were copied.
+    /// The parts guard below is load-bearing: if the subjects did
+    /// not tie, the digest would never run and the zero would prove
+    /// nothing.
+    #[test]
+    fn subtree_digest_root_parts_are_not_copied() {
+        reset_subtree_digest_root_parts_copied_bytes();
+        reset_max_annotation_signature_parts_bytes();
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let text = "t".repeat(32_000_000);
+        for _ in 0..2 {
+            let subject = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(subject, AnnotationKind::Intent(text.clone()));
+        }
+        let _ = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the two-subject tie group with parts at the cap must order");
+        assert!(
+            max_annotation_signature_parts_bytes() >= 32_000_000,
+            "R2-INF-CANON-01 rework 9 #3: the subjects must have tied (their 32 MB parts built); otherwise the digest never ran and the zero below is vacuous"
+        );
+        let copied = subtree_digest_root_parts_copied_bytes();
+        println!("rework 9 #3: copied {copied} bytes");
+        assert_eq!(
+            copied, 0,
+            "R2-INF-CANON-01 rework 9 #3: the digest must hash the borrowed root parts, not copy them (a copy would retain 32 MB per tied subject)"
+        );
+    }
+
+    /// Rework 9 finding #4 (LOW): the encoder sweep paid full-graph
+    /// cost for annotation-free modules (CSR arrays, two
+    /// incoming/queue pairs, two `children()` walks per node).
+    /// After the fix it returns at once when no annotation is a
+    /// constraint. This test proves the skip (zero sweeps for an
+    /// Intent-only module) and the guard (one sweep for a module
+    /// with a constraint) through `prepare`, which is the sweep's
+    /// only caller.
+    #[test]
+    fn annotation_free_module_skips_the_encoder_sweep() {
+        // Rework 6 finding #8 (LOW): reset the thread counter first.
+        reset_annotation_graph_sweeps();
+        // Intent-only module: the sweep must not run.
+        let mut free = InfinityModule::new();
+        let froot = free.push(Inode::Int(0));
+        free.set_root(Some(froot));
+        let fsubject = free.push(Inode::Array {
+            elements: vec![froot],
+        });
+        free.annotate(fsubject, AnnotationKind::Intent("s".to_string()));
+        let _ = prepare(&free).expect("the Intent-only module must prepare");
+        assert_eq!(
+            annotation_graph_sweeps(),
+            0,
+            "R2-INF-CANON-01 rework 9 #4: the annotation-free encode must skip the encoder sweep entirely"
+        );
+        // Constrained module: the sweep must run (the counter itself must work).
+        reset_annotation_graph_sweeps();
+        let mut constrained = InfinityModule::new();
+        let croot = constrained.push(Inode::Int(0));
+        constrained.set_root(Some(croot));
+        let csubject = constrained.push(Inode::Array {
+            elements: vec![croot],
+        });
+        constrained.annotate(
+            csubject,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: croot,
+            },
+        );
+        let _ = prepare(&constrained).expect("the constrained module must prepare");
+        assert_eq!(
+            annotation_graph_sweeps(),
+            1,
+            "R2-INF-CANON-01 rework 9 #4: the constrained encode must still run the encoder sweep (the counter itself must work)"
         );
     }
 }

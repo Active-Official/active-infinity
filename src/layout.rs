@@ -478,14 +478,16 @@ pub struct Limits {
     /// type-table entries held for the canonical-order comparison, the
     /// per-node tag scratch, the derived edge set, one node's children
     /// scratch, the reachability bitmap/stack/roots, the bindings table, and
-    /// the two Kahn passes (incoming counts, depths, queues). The bound is
-    /// computed from the header counts before any of them is allocated
-    /// (`validate::validate_working_bytes`) and the image is refused with
-    /// `infinity/limit` (`"working bytes"`) when the sum exceeds this
-    /// ceiling, so the validator's own transient is predictable: a max-shape
-    /// image at default ceilings (4M nodes, 16M edges) bounds near 292 MiB
-    /// against the 512 MiB default, and the strict profile's 8 MiB equals
-    /// its `max_total_bytes`. Two things are deliberately NOT in this
+    /// the three Kahn passes (incoming counts, depths, queues) and their
+    /// annotation-expression CSR arrays (24 bytes per node + 12 per
+    /// annotation). The bound is computed from the header counts before
+    /// any of them is allocated (`validate::validate_working_bytes`) and
+    /// the image is refused with `infinity/limit` (`"working bytes"`)
+    /// when the sum exceeds this ceiling, so the validator's own
+    /// transient is predictable: a max-shape image at default ceilings
+    /// (4M nodes, 16M edges) bounds near 388 MiB against the 512 MiB
+    /// default, and the strict profile's 8 MiB equals its `max_total_bytes`.
+    /// Two things are deliberately NOT in this
     /// budget. The provenance materialisation inside validation is bounded
     /// separately by the projection guard in `check_provenance`, whose
     /// ceiling is this same budget, so it can never push the peak past it.

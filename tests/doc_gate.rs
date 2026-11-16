@@ -516,8 +516,11 @@ fn security_policy_lists_the_shipped_version_line() {
 /// R2-INF-CANON-01 rework 8 finding #4 (MEDIUM): the layout spec must
 /// document the 128-edge annotation-depth cap as a wire restriction --
 /// the constant, the cap value, the refusal kind, and that the encoder
-/// enforces it before the order is derived (so an image the encoder
-/// produces is always one the decoder accepts). Before this round §7's
+/// enforces it before the order is derived (so, for the annotation
+/// graph, an image the encoder produces is one the decoder accepts --
+/// rework 9 finding #6 scopes the claim: `prepare` enforces neither
+/// `max_annotations` nor `max_total_bytes`, so the agreement covers
+/// the annotation graph only). Before this round §7's
 /// validation classes and §11's limits never mentioned annotation
 /// depth, §6 permitted arbitrary annotation graphs, and a conforming
 /// foreign encoder's 129-edge chain was legal per the documented
@@ -544,5 +547,49 @@ fn layout_spec_documents_the_annotation_depth_cap() {
     assert!(
         spec.contains("annotation depth (`infinity/limit`"),
         "layout spec must list annotation depth among the §7 validation classes"
+    );
+}
+
+/// R2-INF-CANON-01 rework 9 finding #5 (LOW): `Limits::max_working_bytes`
+/// documents three Kahn passes and the 388 MiB bound -- the rework 8
+/// CSR terms (24 bytes per node + 12 per annotation) moved the max
+/// shape from 306,208,808 B (~292 MiB) to 406,872,104 B (~388 MiB),
+/// and the doc still said "two Kahn passes" and "292 MiB".
+#[test]
+fn layout_rs_documents_the_three_kahn_passes_and_388_mib_budget() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    assert!(
+        layout.contains("three Kahn passes"),
+        "src/layout.rs must document three Kahn passes, not two"
+    );
+    assert!(
+        layout.contains("388 MiB"),
+        "src/layout.rs must state the re-derived 388 MiB working-bytes bound"
+    );
+    assert!(
+        layout.contains("24 bytes per node"),
+        "src/layout.rs must name the CSR term (24 bytes per node + 12 per annotation)"
+    );
+    assert!(
+        !layout.contains("292 MiB"),
+        "src/layout.rs must not state the stale 292 MiB working-bytes bound"
+    );
+}
+
+/// R2-INF-CANON-01 rework 9 finding #6 (LOW): the spec overstated the
+/// encoder/decoder agreement ("an image this encoder produces is
+/// always one this decoder accepts"). `prepare` enforces neither
+/// `max_annotations` nor `max_total_bytes`, so the agreement covers
+/// the annotation graph only.
+#[test]
+fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains("covers the annotation graph only"),
+        "layout spec must scope the encoder/decoder agreement to the annotation graph"
+    );
+    assert!(
+        spec.contains("enforces neither `max_annotations` nor `max_total_bytes`"),
+        "layout spec must state what `prepare` does not enforce"
     );
 }

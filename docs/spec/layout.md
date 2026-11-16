@@ -587,8 +587,7 @@ the content hash alone is computed over the bytes actually received and is
 therefore safe without the proof.
 
 The annotation graph has one hard cap the encoder enforces before the
-order is derived, so an image this encoder produces is always one this
-decoder accepts: no path through the combined content+annotation
+order is derived: no path through the combined content+annotation
 graph may carry more than 128 annotation edges
 (`MAX_ANNOTATION_SIGNATURE_DEPTH`), counting constraint-expression
 edges only -- a content edge between two annotation edges does not
@@ -598,7 +597,13 @@ whose combined graph is cyclic with `infinity/cycle`. The validator
 enforces the same cap (§7 step 10), so a foreign encoder's 129-edge
 chain is refused here even though §6 permits arbitrary annotation
 graphs in every other respect. The cap is fixed; raising `Limits`
-does not raise it.
+does not raise it. This agreement covers the annotation graph only:
+`prepare` enforces neither `max_annotations` nor `max_total_bytes`
+(and passes `u32::MAX` as the node-count ceiling to
+`validate_structure`), so a module past a default decode ceiling
+still encodes -- an image this encoder produces is one this decoder
+accepts as far as its annotation graph is concerned, and in no other
+respect.
 
 ### 6.2 Proof sidecars
 

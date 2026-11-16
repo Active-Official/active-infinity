@@ -1077,7 +1077,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         },
     );
     match encode(&module) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 0,
+                "R2-INF-CANON-01 rework 9 #7: the self-expr encode must report node 0 -- the lowest node on or behind the cycle (the root, behind the subject's self-loop)"
+            );
+        }
         other => panic!(
             "R2-INF-CANON-01 rework 8 #2: encode of the untied self-expr module must refuse with infinity/cycle; got {other:?}"
         ),
@@ -1088,7 +1093,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ..DecodeOpts::default()
     };
     match decode_with(&image, opts) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 0,
+                "R2-INF-CANON-01 rework 9 #7: lenient decode of the self-expr image must report node 0 -- the lowest node on or behind the cycle (the root, behind the subject's self-loop)"
+            );
+        }
         Err(other) => panic!(
             "R2-INF-CANON-01 rework 6 #3: lenient decode of the self-expr image must refuse with infinity/cycle; got Err {other:?}"
         ),
@@ -1097,7 +1107,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ),
     }
     match decode(&image) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 0,
+                "R2-INF-CANON-01 rework 9 #7: default decode of the self-expr image must report node 0 -- the lowest node on or behind the cycle (the root, behind the subject's self-loop)"
+            );
+        }
         Err(other) => panic!(
             "R2-INF-CANON-01 rework 8 #2: default decode of the self-expr image must refuse with infinity/cycle; got Err {other:?}"
         ),
@@ -1134,7 +1149,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
     // cycle (rework 6 fix1f).
     module.annotate(subject, AnnotationKind::Intent("s".to_string()));
     match encode(&module) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 1,
+                "R2-INF-CANON-01 rework 9 #7: the E1<->E2 encode must report node 1 -- the lowest node ON the cycle (the root and the subject peel first)"
+            );
+        }
         other => panic!(
             "R2-INF-CANON-01 rework 8 #2: encode of the untied E1<->E2 module must refuse with infinity/cycle; got {other:?}"
         ),
@@ -1145,7 +1165,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ..DecodeOpts::default()
     };
     match decode_with(&image, opts) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 1,
+                "R2-INF-CANON-01 rework 9 #7: lenient decode of the E1<->E2 image must report node 1 -- the lowest node ON the cycle (the root, the subject and its child peel first)"
+            );
+        }
         Err(other) => panic!(
             "R2-INF-CANON-01 rework 6 #3: lenient decode of the E1<->E2 image must refuse with infinity/cycle; got Err {other:?}"
         ),
@@ -1154,7 +1179,12 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ),
     }
     match decode(&image) {
-        Err(Error::Cycle { .. }) => {}
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 1,
+                "R2-INF-CANON-01 rework 9 #7: default decode of the E1<->E2 image must report node 1 -- the lowest node ON the cycle (the root, the subject and its child peel first)"
+            );
+        }
         Err(other) => panic!(
             "R2-INF-CANON-01 rework 8 #2: default decode of the E1<->E2 image must refuse with infinity/cycle; got Err {other:?}"
         ),
@@ -1804,4 +1834,62 @@ fn p21_interleaved_129_edge_image_refuses_both_decodes() {
             "R2-INF-CANON-01 rework 8 #3: lenient decode of the interleaved 128-level image must succeed; got Err {e:?}"
         )
     });
+}
+
+/// Rework 9 finding #7 (LOW): p14 matched `Err(Error::Cycle { .. })`
+/// without the id. The wire contract says the reported id is the
+/// lowest node on/behind a cycle; the encoder sweep's `position()`
+/// selection was untested. This test uses the discriminating shape:
+/// a high-id cycle (E1<->E2 at ids 2, 3) with unrelated low-id nodes
+/// (two fillers at ids 0, 1) that peel first. A sweep that reported
+/// the lowest node id outright would answer 0; the correct answer is
+/// 2, the lowest node ON the cycle. The root is pushed last (id 5)
+/// so every content reference points backwards -- the test file's
+/// existing idiom, no forward `NodeId(n)` literals.
+#[test]
+fn p22_cycle_report_is_the_lowest_node_on_or_behind_the_cycle() {
+    let mut module = InfinityModule::new();
+    // Unrelated low-id nodes: they peel first and must NOT be reported.
+    let unrelated1 = module.push(Inode::Int(10));
+    let unrelated2 = module.push(Inode::Int(20));
+    let e1 = module.push(Inode::Int(1));
+    let e2 = module.push(Inode::Int(2));
+    module.annotate(
+        e1,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: e2,
+        },
+    );
+    module.annotate(
+        e2,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr: e1,
+        },
+    );
+    // The subject reaches the cycle nodes; the root (pushed last)
+    // reaches everything, so no node is unreachable: the sweep, not
+    // the reachability check, must be what refuses the module.
+    let subject = module.push(Inode::Array {
+        elements: vec![e1, e2],
+    });
+    // Intent, not a Constraint at E1: as in p14, a second annotation
+    // targeting E1 would run the tie-break on it alone.
+    module.annotate(subject, AnnotationKind::Intent("s".to_string()));
+    let root = module.push(Inode::Array {
+        elements: vec![unrelated1, unrelated2, subject],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(Error::Cycle { node }) => {
+            assert_eq!(
+                node, 2,
+                "R2-INF-CANON-01 rework 9 #7: the high-id cycle must report node 2 -- the lowest node ON the cycle (the unrelated low-id nodes 0, 1 peel first)"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 9 #7: encode of the high-id cycle module must refuse with infinity/cycle; got {other:?}"
+        ),
+    }
 }

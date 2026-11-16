@@ -1304,3 +1304,222 @@ fn p17_lenient_decode_refuses_a_deep_expression_chain() {
         ),
     }
 }
+
+/// Rework 7 (off-by-one at the 128-edge boundary): rework 6's
+/// `check_annotation_depth` started its depth at 1 per node, as in
+/// `check_depth`, so the validator allowed only 127 annotation edges
+/// while the encoder (tie-break subject depth 0, refuse when
+/// depth > 128) allows 128. A tied 128-edge chain therefore encoded
+/// to an image neither decode mode accepted. After the fix both sides
+/// count edges from 0, so the 128-edge chain round-trips and is a
+/// fixed point. The encodes run on a spawned 1 MiB thread, as in
+/// p15/p16 (the coordinator's probe measured this image at 6,592
+/// bytes, n=127 shape).
+#[test]
+fn p18_tied_128_edge_chain_round_trips() {
+    fn tied_chain_module(n: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut exprs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            exprs.push(module.push(Inode::Int(i as i64)));
+        }
+        for i in 0..n {
+            module.annotate(
+                exprs[i],
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[i + 1],
+                },
+            );
+        }
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(0));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[0],
+                },
+            );
+        }
+        module
+    }
+    // 128 edges from the subject: subject -> e0 (1) + 127 e -> e edges.
+    let module = tied_chain_module(127);
+    let image = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the 128-edge chain must encode");
+    assert!(
+        !image.is_empty(),
+        "R2-INF-CANON-01 rework 7: the 128-edge chain must encode to a non-empty image"
+    );
+    println!("p18 image: {} bytes", image.len());
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let decoded_lenient = decode_with(&image, lenient).unwrap_or_else(|e| {
+        panic!(
+            "R2-INF-CANON-01 rework 7: lenient decode of the 128-edge chain must succeed; got Err {e:?}"
+        )
+    });
+    let decoded = decode(&image).unwrap_or_else(|e| {
+        panic!(
+            "R2-INF-CANON-01 rework 7: default decode of the 128-edge chain must succeed; got Err {e:?}"
+        )
+    });
+    // Fixed point: the decoded module re-encodes to identical bytes
+    // (on a 1 MiB thread, so the small-stack proof covers the
+    // re-encode too), and both decode modes agree.
+    let re_encoded = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&decoded))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the decoded 128-edge chain must re-encode");
+    assert_eq!(
+        re_encoded, image,
+        "R2-INF-CANON-01 rework 7: encode/decode of the 128-edge chain must be a fixed point"
+    );
+    let re_encoded_lenient =
+        encode(&decoded_lenient).expect("the lenient-decoded 128-edge chain must re-encode");
+    assert_eq!(
+        re_encoded_lenient, image,
+        "R2-INF-CANON-01 rework 7: lenient decode/re-encode of the 128-edge chain must be a fixed point"
+    );
+}
+
+/// Rework 7 (off-by-one at the 128-edge boundary): the tied 129-edge
+/// chain must refuse on BOTH sides with the same
+/// `Error::Limit { kind: "annotation depth", limit: 128 }` -- the
+/// encoder refuses it, and the image built through the distinct-subject
+/// path (which encodes, as in p17, because no tie-break ever runs)
+/// must be refused by both decode modes.
+#[test]
+fn p19_tied_129_edge_chain_refuses_both_sides() {
+    fn tied_chain_module(n: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut exprs = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            exprs.push(module.push(Inode::Int(i as i64)));
+        }
+        for i in 0..n {
+            module.annotate(
+                exprs[i],
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[i + 1],
+                },
+            );
+        }
+        for _ in 0..2 {
+            let child = module.push(Inode::Int(0));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: exprs[0],
+                },
+            );
+        }
+        module
+    }
+    // Encoder side: the tied 129-edge chain (n=128) refuses.
+    // 129 edges from the subject: subject -> e0 (1) + 128 e -> e edges.
+    let module = tied_chain_module(128);
+    let result = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort");
+    match result {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 7: the 129-edge chain must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 7: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 7: the 129-edge chain must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    // Decoder side: the distinct-subject 129-edge chain encodes (no
+    // tie-break runs), but both decodes refuse the image.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let mut exprs = Vec::with_capacity(129);
+    for i in 0..129 {
+        exprs.push(module.push(Inode::Int(i as i64)));
+    }
+    for i in 0..128 {
+        module.annotate(
+            exprs[i],
+            AnnotationKind::Constraint {
+                source: "chain".to_string(),
+                expr: exprs[i + 1],
+            },
+        );
+    }
+    let child = module.push(Inode::Int(0));
+    let subject = module.push(Inode::Array {
+        elements: vec![child],
+    });
+    module.annotate(
+        subject,
+        AnnotationKind::Constraint {
+            source: "chain".to_string(),
+            expr: exprs[0],
+        },
+    );
+    let image = encode(&module).expect("the distinct-subject 129-chain must encode");
+    println!("p19 distinct-subject image: {} bytes", image.len());
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    match decode_with(&image, lenient) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 7: the 129-chain image must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 7: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 7: lenient decode of the 129-chain image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    match decode(&image) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "annotation depth");
+            assert_eq!(limit, 128);
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 7: default decode of the 129-chain image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+}

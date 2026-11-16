@@ -2728,10 +2728,16 @@ impl<'a> Validated<'a> {
                 *slot = slot.saturating_add(1);
             }
         }
-        // `depth` starts at 1 per node, as in `check_depth`: the head of
-        // a 128-edge chain sits at depth 128, and its 129th target trips
-        // the cap -- the same boundary the encoder enforces.
-        let mut depth = vec![1u32; count as usize];
+        // `depth` counts constraint-expression edges from the chain
+        // head, as in the encoder (the tie-break subject is depth 0):
+        // the head sits at depth 0, the 128th edge's target sits at
+        // depth 128, and the 129th edge's target would sit at 129 and
+        // trips the cap. Rework 7: starting at 1 here (as `check_depth`
+        // does for its own content-depth ceiling) allowed only 127
+        // edges, refusing an image the encoder accepts -- an
+        // off-by-one at the boundary. `check_depth` itself is
+        // untouched; this is the annotation-depth ceiling only.
+        let mut depth = vec![0u32; count as usize];
         let mut queue: std::collections::VecDeque<u32> = incoming
             .iter()
             .enumerate()

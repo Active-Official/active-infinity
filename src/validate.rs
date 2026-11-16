@@ -2700,27 +2700,57 @@ impl<'a> Validated<'a> {
         Ok(())
     }
 
-    /// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM): bound the
-    /// annotation-edge chain a module may carry, in the validator.
+    /// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM), rework 8 finding
+    /// #3 (MEDIUM): bound the annotation-edge chain a module may carry,
+    /// in the validator.
     ///
     /// The encoder refuses annotation-edge chains deeper than
-    /// `MAX_ANNOTATION_SIGNATURE_DEPTH` (128 -- the recursion in
-    /// `annotation_signature` overflowed a 1 MiB stack around 300-400
-    /// edges); the validator must refuse the same shapes, or an image
-    /// with a 200-edge chain would decode and then fail to re-encode.
-    /// A longest-path sweep over the expression edges only -- content
-    /// edges do not grow an annotation chain -- with the same error
-    /// the encoder returns, so both paths agree. A chain of 128 edges
-    /// is allowed; the 129th refuses. Runs after `check_acyclic` (the
-    /// combined graph is acyclic by then) and before `check_depth`.
+    /// `MAX_ANNOTATION_SIGNATURE_DEPTH` (128); the validator must refuse
+    /// the same shapes, or an image with a 200-edge chain would decode
+    /// and then fail to re-encode. A longest-path sweep over the
+    /// COMBINED graph -- content edges weight 0, annotation-expression
+    /// edges weight +1 -- with the same error the encoder returns, so
+    /// both paths agree. A chain of 128 edges is allowed; the 129th
+    /// refuses. Runs after `check_acyclic` (the combined graph is
+    /// acyclic by then) and before `check_depth`.
+    ///
+    /// Rework 8 finding #3: the sweep used to relax annotation edges
+    /// only, so a chain with a content hop between every expression
+    /// edge looked like a set of length-1 paths (max 1) while the
+    /// encoder recurses one level per annotation edge -- a hand-crafted
+    /// 129-edge interleaved image passed lenient decode and then failed
+    /// its canonical re-encode. Content children now inherit their
+    /// parent's depth in the same Kahn pass, so the comment "same
+    /// boundary as the encoder" is true for interleaved shapes too.
+    /// (This does not make the interleaved 128 shape stack-safe on its
+    /// own -- that is rework 8 finding #1's iterative conversion.)
     fn check_annotation_depth(&self) -> Result<()> {
         let count = self.node_count();
         if count == 0 {
             return Ok(());
         }
         let (offsets, targets) = self.annotation_expr_csr()?;
+        // Rework 8 finding #5 (LOW): with no constraint annotations
+        // there is no annotation edge to relax; skip the three
+        // node-sized vectors and the sweep entirely.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        // The Kahn pass runs over the combined graph, in topological
+        // order, so a node's depth is final by the time it is peeled:
+        // its content parents and its annotation subjects have all been
+        // processed already (a node with annotation in-degree 0 but
+        // content in-degree > 0 waits for its content parents, whose
+        // depth it inherits).
         let mut incoming = vec![0u32; count as usize];
+        let mut scratch: Vec<u32> = Vec::new();
         for node in 0..count {
+            let rec = self.node(NodeId(node))?;
+            self.node_children_into(&rec, &mut scratch)?;
+            for child in &scratch {
+                let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
             for target in
                 &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
             {
@@ -2752,6 +2782,20 @@ impl<'a> Validated<'a> {
         while let Some(node) = queue.pop_front() {
             processed += 1;
             let next = depth[node as usize].saturating_add(1);
+            let rec = self.node(NodeId(node))?;
+            self.node_children_into(&rec, &mut scratch)?;
+            // Content edges do not grow an annotation chain: the
+            // child's weighted depth is the node's.
+            for child in &scratch {
+                if depth[node as usize] > depth[*child as usize] {
+                    depth[*child as usize] = depth[node as usize];
+                }
+                let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*child);
+                }
+            }
             for target in
                 &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
             {
@@ -2907,6 +2951,12 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// * `bindings * 24` — `bindings()`: one `(&str, NodeId)` per binding;
 /// * `nodes * 4 * 2` — `check_acyclic`: incoming counts plus the queue;
 /// * `nodes * 4 * 3` — `check_depth`: incoming counts, depths, queue;
+/// * `nodes * 24 + annotations * 12` — the three annotation-expression
+///   CSR arrays (rework 8 finding #5): `check_acyclic` offsets (4n) +
+///   targets (4a), `check_depth` offsets (4n) + targets (4a), and
+///   `check_annotation_depth` (offsets + targets + incoming + depths +
+///   queue: 16n + 4a). The targets count is bounded by the annotation
+///   count, so the annotation count is the conservative term;
 /// * `(prov_bytes / 16) * 64` — `check_provenance`: the entries `Vec`
 ///   (one entry per 16 provenance bytes, ~64 bytes per `ProvEntry`);
 /// * `64 KiB` — fixed allowance for the hash state, `Meta`, and the small
@@ -2951,6 +3001,11 @@ fn validate_working_bytes(header: &Header, limits: Limits) -> Result<()> {
     bound = bound.saturating_add(bindings.saturating_mul(24));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
+    bound = bound.saturating_add(
+        nodes
+            .saturating_mul(24)
+            .saturating_add(annotations.saturating_mul(12)),
+    );
     bound = bound.saturating_add(prov_bytes / 16 * 64);
     bound = bound.saturating_add(64 << 10);
     if bound > limits.max_working_bytes {

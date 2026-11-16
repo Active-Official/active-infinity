@@ -47,7 +47,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use active_infinity::layout::{DIALECT_HASH_GOLDEN, HEADER_SIZE};
+use active_infinity::layout::{DIALECT_HASH_GOLDEN, FLAG_ANNOTATIONS, HEADER_SIZE};
 use active_infinity::{
     encode, hash_image, validate_with, DecodeOpts, Error, InfinityModule, Inode, Limits, ProvEntry,
     ProvValue, Provenance,
@@ -95,6 +95,11 @@ struct Spec {
     parts: Vec<(u32, u32)>,
     edges: Vec<(u32, u32)>,
     strings: Vec<String>,
+    /// Annotation records (subject node, kind, a, b) -- 16 bytes each,
+    /// sorted strictly by the tuple, as `check_annotations` demands
+    /// (rework 8 finding #5: the working-budget tests need annotated
+    /// images). Empty for all pre-existing specs.
+    annotations: Vec<(u32, u32, u32, u32)>,
     root: u32,
 }
 
@@ -165,7 +170,13 @@ fn build_image(spec: &Spec) -> Vec<u8> {
         strings.extend_from_slice(&heap);
     }
     let blobs: Vec<u8> = Vec::new();
-    let annotations: Vec<u8> = Vec::new();
+    let mut annotations = Vec::with_capacity(spec.annotations.len() * 16);
+    for (node, kind, a, b) in &spec.annotations {
+        push_u32(&mut annotations, *node);
+        push_u32(&mut annotations, *kind);
+        push_u32(&mut annotations, *a);
+        push_u32(&mut annotations, *b);
+    }
     let provenance: Vec<u8> = Vec::new();
     let extensions: Vec<u8> = Vec::new();
     let units: Vec<u8> = Vec::new();
@@ -205,7 +216,7 @@ fn build_image(spec: &Spec) -> Vec<u8> {
         spec.edges.len() as u32,
         spec.strings.len() as u32,
         0,
-        0,
+        spec.annotations.len() as u32,
         0,
         0,
         0,
@@ -216,16 +227,30 @@ fn build_image(spec: &Spec) -> Vec<u8> {
         0,
         1,
     ];
-    assemble(&bodies, &counts)
+    // An image carrying annotations must set the flag, or the validator
+    // refuses it for "annotations present without the flag" before any
+    // annotation check runs.
+    let flags = if spec.annotations.is_empty() {
+        0
+    } else {
+        FLAG_ANNOTATIONS
+    };
+    assemble_with_flags(&bodies, &counts, flags)
 }
 
 /// Lay section bodies out after the header and stamp the content hash.
 fn assemble(bodies: &[&[u8]; 17], counts: &[u32; 17]) -> Vec<u8> {
+    assemble_with_flags(bodies, counts, 0)
+}
+
+/// The same assembler with explicit header flags (the flag is part of
+/// the hashed header, so it is set before the content hash is stamped).
+fn assemble_with_flags(bodies: &[&[u8]; 17], counts: &[u32; 17], flags: u16) -> Vec<u8> {
     let mut image = vec![0u8; HEADER_SIZE];
     image[0..4].copy_from_slice(b"AINF");
     image[4..6].copy_from_slice(&1u16.to_le_bytes());
     image[6..8].copy_from_slice(&1u16.to_le_bytes());
-    image[8..10].copy_from_slice(&0u16.to_le_bytes());
+    image[8..10].copy_from_slice(&flags.to_le_bytes());
     image[10..12].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
     // [12..16] reserved zero; [16..48] content hash, patched below.
     image[48..56].copy_from_slice(&DIALECT_HASH_GOLDEN.to_le_bytes());
@@ -272,6 +297,7 @@ fn tiny_spec(edges: Vec<(u32, u32)>, children: Vec<u32>) -> Spec {
         parts: vec![],
         edges,
         strings: vec![],
+        annotations: vec![],
         root: 0,
     }
 }
@@ -341,6 +367,7 @@ fn inf06_derived_exceeding_the_table_is_edge_set() {
         parts: vec![],
         edges: vec![(1, 0)],
         strings: vec![],
+        annotations: vec![],
         root: 0,
     });
     assert!(matches!(
@@ -896,4 +923,97 @@ fn inf06_provenance_projection_bounded_by_working_budget() {
         format!("{error}").contains("provenance projection"),
         "the refusal names the projection, got {error}"
     );
+}
+
+#[test]
+fn inf06_annotation_csr_working_bytes_are_budgeted() {
+    // Rework 8 finding #5 (LOW): `validate_working_bytes` omitted the
+    // three annotation-expression CSR arrays -- `check_acyclic` offsets
+    // + targets (4n + 4a), `check_depth` offsets + targets (4n + 4a),
+    // and `check_annotation_depth` (offsets + targets + incoming +
+    // depths + queue: 16n + 4a) -- 24n + 12a bytes in total (~144 MiB
+    // at 4M nodes / 4M annotations, unaccounted). This image's bound
+    // straddles the new term: 10,000 nodes each carrying one Intent
+    // annotation (10,000 annotations, no edges/children), so the bound
+    // without the CSR term sits below the 512 KiB budget while the bound
+    // with it sits above it. Pre-fix the image validates; post-fix it
+    // is refused with `infinity/limit` ("working bytes") before any
+    // allocation happens.
+    const N: u64 = 10_000;
+    const A: u64 = 10_000;
+    const LIMIT: u64 = 512_000;
+    let mut nodes = Vec::with_capacity(N as usize);
+    let mut annotations = Vec::with_capacity(A as usize);
+    for i in 0..N as u32 {
+        nodes.push(node(2, 0, i as u64, 0, 0));
+        annotations.push((i, 0, 0, 0));
+    }
+    let image = build_image(&Spec {
+        nodes,
+        children: vec![],
+        fields: vec![],
+        parts: vec![],
+        edges: vec![],
+        strings: vec![String::new()],
+        annotations,
+        root: 0,
+    });
+    // Header counts for this image: nodes N, edges 0, children 0,
+    // fields 0, parts 0, aux 0, bindings 1, annotations A, prov 0.
+    // The bound without the CSR term (the pre-fix formula):
+    let bound_without_csr = 8 // widest table (empty) * 4 + 8
+        + N // reachability bitmap
+        + 4 * N // reachability stack
+        + (1 + 1 + 2 * A) * 4 // reachability roots
+        + 24 // bindings table (1 binding)
+        + N * 4 * 2 // check_acyclic: incoming + queue
+        + N * 4 * 3 // check_depth: incoming + depths + queue
+        + (64 << 10); // fixed allowance
+    let bound_with_csr = bound_without_csr + 24 * N + 12 * A;
+    assert_eq!(bound_without_csr, 395_576, "pre-fix bound arithmetic");
+    assert_eq!(bound_with_csr, 755_576, "post-fix bound arithmetic");
+    assert!(
+        bound_without_csr < LIMIT && LIMIT < bound_with_csr,
+        "the {LIMIT}-byte budget must straddle the CSR term: {bound_without_csr} < {LIMIT} < {bound_with_csr}"
+    );
+    let error = validate_with(&image, with_working_budget(LIMIT))
+        .expect_err("a budget below the CSR-inclusive bound must refuse the image");
+    assert_eq!(error.code(), "infinity/limit", "{error}");
+    assert!(
+        format!("{error}").contains("working bytes"),
+        "the refusal names the budget, got {error}"
+    );
+    // A budget above the CSR-inclusive bound admits the same image
+    // (and it is structurally valid, so validation succeeds).
+    validate_with(&image, with_working_budget(bound_with_csr + 1))
+        .expect("a budget above the CSR-inclusive bound admits the image");
+}
+
+#[test]
+fn inf06_zero_annotation_large_image_validates() {
+    // Rework 8 finding #5 (LOW): with no constraint annotations
+    // `check_annotation_depth` returns before allocating its four
+    // node-sized vectors. A large annotation-free image must still
+    // validate: the early return must not change admission. A wide
+    // root array over 100,000 Int leaves: 100,001 nodes, no
+    // annotations, depth 2.
+    const LEAVES: u32 = 100_000;
+    let mut nodes = Vec::with_capacity((LEAVES + 1) as usize);
+    nodes.push(node(7, 0, 0, LEAVES as u64, 0));
+    for i in 0..LEAVES {
+        nodes.push(node(2, 0, i as u64, 0, 0));
+    }
+    let children: Vec<u32> = (1..=LEAVES).collect();
+    let edges: Vec<(u32, u32)> = (1..=LEAVES).map(|child| (child, 0)).collect();
+    let image = build_image(&Spec {
+        nodes,
+        children,
+        fields: vec![],
+        parts: vec![],
+        edges,
+        strings: vec![],
+        annotations: vec![],
+        root: 0,
+    });
+    validate_with(&image, structural_opts()).expect("a large annotation-free image must validate");
 }

@@ -512,3 +512,37 @@ fn security_policy_lists_the_shipped_version_line() {
         "SECURITY.md must list `{line}` for version {version}"
     );
 }
+
+/// R2-INF-CANON-01 rework 8 finding #4 (MEDIUM): the layout spec must
+/// document the 128-edge annotation-depth cap as a wire restriction --
+/// the constant, the cap value, the refusal kind, and that the encoder
+/// enforces it before the order is derived (so an image the encoder
+/// produces is always one the decoder accepts). Before this round §7's
+/// validation classes and §11's limits never mentioned annotation
+/// depth, §6 permitted arbitrary annotation graphs, and a conforming
+/// foreign encoder's 129-edge chain was legal per the documented
+/// layout but refused here.
+#[test]
+fn layout_spec_documents_the_annotation_depth_cap() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains("MAX_ANNOTATION_SIGNATURE_DEPTH"),
+        "layout spec must name the MAX_ANNOTATION_SIGNATURE_DEPTH constant"
+    );
+    assert!(
+        spec.contains("128 annotation edges"),
+        "layout spec must state the 128 annotation-edge cap"
+    );
+    assert!(
+        spec.contains("annotation depth"),
+        "layout spec must name the annotation-depth refusal kind"
+    );
+    assert!(
+        spec.contains("the encoder refuses"),
+        "layout spec must state that the encoder refuses over-cap modules"
+    );
+    assert!(
+        spec.contains("annotation depth (`infinity/limit`"),
+        "layout spec must list annotation depth among the §7 validation classes"
+    );
+}

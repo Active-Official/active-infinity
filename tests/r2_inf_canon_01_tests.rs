@@ -21,6 +21,9 @@ use active_infinity::{
     Error, InfinityModule, Inode, Limits, SecretBytes, UnitTag,
 };
 
+#[path = "deep_chain_image.rs"]
+mod deep_chain_image;
+
 /// Assert a module encodes, validates canonical, decodes, and re-encodes
 /// to identical bytes (the canonical fixed point) -- same shape as
 /// `assert_fixed_point` in `tests/inf10_annotation_key_tests.rs`.
@@ -1047,9 +1050,19 @@ fn p13_repeat_position_breaks_the_tie() {
 /// both encodable because their expressions are untied: the E1/E2 pair carries distinct contents (Int(1) vs Int(2)), so no tie-break ever recurses into the cycle -- two Int(1) expressions would tie and the encoder would refuse with infinity/cycle before any image existed; and the subject carries an Intent, not a Constraint at E1, because a second annotation targeting E1 would list it twice among the expressions and the duplicate entry would run the tie-break on it alone)
 /// must be refused by lenient decode after the fix; pre-fix
 /// `decode_with(verify_canonical: false)` returns Ok.
+/// Rework 8 finding #2 (HIGH): the encoder must refuse modules its own
+/// decoder refuses. An untied annotation-expression cycle used to encode
+/// -- no tie-break ever runs on an untied subject, so the encode-time
+/// cycle guard never saw it -- while both decode modes refused the image
+/// with `infinity/cycle`. After the fix `prepare` checks acyclicity over
+/// the combined content+annotation graph before the order is derived, so
+/// `encode` refuses with `Error::Cycle`; the decode-side gates are kept
+/// by hand-built wire images (`deep_chain_image.rs`), which reach the
+/// validator's own cycle check.
 #[test]
 fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
-    // Self-expr variant.
+    // Self-expr variant: encode refuses, and the hand-built image is
+    // refused by both decode modes.
     let mut module = InfinityModule::new();
     let root = module.push(Inode::Int(0));
     module.set_root(Some(root));
@@ -1063,7 +1076,13 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
             expr: subject,
         },
     );
-    let image = encode(&module).expect("the untied self-expr module must encode");
+    match encode(&module) {
+        Err(Error::Cycle { .. }) => {}
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #2: encode of the untied self-expr module must refuse with infinity/cycle; got {other:?}"
+        ),
+    }
+    let image = deep_chain_image::build_self_expr_cycle_image();
     let opts = DecodeOpts {
         verify_canonical: false,
         ..DecodeOpts::default()
@@ -1075,6 +1094,15 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ),
         Ok(_) => panic!(
             "R2-INF-CANON-01 rework 6 #3: lenient decode of the self-expr image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+    match decode(&image) {
+        Err(Error::Cycle { .. }) => {}
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 8 #2: default decode of the self-expr image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 8 #2: default decode of the self-expr image must refuse with infinity/cycle; got Ok"
         ),
     }
     // Two-node E1 <-> E2 cycle under one untied subject.
@@ -1105,7 +1133,13 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
     // entry would run the tie-break on it alone, recursing into the
     // cycle (rework 6 fix1f).
     module.annotate(subject, AnnotationKind::Intent("s".to_string()));
-    let image = encode(&module).expect("the untied E1<->E2 module must encode");
+    match encode(&module) {
+        Err(Error::Cycle { .. }) => {}
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #2: encode of the untied E1<->E2 module must refuse with infinity/cycle; got {other:?}"
+        ),
+    }
+    let image = deep_chain_image::build_mutual_expr_cycle_image();
     let opts = DecodeOpts {
         verify_canonical: false,
         ..DecodeOpts::default()
@@ -1117,6 +1151,15 @@ fn p14_lenient_decode_refuses_cyclic_expression_annotations() {
         ),
         Ok(_) => panic!(
             "R2-INF-CANON-01 rework 6 #3: lenient decode of the E1<->E2 image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+    match decode(&image) {
+        Err(Error::Cycle { .. }) => {}
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 8 #2: default decode of the E1<->E2 image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 8 #2: default decode of the E1<->E2 image must refuse with infinity/cycle; got Ok"
         ),
     }
 }
@@ -1238,13 +1281,14 @@ fn p16_shallow_chain_still_encodes_on_a_small_stack() {
     );
 }
 
-/// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM), validator side: a
-/// 200-edge annotation chain on a DISTINCT subject encodes -- no tie
-/// break ever runs, so the encoder's recursion is never entered -- but
-/// both decode modes must refuse the image with the same
-/// `Error::Limit { kind: "annotation depth" }` the encoder would
-/// return for a tied chain that deep. The pre-fix lenient decode
-/// returned Ok for this shape.
+/// Rework 8 finding #2 (HIGH): a 200-edge annotation chain on a
+/// DISTINCT subject used to encode -- no tie break ever runs, so the
+/// encoder's recursion was never entered -- but both decode modes
+/// refused the image with `Error::Limit { kind: "annotation depth" }`.
+/// After the fix `prepare` runs the annotation-depth sweep before the
+/// order is derived, so `encode` refuses with the same Limit; the
+/// decode-side gates are kept by a hand-built wire image with the same
+/// shape (`deep_chain_image.rs`).
 #[test]
 fn p17_lenient_decode_refuses_a_deep_expression_chain() {
     let mut module = InfinityModule::new();
@@ -1274,7 +1318,23 @@ fn p17_lenient_decode_refuses_a_deep_expression_chain() {
             expr: exprs[0],
         },
     );
-    let image = encode(&module).expect("the distinct-subject 200-chain must encode");
+    match encode(&module) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 8 #2: the 200-chain module must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 8 #2: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #2: encode of the distinct-subject 200-chain must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    let image = deep_chain_image::build_pure_chain_image(200);
+    println!("p17 200-chain fixture image: {} bytes", image.len());
     let lenient = DecodeOpts {
         verify_canonical: false,
         ..Default::default()
@@ -1379,7 +1439,10 @@ fn p18_tied_128_edge_chain_round_trips() {
     });
     // Fixed point: the decoded module re-encodes to identical bytes
     // (on a 1 MiB thread, so the small-stack proof covers the
-    // re-encode too), and both decode modes agree.
+    // re-encode too), and both decode modes agree. Rework 8 finding #6
+    // (LOW): BOTH re-encodes run on a 1 MiB thread -- the lenient one
+    // used to run on the test thread while the doc comment claimed
+    // otherwise.
     let re_encoded = std::thread::Builder::new()
         .stack_size(1024 * 1024)
         .spawn(move || encode(&decoded))
@@ -1391,8 +1454,13 @@ fn p18_tied_128_edge_chain_round_trips() {
         re_encoded, image,
         "R2-INF-CANON-01 rework 7: encode/decode of the 128-edge chain must be a fixed point"
     );
-    let re_encoded_lenient =
-        encode(&decoded_lenient).expect("the lenient-decoded 128-edge chain must re-encode");
+    let re_encoded_lenient = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&decoded_lenient))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the lenient-decoded 128-edge chain must re-encode");
     assert_eq!(
         re_encoded_lenient, image,
         "R2-INF-CANON-01 rework 7: lenient decode/re-encode of the 128-edge chain must be a fixed point"
@@ -1405,6 +1473,11 @@ fn p18_tied_128_edge_chain_round_trips() {
 /// encoder refuses it, and the image built through the distinct-subject
 /// path (which encodes, as in p17, because no tie-break ever runs)
 /// must be refused by both decode modes.
+///
+/// Rework 8 finding #2 (HIGH): the distinct-subject path no longer
+/// encodes either -- `prepare` refuses it at encode -- so the decode
+/// gate is kept by a hand-built wire image with the same 129-edge
+/// shape instead of an encoder-built one.
 #[test]
 fn p19_tied_129_edge_chain_refuses_both_sides() {
     fn tied_chain_module(n: usize) -> InfinityModule {
@@ -1463,37 +1536,16 @@ fn p19_tied_129_edge_chain_refuses_both_sides() {
             "R2-INF-CANON-01 rework 7: the 129-edge chain must refuse with Limit \"annotation depth\"; got {other:?}"
         ),
     }
-    // Decoder side: the distinct-subject 129-edge chain encodes (no
-    // tie-break runs), but both decodes refuse the image.
-    let mut module = InfinityModule::new();
-    let root = module.push(Inode::Int(0));
-    module.set_root(Some(root));
-    let mut exprs = Vec::with_capacity(129);
-    for i in 0..129 {
-        exprs.push(module.push(Inode::Int(i as i64)));
-    }
-    for i in 0..128 {
-        module.annotate(
-            exprs[i],
-            AnnotationKind::Constraint {
-                source: "chain".to_string(),
-                expr: exprs[i + 1],
-            },
-        );
-    }
-    let child = module.push(Inode::Int(0));
-    let subject = module.push(Inode::Array {
-        elements: vec![child],
-    });
-    module.annotate(
-        subject,
-        AnnotationKind::Constraint {
-            source: "chain".to_string(),
-            expr: exprs[0],
-        },
-    );
-    let image = encode(&module).expect("the distinct-subject 129-chain must encode");
-    println!("p19 distinct-subject image: {} bytes", image.len());
+    // Decoder side: the distinct-subject 129-edge chain can no longer
+    // be built by `encode` (rework 8 finding #2 refuses it there), so
+    // the decode gate is kept by a hand-built wire image with the same
+    // shape (`deep_chain_image.rs`): both decode modes must still
+    // refuse it with the same Limit. Rework 8 finding #6 (LOW): the old
+    // second half used a different (untied) shape from the encoder-side
+    // assertion, so the tied-129 boundary was never actually decoded;
+    // the fixture carries the same 129-edge shape the encoder refuses.
+    let image = deep_chain_image::build_pure_chain_image(129);
+    println!("p19 129-chain fixture image: {} bytes", image.len());
     let lenient = DecodeOpts {
         verify_canonical: false,
         ..DecodeOpts::default()
@@ -1522,4 +1574,234 @@ fn p19_tied_129_edge_chain_refuses_both_sides() {
             "R2-INF-CANON-01 rework 7: default decode of the 129-chain image must refuse with Limit \"annotation depth\"; got {other:?}"
         ),
     }
+}
+
+/// Rework 8 finding #1 (CRITICAL): the interleaved annotation chain --
+/// two identical subjects `Array[Int(0)]` each annotated
+/// `Constraint{expr:E_0}`, levels `E_i = Array[C_i]` with `C_i`
+/// annotated `Constraint{expr:E_{i+1}}` (every constraint hangs on a
+/// CHILD of a compound expression, the natural authoring shape) -- used
+/// to abort a 1 MiB stack at and below the cap (measured pre-fix:
+/// interleaved 72 encodes, 80/96/128 abort with 0xC00000FD, ~13 KiB of
+/// frame per level because each level holds a `subtree_annotation_digest`
+/// walk frame under its `annotation_signature` frame). The pure chain
+/// p18 tests hides this: its per-level cost is ~3 KiB and it fits.
+///
+/// After the fix the signature/digest mutual recursion is an explicit
+/// frame stack, so the 128-level chain (weighted annotation depth
+/// exactly the cap) encodes and decodes on a 1 MiB thread and is a
+/// fixed point, and the 129-level chain refuses with
+/// `Error::Limit { kind: "annotation depth", limit: 128 }` on a 1 MiB
+/// thread instead of aborting.
+#[test]
+fn p20_interleaved_128_edge_chain_round_trips() {
+    fn interleaved_chain_module(levels: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let s0 = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        let s1 = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        let mut e = Vec::with_capacity(levels);
+        let mut c = Vec::with_capacity(levels);
+        for i in 0..levels {
+            c.push(module.push(Inode::Int(i as i64)));
+            e.push(module.push(Inode::Array {
+                elements: vec![c[i]],
+            }));
+        }
+        for subject in [s0, s1] {
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: e[0],
+                },
+            );
+        }
+        for i in 0..levels - 1 {
+            module.annotate(
+                c[i],
+                AnnotationKind::Constraint {
+                    source: "chain".to_string(),
+                    expr: e[i + 1],
+                },
+            );
+        }
+        module
+    }
+    // 128 levels: weighted annotation depth exactly 128, so the chain
+    // is allowed -- and it must encode on a 1 MiB thread, where the
+    // pre-fix code aborted.
+    let module = interleaved_chain_module(128);
+    let image = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the interleaved 128-level chain must encode on a 1 MiB stack");
+    assert!(
+        !image.is_empty(),
+        "R2-INF-CANON-01 rework 8 #1: the interleaved 128-level chain must encode to a non-empty image"
+    );
+    println!("p20 interleaved 128-level image: {} bytes", image.len());
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let image_for_lenient = image.clone();
+    let decoded_lenient = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || decode_with(&image_for_lenient, lenient))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .unwrap_or_else(|e| {
+            panic!(
+                "R2-INF-CANON-01 rework 8 #1: lenient decode of the interleaved 128-level chain must succeed; got Err {e:?}"
+            )
+        });
+    let image_for_default = image.clone();
+    let decoded = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || decode(&image_for_default))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .unwrap_or_else(|e| {
+            panic!(
+                "R2-INF-CANON-01 rework 8 #1: default decode of the interleaved 128-level chain must succeed; got Err {e:?}"
+            )
+        });
+    // Fixed point: both decoded modules re-encode to identical bytes,
+    // on a 1 MiB thread each (rework 8 finding #6: the lenient
+    // re-encode runs on the small stack too, as p18 now does).
+    let re_encoded = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&decoded))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the decoded interleaved 128-level chain must re-encode");
+    assert_eq!(
+        re_encoded, image,
+        "R2-INF-CANON-01 rework 8 #1: encode/decode of the interleaved 128-level chain must be a fixed point"
+    );
+    let re_encoded_lenient = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&decoded_lenient))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort")
+        .expect("the lenient-decoded interleaved 128-level chain must re-encode");
+    assert_eq!(
+        re_encoded_lenient, image,
+        "R2-INF-CANON-01 rework 8 #1: lenient decode/re-encode of the interleaved 128-level chain must be a fixed point"
+    );
+    // 129 levels: weighted annotation depth 129, so the chain refuses
+    // with Limit on a 1 MiB thread -- no abort.
+    let module = interleaved_chain_module(129);
+    let result = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || encode(&module))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort");
+    match result {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 8 #1: the interleaved 129-level chain must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 8 #1: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #1: the interleaved 129-level chain must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+}
+
+/// Rework 8 finding #3 (MEDIUM): the validator's annotation-depth
+/// sweep used to count annotation-only paths, so a 129-edge chain with
+/// a content hop between every expression edge looked like a set of
+/// length-1 paths (max 1) and passed lenient decode -- while the
+/// canonical re-encode then refused it. After the fix the sweep relaxes
+/// content children at weight 0 and annotation targets at +1 in the
+/// same Kahn pass, so the hand-built interleaved 129-level image is
+/// refused by both decode modes with
+/// `Error::Limit { kind: "annotation depth", limit: 128 }`, on a 1 MiB
+/// thread (no abort -- the refusal runs before the canonical proof, so
+/// the re-encode never runs). The 128-level image lenient-decodes (its
+/// weighted depth is exactly the cap); its fixed point is covered by
+/// p20's module-built round-trip, since a hand-built image is not in
+/// canonical node order and default decode would refuse it as
+/// not-canonical for that unrelated reason.
+#[test]
+fn p21_interleaved_129_edge_image_refuses_both_decodes() {
+    let image = deep_chain_image::build_interleaved_chain_image(129);
+    println!(
+        "p21 interleaved 129-level fixture image: {} bytes",
+        image.len()
+    );
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let image_for_lenient = image.clone();
+    let result = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || decode_with(&image_for_lenient, lenient))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort");
+    match result {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(
+                kind, "annotation depth",
+                "R2-INF-CANON-01 rework 8 #3: the interleaved 129-level image must refuse on the annotation depth, not {kind}"
+            );
+            assert_eq!(
+                limit, 128,
+                "R2-INF-CANON-01 rework 8 #3: the annotation-depth cap is 128"
+            );
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #3: lenient decode of the interleaved 129-level image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    let image_for_default = image.clone();
+    let result = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || decode(&image_for_default))
+        .expect("the 1 MiB thread must spawn")
+        .join()
+        .expect("the 1 MiB thread must not abort");
+    match result {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "annotation depth");
+            assert_eq!(limit, 128);
+        }
+        other => panic!(
+            "R2-INF-CANON-01 rework 8 #3: default decode of the interleaved 129-level image must refuse with Limit \"annotation depth\"; got {other:?}"
+        ),
+    }
+    // 128 levels: weighted annotation depth exactly 128, so the image
+    // lenient-decodes.
+    let image128 = deep_chain_image::build_interleaved_chain_image(128);
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    decode_with(&image128, lenient).unwrap_or_else(|e| {
+        panic!(
+            "R2-INF-CANON-01 rework 8 #3: lenient decode of the interleaved 128-level image must succeed; got Err {e:?}"
+        )
+    });
 }

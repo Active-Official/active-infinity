@@ -510,9 +510,11 @@ canonical image reproduces it byte for byte:
    still order by their descendants' annotations instead of falling
    back to arena id. The digest is closed over annotation-expression
    edges too (rework 5 finding #2): each constraint part binds the
-   expression node's annotation digest, computed recursively, so two
-   subjects differing only in an expression node's own annotations
-   still order by the digest instead of falling back to arena id.
+   expression node's annotation digest, computed by the same
+   explicit-stack machine that evaluates the signature (rework 8
+   finding #1), so two subjects differing only in an expression
+   node's own annotations still order by the digest instead of
+   falling back to arena id.
    The sharing-structure digest is appended last (rework 6 finding
    #2): a Blake3 hash of the subject's combined graph walked once
    per occurrence, marking each node first-visit or repeat with the
@@ -523,7 +525,10 @@ canonical image reproduces it byte for byte:
    descendant annotations, annotation-expression annotations AND
    sharing structure fall back to arena id, and those are
    interchangeable. An annotation-expression
-   cycle is refused with `infinity/cycle` at encode time.
+   cycle is refused with `infinity/cycle` at encode time. No path may
+   carry more than 128 annotation edges
+   (`MAX_ANNOTATION_SIGNATURE_DEPTH`); see §6.1 for the cap and its
+   encode-side enforcement.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
    blobs (`(hash, size)`), hashes,
@@ -581,6 +586,20 @@ that uses the flag for deduplication, caching or signatures must prove it first;
 the content hash alone is computed over the bytes actually received and is
 therefore safe without the proof.
 
+The annotation graph has one hard cap the encoder enforces before the
+order is derived, so an image this encoder produces is always one this
+decoder accepts: no path through the combined content+annotation
+graph may carry more than 128 annotation edges
+(`MAX_ANNOTATION_SIGNATURE_DEPTH`), counting constraint-expression
+edges only -- a content edge between two annotation edges does not
+count -- and the encoder refuses a module past the cap with
+`infinity/limit` (kind `annotation depth`, limit 128), or a module
+whose combined graph is cyclic with `infinity/cycle`. The validator
+enforces the same cap (§7 step 10), so a foreign encoder's 129-edge
+chain is refused here even though §6 permits arbitrary annotation
+graphs in every other respect. The cap is fixed; raising `Limits`
+does not raise it.
+
 ### 6.2 Proof sidecars
 
 A proof sidecar (`active-infinity/proof/1`, ADR-0014) is a JSON document next to
@@ -626,9 +645,10 @@ first failure:
    (`infinity/provenance`), extensions (`infinity/extension`);
 8. reachability and binding order (`infinity/node`, `infinity/duplicate-binding`);
 9. acyclicity (`infinity/cycle`);
-10. depth (`infinity/depth`);
-11. content hash (`infinity/hash-mismatch`);
-12. optional canonical re-encode (`infinity/not-canonical`).
+10. annotation depth (`infinity/limit`, kind `annotation depth`);
+11. depth (`infinity/depth`);
+12. content hash (`infinity/hash-mismatch`);
+13. optional canonical re-encode (`infinity/not-canonical`).
 
 Traversal is iterative: a 4-million-node chain must not overflow the stack.
 Allocation is bounded by the validated counts, never by header claims.
@@ -682,7 +702,7 @@ messages. Every code below is part of the contract.
 | `infinity/duplicate-binding` | repeated or unsorted binding name |
 | `infinity/cycle` | a node is on a dependency cycle or depends on one; the reported id is the lowest such node |
 | `infinity/depth` | nesting deeper than the configured limit |
-| `infinity/limit` | a configured `Limits` ceiling was exceeded |
+| `infinity/limit` | a configured `Limits` ceiling was exceeded, or a fixed cap such as the 128 annotation-edge cap (kind `annotation depth`) |
 | `infinity/invalid-argument` | caller-supplied argument outside its range |
 | `infinity/evaluation` | the Active evaluator refused the module; `Error::sub_code()` carries the evaluator's stable class (`S001`, `T001`, `X00n`, ...) and `Error::Evaluation` carries the first diagnostic's line, column and message |
 | `infinity/parse` | Active source failed to parse; `Error::Parse` carries the first diagnostic's line, column and message |
@@ -783,7 +803,9 @@ transient working set: `max_working_bytes` (default 512 MiB) caps the bytes
 structural validation may allocate — the aux-used bitmap, the type-table
 entries held for the canonical-order comparison, the per-node tag scratch,
 the derived edge set, one node's children scratch, the reachability
-bitmap/stack/roots, the bindings table, and the two Kahn passes — summed from
+bitmap/stack/roots, the bindings table, and the three Kahn passes
+(acyclicity, annotation depth, depth) and their annotation-expression
+CSR arrays (24 bytes per node + 12 per annotation) — summed from
 the header counts before any of them is allocated, so an image whose worst-case
 working set exceeds the ceiling is refused with `infinity/limit` instead of
 allocating toward it (INF-06). The derived edge set is built streaming: the

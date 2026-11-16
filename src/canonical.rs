@@ -193,6 +193,189 @@ pub(crate) fn is_canonical_nan(value: f64) -> bool {
     value.to_bits() == crate::layout::CANONICAL_NAN_BITS
 }
 
+/// Refuse, at encode, the annotation-graph shapes the wire validator
+/// refuses (rework 8 finding #2, HIGH): a cycle in the combined
+/// content+annotation-expression graph, or a weighted annotation-edge
+/// path longer than `MAX_ANNOTATION_SIGNATURE_DEPTH`.
+///
+/// `validate_structure` checks content acyclicity and depth only, so
+/// without this sweep an untied cycle (p14) or an untied >128-edge
+/// chain (p17/p19) encoded to an image both decode modes refused --
+/// and a foreign conforming encoder's such image was unreadable here.
+/// The two sweeps below mirror the validator's order and errors
+/// (`validate::check_acyclic`, then `check_annotation_depth`): first a
+/// Kahn peel over the combined graph for acyclicity, then a weighted
+/// longest-path sweep over the same graph (content edges weight 0,
+/// annotation-expression edges weight +1 -- the same boundary the
+/// validator enforces after the rework 8 finding #3 fix, so encode and
+/// decode agree on every shape, tied or untied). A chain of 128
+/// annotation edges is allowed; the 129th refuses with
+/// `Error::Limit { kind: "annotation depth", limit: 128 }`.
+///
+/// The sweeps run on the canonicalized nodes and the deduped
+/// annotations `prepare` passes to `canonical_order`: secret promotion
+/// only appends nodes (existing indices are preserved) and redaction
+/// only rewrites text, so the graph checked here is the graph encoded.
+/// Node references are already range-checked by `validate_structure`,
+/// so an out-of-range child or expression here is unreachable in
+/// practice and is reported as `EncodeDangling` rather than panicking.
+fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result<()> {
+    let count = nodes.len();
+    if count == 0 {
+        return Ok(());
+    }
+    // Annotation-expression targets per subject, as a compressed sparse
+    // row: `targets[offsets[n]..offsets[n + 1]]` are the constraint
+    // expressions of node `n`'s annotations (the validator's
+    // `annotation_expr_csr`, over the in-memory annotation list).
+    let mut offsets = vec![0u32; count + 1];
+    for annotation in annotations {
+        if let AnnotationKind::Constraint { .. } = &annotation.kind {
+            let slot = offsets
+                .get_mut(annotation.node.index())
+                .ok_or(Error::EncodeDangling(annotation.node.0))?;
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut running = 0u32;
+    for slot in offsets.iter_mut() {
+        let here = *slot;
+        *slot = running;
+        running = running.saturating_add(here);
+    }
+    let mut targets = vec![0u32; running as usize];
+    let mut cursor = offsets.clone();
+    for annotation in annotations {
+        if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+            let slot = cursor
+                .get_mut(annotation.node.index())
+                .ok_or(Error::EncodeDangling(annotation.node.0))?;
+            if expr.index() >= count {
+                return Err(Error::EncodeDangling(expr.0));
+            }
+            targets[*slot as usize] = expr.0;
+            *slot = slot.saturating_add(1);
+        }
+    }
+    // Sweep 1: acyclicity over the combined graph. Kahn's algorithm
+    // peels nodes with no incoming edge (content children and
+    // annotation-expression targets both count); whatever it cannot
+    // peel is on a cycle or depends on one.
+    let mut incoming = vec![0u32; count];
+    for (index, node) in nodes.iter().enumerate() {
+        for child in node.children() {
+            if child.index() >= count {
+                return Err(Error::EncodeDangling(child.0));
+            }
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_add(1);
+        }
+        for target in &targets[offsets[index] as usize..offsets[index + 1] as usize] {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut queue: std::collections::VecDeque<u32> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node as u32)
+        .collect();
+    let mut processed = 0u32;
+    while let Some(node) = queue.pop_front() {
+        processed += 1;
+        for child in nodes[node as usize].children() {
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(child.0);
+            }
+        }
+        for target in &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+        {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(*target);
+            }
+        }
+    }
+    if processed as usize != count {
+        let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+        return Err(Error::Cycle { node });
+    }
+    // Sweep 2: weighted annotation depth over the same combined graph.
+    // The graph is acyclic by sweep 1, so a second Kahn pass in
+    // topological order computes the longest weighted path ending at
+    // each node: content children inherit their parent's depth (weight
+    // 0 -- a content hop does not grow an annotation chain), and an
+    // annotation-expression target sits one deeper than its subject
+    // (weight +1). Depth starts at 0, as in the encoder's signature
+    // frames (the tie-break subject is depth 0); the 129th annotation
+    // edge's target would sit at 129 and trips the cap.
+    let mut incoming = vec![0u32; count];
+    for (index, node) in nodes.iter().enumerate() {
+        for child in node.children() {
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_add(1);
+        }
+        for target in &targets[offsets[index] as usize..offsets[index + 1] as usize] {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut depth = vec![0u32; count];
+    let mut queue: std::collections::VecDeque<u32> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node as u32)
+        .collect();
+    if queue.is_empty() {
+        // Sweep 1 already proved acyclicity; stay total for a direct
+        // caller and report the same node the cycle check would.
+        let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+        return Err(Error::Cycle { node });
+    }
+    let mut processed = 0u32;
+    while let Some(node) = queue.pop_front() {
+        processed += 1;
+        let next = depth[node as usize].saturating_add(1);
+        for child in nodes[node as usize].children() {
+            if depth[node as usize] > depth[child.index()] {
+                depth[child.index()] = depth[node as usize];
+            }
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(child.0);
+            }
+        }
+        for target in &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+        {
+            if next > MAX_ANNOTATION_SIGNATURE_DEPTH as u32 {
+                return Err(Error::Limit {
+                    kind: "annotation depth",
+                    limit: MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                });
+            }
+            if next > depth[*target as usize] {
+                depth[*target as usize] = next;
+            }
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(*target);
+            }
+        }
+    }
+    if processed as usize != count {
+        let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+        return Err(Error::Cycle { node });
+    }
+    Ok(())
+}
+
 /// Canonicalize `module` into an index-resolved [`Prepared`] module.
 pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // The depth ceiling is the decoder's default ceiling (INF-09): a `0`
@@ -295,6 +478,15 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // set and storing the deduped set agree; the sort is by pre-remap
     // node id, which is deterministic here.
     let deduped_annotations = sorted_annotations(redacted_annotations, &HashMap::new());
+    // Rework 8 finding #2 (HIGH): refuse at encode what the decoder
+    // refuses. `validate_structure` above checks content acyclicity and
+    // depth only, so an untied annotation-expression cycle or a
+    // >128-edge annotation chain used to encode to an image both decode
+    // modes refused. This sweep runs on the exact nodes and annotations
+    // the order is derived from, before the order is derived, and
+    // returns the same errors the wire validator returns
+    // (`Error::Cycle`, `Error::Limit { kind: "annotation depth" }`).
+    check_annotation_graph(&canonical_nodes, &deduped_annotations)?;
     // 2. Pre-order numbering from the roots.
     let order = canonical_order(&canonical_nodes, module, &deduped_annotations)?;
     let mut remap = vec![NodeId::NONE; canonical_nodes.len()];
@@ -1559,19 +1751,28 @@ fn remap_node_in_place(node: &mut Inode, remap: &[NodeId]) -> Result<()> {
 /// (`infinity/limit`) instead of driving peak memory to the sum.
 pub(crate) const MAX_ANNOTATION_KEY_BYTES: usize = 64 << 20;
 
-/// Maximum annotation-edge depth one ordering pass will recurse
-/// (rework 6 finding #1, CRITICAL).
+/// Maximum annotation-edge depth one ordering pass will follow
+/// (rework 6 finding #1, CRITICAL; rework 8 finding #1).
 ///
-/// `annotation_signature` recurses once per constraint-expression edge,
-/// and a chain of such edges aborted a 1 MiB stack between 300 and 400
-/// edges (measured 2026-11-15: n=300 encodes, n=400 aborts with
-/// 0xC00000FD, ~3 KiB of frame per edge). The cap is therefore 128 --
-/// 128 x ~3 KiB is ~384 KiB worst case, 2.3-3.1x under the measured
-/// threshold -- not `Limits::default().max_depth` (4096), which would
-/// need ~12 MiB of stack. The validator enforces the same cap
+/// `annotation_signature` follows one frame per constraint-expression
+/// edge. The cap is 128 -- not `Limits::default().max_depth` (4096),
+/// which would let one ordering pass do unbounded work -- and the
+/// validator enforces the same cap
 /// (`validate::check_annotation_depth`), so decode and encode refuse
 /// the same shapes. A chain of 128 edges is allowed; the 129th refuses
 /// with `Error::Limit { kind: "annotation depth", limit: 128 }`.
+///
+/// The cap is a WORK bound, not a stack bound, and the old rationale
+/// for it was shape-specific and wrong: it claimed "128 x ~3 KiB is
+/// ~384 KiB worst case", measured on pure chains, but interleaved
+/// chains (a content edge between every two annotation edges) cost
+/// ~13 KiB of frame per level and aborted a 1 MiB stack at the cap
+/// (rework 8 finding #1: interleaved 80/96/128 abort). The signature
+/// and digest evaluation is now an explicit frame stack
+/// (`run_sig_digest_machine`), so the native stack stays flat at any
+/// depth and 128 is safe for every shape; the number stays because it
+/// is the agreed encoder/validator boundary, pinned by tests on both
+/// sides.
 pub(crate) const MAX_ANNOTATION_SIGNATURE_DEPTH: usize = 128;
 
 /// Cumulative work budget for one annotation-ordering pass
@@ -3159,7 +3360,7 @@ fn break_key_ties(
 ///
 /// The annotations come from the per-pass index built once in
 /// `canonical_order` (rework 3 finding #2): filtering the whole list
-/// here cost O(subjects x annotations) uncharged work. Two roots that
+/// here cost O(subjects x annotations) per pass, uncharged. Two roots that
 /// render identically are interchangeable only if everything
 /// stored about them is equal too; the annotations are stored per node, so they
 /// are part of the identity of the root. A constraint's expression is rendered
@@ -3185,15 +3386,28 @@ fn break_key_ties(
 /// parts before the caller ever saw the total. A constraint part also
 /// binds the expression node's annotation digest (rework 5 finding #2,
 /// HIGH): the part carries the Blake3 digest of the expression subtree's
-/// annotations, computed recursively, so two subjects whose expressions
-/// render identically but differ in an expression node's annotations
-/// order differently instead of falling back to the arena id. An
-/// annotation-edge cycle -- an expression edge back onto a node whose
-/// annotation digest is already being computed (`visiting`) -- is
-/// refused with `Error::Cycle`; `validate_structure` does not reject
-/// such cycles, so this is the encode-time policy, recorded in the
-/// record (the shape encodes pre-fix; only tied subjects reach this
-/// path, untied cyclic shapes still encode).
+/// annotations, computed by the explicit-stack machine below, so two
+/// subjects whose expressions render identically but differ in an
+/// expression node's annotations order differently instead of falling
+/// back to the arena id. An annotation-edge cycle -- an expression edge
+/// back onto a node whose annotation digest is already being computed
+/// (`visiting`) -- is refused with `Error::Cycle`; `validate_structure`
+/// does not reject such cycles, so this is the encode-time policy,
+/// recorded in the record (only tied subjects reach this path -- untied
+/// cyclic shapes are refused by `prepare`'s combined-graph check,
+/// rework 8 finding #2).
+///
+/// Evaluation is iterative (rework 8 finding #1, CRITICAL): this
+/// function is a thin wrapper over `run_sig_digest_machine`, an
+/// explicit frame stack shared with `subtree_annotation_digest`. The
+/// mutual recursion used to grow one `annotation_signature` frame plus
+/// one `subtree_annotation_digest` walk frame per annotation edge --
+/// ~13 KiB per level on interleaved chains, so a chain at the 128-edge
+/// cap aborted a 1 MiB stack. The machine keeps every pending call in
+/// heap-allocated frames instead, so the native stack stays flat at any
+/// depth; the 128-edge cap remains as a work bound, enforced by the
+/// same depth check at each frame's entry, and the charge, cycle-guard,
+/// retained-cap and part-order semantics are unchanged.
 fn annotation_signature(
     nodes: &[crate::ir::Inode],
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
@@ -3202,199 +3416,18 @@ fn annotation_signature(
     visiting: &mut HashSet<NodeId>,
     depth: usize,
 ) -> Result<(Vec<String>, usize)> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut billable = 0usize;
-    // Rework 5 finding #1 (CRITICAL): the running retained-parts bytes
-    // of this call, so the key-cap check (added with the fix) can stop
-    // the build before the parts outgrow the cap -- and so the test
-    // counter can observe the largest parts vector one call built.
-    let mut retained = 0usize;
-    // Rework 6 finding #1 (CRITICAL): bound the annotation-edge
-    // recursion. `depth` counts constraint-expression edges from the
-    // tie-break subject; past the cap the call refuses instead of
-    // growing the stack until it overflows (a 300-400 edge chain
-    // aborted a 1 MiB stack pre-fix). The check is first: a node past
-    // the cap refuses even before the cycle guard runs.
-    if depth > MAX_ANNOTATION_SIGNATURE_DEPTH {
-        return Err(Error::Limit {
-            kind: "annotation depth",
-            limit: MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
-        });
-    }
-    // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard.
-    // `visiting` is the chain of nodes whose annotation digest is being
-    // computed up the stack (this call, plus every ancestor
-    // `annotation_signature` / `subtree_annotation_digest` call that
-    // reached it through a constraint expression). An expression edge
-    // back onto that chain is a cycle in the combined content+annotation
-    // graph -- `validate_structure` does not reject such cycles, so the
-    // encode-time policy is to refuse them with `Error::Cycle` (the
-    // same error the digest walk returns for a content cycle). The id
-    // is removed on every Ok return below; Err returns abort the whole
-    // ordering pass, so a dirty set on those paths is never observed.
-    if !visiting.insert(id) {
-        return Err(Error::Cycle { node: id.0 });
-    }
-    // Rework 3 finding #2 (HIGH): only this subject's own annotations
-    // are examined, via the per-pass index -- the old whole-list filter
-    // cost O(subjects x annotations) per pass, uncharged. A node with
-    // no annotations (e.g. a constraint expression that is itself
-    // unannotated) has an empty signature, as before.
-    let Some(own) = annotation_index.get(&id) else {
-        visiting.remove(&id);
-        return Ok((parts, billable));
-    };
-    for annotation in own.iter().copied() {
-        #[cfg(test)]
-        note_annotation_signature_scan();
-        match &annotation.kind {
-            AnnotationKind::Intent(text) => {
-                let part = format!("i:{text}");
-                billable = billable.saturating_add(part.len());
-                // Rework 5 finding #1 (CRITICAL): enforce the
-                // retained-key cap incrementally, BEFORE the part is
-                // retained. The old code built all parts and checked
-                // only in `break_key_ties`, so one node with 200 x
-                // 900 KiB constraint expressions retained ~180 MiB of
-                // parts before anything tripped. The check bills the
-                // full part (including the rendered expression)
-                // against the cap the caller retains under; the work
-                // budget (finding #3) bills the render work
-                // separately, so no byte is billed twice to the same
-                // budget (rework 4 finding #4).
-                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
-                    return Err(Error::Limit {
-                        kind: "annotation key bytes",
-                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
-                    });
-                }
-                retained = retained.saturating_add(part.len());
-                #[cfg(test)]
-                note_annotation_signature_parts_bytes(retained);
-                parts.push(part);
-            }
-            AnnotationKind::Constraint { source, expr } => {
-                let rendered = content_key_framed(nodes, *expr, work)?;
-                // Rework 5 finding #3 (HIGH): a successful render is
-                // charged to the pass work budget here, before the part
-                // is retained. The render is transient when the part is
-                // hashed into a subtree-annotation digest and dropped,
-                // so the old "kept keys are already capped" premise
-                // (rework 3 finding #4, option (b)) does not cover it:
-                // leaving it uncharged let two tied subjects sharing
-                // 200 children do ~180 MB of render work for a ~1 MB
-                // image. The retained bytes are still billed once
-                // only, by the caller through `key.len()` -- this
-                // charge is work, not retained bytes, so the rework 4
-                // finding #4 double-billing fix is untouched. An
-                // over-budget render already paid up to the render
-                // budget plus the digest walk inside
-                // `content_key_framed`; charging the 65-byte digest key
-                // as well is negligible.
-                work.charge(rendered.len())?;
-                // Rework 5 finding #2 (HIGH): bind the expression
-                // node's own annotation digest into the part. A
-                // constraint's part used to carry only a render of the
-                // expression CONTENT, so two subjects whose expressions
-                // rendered identically but carried different annotations
-                // on the expression node fell back to the arena id
-                // (the same class as rework 4 finding #1, one
-                // annotation edge further out). The digest is computed
-                // recursively -- the expression's own parts (which bind
-                // ITS expressions' digests) plus the annotation digest
-                // over its content subtree -- so the closure covers
-                // annotations at any depth under an annotation edge.
-                // The digest hex is fixed 64 characters, so no length
-                // prefix is needed to keep the part unambiguous. This
-                // changes tie-break bytes for tied subjects; it ships
-                // with the pending #2 dialect decision.
-                let (expr_parts, expr_billable) = annotation_signature(
-                    nodes,
-                    annotation_index,
-                    *expr,
-                    work,
-                    visiting,
-                    depth + 1,
-                )?;
-                let expr_digest = subtree_annotation_digest(
-                    nodes,
-                    *expr,
-                    annotation_index,
-                    (&expr_parts, expr_billable),
-                    work,
-                    visiting,
-                    depth + 1,
-                )?;
-                // Rework 3 finding #3 (MEDIUM): the part is
-                // length-prefixed on BOTH attacker-controlled
-                // strings -- the bare `c:{source}:{rendered}` join
-                // let source="" + a Quantity render collide with
-                // source=":q5:65535n1:x" + an Int render (both
-                // `c::q5:65535n1:x:i1:0`), giving two hashes for
-                // one content. Lengths make the split unambiguous.
-                let part = format!(
-                    "c:{}:{source}:{}:{rendered}:{}",
-                    source.len(),
-                    rendered.len(),
-                    crate::ir::hash_hex(&expr_digest)
-                );
-                // Rework 4 finding #4 (LOW): the rendered expression
-                // is NOT billed here -- see the function docs. Only
-                // the framing, source and expression-digest bytes are
-                // billable.
-                billable = billable.saturating_add(part.len() - rendered.len());
-                // Rework 5 finding #1 (CRITICAL): enforce the
-                // retained-key cap incrementally, BEFORE the part is
-                // retained. The old code built all parts and checked
-                // only in `break_key_ties`, so one node with 200 x
-                // 900 KiB constraint expressions retained ~180 MiB of
-                // parts before anything tripped. The check bills the
-                // full part (including the rendered expression)
-                // against the cap the caller retains under; the work
-                // budget (finding #3) bills the render work
-                // separately, so no byte is billed twice to the same
-                // budget (rework 4 finding #4).
-                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
-                    return Err(Error::Limit {
-                        kind: "annotation key bytes",
-                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
-                    });
-                }
-                retained = retained.saturating_add(part.len());
-                #[cfg(test)]
-                note_annotation_signature_parts_bytes(retained);
-                parts.push(part);
-            }
-            AnnotationKind::AiImmutable(flag) => {
-                let part = format!("m:{flag}");
-                billable = billable.saturating_add(part.len());
-                // Rework 5 finding #1 (CRITICAL): enforce the
-                // retained-key cap incrementally, BEFORE the part is
-                // retained. The old code built all parts and checked
-                // only in `break_key_ties`, so one node with 200 x
-                // 900 KiB constraint expressions retained ~180 MiB of
-                // parts before anything tripped. The check bills the
-                // full part (including the rendered expression)
-                // against the cap the caller retains under; the work
-                // budget (finding #3) bills the render work
-                // separately, so no byte is billed twice to the same
-                // budget (rework 4 finding #4).
-                if retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
-                    return Err(Error::Limit {
-                        kind: "annotation key bytes",
-                        limit: MAX_ANNOTATION_KEY_BYTES as u64,
-                    });
-                }
-                retained = retained.saturating_add(part.len());
-                #[cfg(test)]
-                note_annotation_signature_parts_bytes(retained);
-                parts.push(part);
-            }
+    match run_sig_digest_machine(
+        nodes,
+        annotation_index,
+        work,
+        visiting,
+        SigDigestFrame::Sig(SigFrame::new(id, depth)),
+    )? {
+        SigDigestResult::Sig(result) => Ok(result),
+        SigDigestResult::Digest(_) => {
+            unreachable!("a signature task returns a signature, never a digest")
         }
     }
-    parts.sort();
-    visiting.remove(&id);
-    Ok((parts, billable))
 }
 
 /// One frame of the iterative subtree-annotation digest: a node whose
@@ -3424,6 +3457,519 @@ impl AnnotationDigestFrame {
             hasher,
             children,
             next: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit-stack machine for `annotation_signature` /
+// `subtree_annotation_digest` (rework 8 finding #1, CRITICAL).
+//
+// The two functions used to call each other recursively: a signature
+// frame for every constraint-expression edge, each holding a digest
+// walk frame underneath it while the walk reached the next annotated
+// child. On interleaved chains (a content edge between every two
+// annotation edges) that cost ~13 KiB of native stack per level -- a
+// chain at the 128-edge cap aborted a 1 MiB stack, and a 129-edge chain
+// aborted instead of returning `Limit`. The machine below evaluates
+// the same computation with an explicit heap-allocated frame stack
+// (the pattern `subtree_digest` / `render_key_exact` already use), so
+// the native stack stays flat at any depth and the cap is a work bound
+// only, enforced by the same depth check at each signature frame's
+// entry.
+//
+// The machine is depth-first, exactly like the recursion was: it
+// always steps the top frame; a frame either pushes a child frame, or
+// completes and delivers its result to the new top. Charge order,
+// cycle-guard order, the retained-parts cap, the test-only counters
+// and the depth check are all in the same places the recursive code
+// had them, so the observable behaviour -- results, errors and their
+// precedence -- is unchanged. A frame's `visiting` entry is removed on
+// its Ok completion, as before; Err returns abort the whole ordering
+// pass, so a dirty set on those paths is never observed.
+// ---------------------------------------------------------------------------
+
+/// The result a completed machine frame delivers to its parent frame.
+enum SigDigestResult {
+    /// An `annotation_signature` value: the node's sorted parts plus
+    /// their billable bytes.
+    Sig((Vec<String>, usize)),
+    /// A `subtree_annotation_digest` value: the subtree's digest.
+    Digest([u8; 32]),
+}
+
+/// One move a machine frame makes: push a child frame, or complete
+/// with a result for the parent (or for the caller, when the stack
+/// empties).
+enum SigDigestStep {
+    Push(SigDigestFrame),
+    Done(SigDigestResult),
+}
+
+/// One frame of the machine stack: a signature evaluation or a digest
+/// walk.
+enum SigDigestFrame {
+    Sig(SigFrame),
+    Digest(AnnotationDigestTask),
+}
+
+/// A pending constraint annotation inside a signature frame: the
+/// expression whose signature (then digest) the frame is waiting for,
+/// plus the rendered expression and source text the part is built from
+/// once the digest arrives.
+struct PendingConstraint {
+    expr: NodeId,
+    source: String,
+    rendered: String,
+}
+
+/// One `annotation_signature` evaluation, suspended between its own
+/// annotations.
+struct SigFrame {
+    id: NodeId,
+    depth: usize,
+    parts: Vec<String>,
+    billable: usize,
+    retained: usize,
+    /// Index of the next own annotation to process.
+    next_ann: usize,
+    /// The constraint annotation currently awaiting its expression
+    /// signature/digest, if any. A frame is never stepped while this
+    /// is set: the child frames it waits for sit on top of it.
+    pending: Option<PendingConstraint>,
+    /// True once the depth check passed and `id` was inserted into
+    /// `visiting`.
+    entered: bool,
+}
+
+impl SigFrame {
+    fn new(id: NodeId, depth: usize) -> Self {
+        Self {
+            id,
+            depth,
+            parts: Vec::new(),
+            billable: 0,
+            retained: 0,
+            next_ann: 0,
+            pending: None,
+            entered: false,
+        }
+    }
+
+    /// Retain one part, enforcing the incremental key cap (rework 5
+    /// finding #1): the check runs BEFORE the part is retained, and
+    /// the test-only high-water mark is recorded after the running
+    /// total grows, exactly as the recursive code did. The caller
+    /// updates `billable` first (its per-kind rule differs).
+    fn retain(&mut self, part: String) -> Result<()> {
+        if self.retained.saturating_add(part.len()) > MAX_ANNOTATION_KEY_BYTES {
+            return Err(Error::Limit {
+                kind: "annotation key bytes",
+                limit: MAX_ANNOTATION_KEY_BYTES as u64,
+            });
+        }
+        self.retained = self.retained.saturating_add(part.len());
+        #[cfg(test)]
+        note_annotation_signature_parts_bytes(self.retained);
+        self.parts.push(part);
+        Ok(())
+    }
+}
+
+/// One `subtree_annotation_digest` evaluation: the iterative content
+/// walk of the recursive original, suspended while one child's
+/// signature is computed by a child frame.
+struct AnnotationDigestTask {
+    root: NodeId,
+    depth: usize,
+    /// The root's already-computed signature parts, consumed when the
+    /// walk starts. Owned (not borrowed): the frame must hold them from
+    /// creation until its first step, and the top-level wrapper receives
+    /// them as a borrowed slice -- the one copy per digest call is
+    /// bounded by the retained-parts cap.
+    root_parts: Vec<String>,
+    root_billable: usize,
+    /// The walk stack (frames holding a running hasher each).
+    stack: Vec<AnnotationDigestFrame>,
+    /// Digests memoised within this walk, by node id.
+    memo: HashMap<NodeId, [u8; 32]>,
+    /// Nodes whose frames are on the walk stack (content-cycle guard).
+    in_progress: HashSet<NodeId>,
+    /// The child whose signature the frame is waiting for, with its
+    /// content children (read once, when the child was first seen).
+    /// A frame is never stepped while this is set.
+    waiting_child: Option<(NodeId, Vec<NodeId>)>,
+    /// True once the cycle/memo checks passed, `root` was inserted
+    /// into `visiting`, the root was charged and the walk started.
+    entered: bool,
+}
+
+impl AnnotationDigestTask {
+    fn new(root: NodeId, depth: usize, root_parts: Vec<String>, root_billable: usize) -> Self {
+        Self {
+            root,
+            depth,
+            root_parts,
+            root_billable,
+            stack: Vec::new(),
+            memo: HashMap::new(),
+            in_progress: HashSet::new(),
+            waiting_child: None,
+            entered: false,
+        }
+    }
+}
+
+/// Evaluate one signature-or-digest task on the explicit stack and
+/// return the root frame's result. `first` decides the result type.
+fn run_sig_digest_machine(
+    nodes: &[crate::ir::Inode],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
+    work: &mut KeyWork,
+    visiting: &mut HashSet<NodeId>,
+    first: SigDigestFrame,
+) -> Result<SigDigestResult> {
+    let mut stack: Vec<SigDigestFrame> = vec![first];
+    loop {
+        // Step the top frame. A step either pushes a child frame or
+        // completes the top frame; a step never borrows the stack
+        // itself, so the push/pop below cannot alias the step.
+        let step = {
+            let Some(top) = stack.last_mut() else {
+                unreachable!("the machine stack starts non-empty and only empties by returning");
+            };
+            match top {
+                SigDigestFrame::Sig(frame) => {
+                    step_sig_frame(nodes, annotation_index, work, visiting, frame)?
+                }
+                SigDigestFrame::Digest(frame) => step_digest_frame(nodes, work, visiting, frame)?,
+            }
+        };
+        match step {
+            SigDigestStep::Push(child) => stack.push(child),
+            SigDigestStep::Done(result) => {
+                stack.pop();
+                let Some(parent) = stack.last_mut() else {
+                    return Ok(result);
+                };
+                // Deliver the result to the new top; a delivery either
+                // pushes the next child frame (a digest after a
+                // signature) or finishes in place, and the loop then
+                // steps the parent again.
+                if let Some(child) = deliver_sig_digest_result(work, parent, result)? {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+}
+
+/// Step one signature frame: enter it (depth check, then the cycle
+/// guard, then the empty-signature early return), then process its own
+/// annotations in order until a constraint expression needs its
+/// signature (push a child frame) or all are done (complete with the
+/// sorted parts). Intent and immutable annotations are processed
+/// inline; the loop only suspends on a constraint.
+fn step_sig_frame(
+    nodes: &[crate::ir::Inode],
+    annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
+    work: &mut KeyWork,
+    visiting: &mut HashSet<NodeId>,
+    frame: &mut SigFrame,
+) -> Result<SigDigestStep> {
+    if !frame.entered {
+        // Rework 6 finding #1 (CRITICAL): bound the annotation-edge
+        // recursion. `depth` counts constraint-expression edges from the
+        // tie-break subject; past the cap the call refuses instead of
+        // growing the stack until it overflows. The check is first: a
+        // node past the cap refuses even before the cycle guard runs.
+        // The machine keeps the check at the same place -- the cap is
+        // now a work bound (the stack no longer grows with depth), not
+        // a stack bound, but the boundary is unchanged.
+        if frame.depth > MAX_ANNOTATION_SIGNATURE_DEPTH {
+            return Err(Error::Limit {
+                kind: "annotation depth",
+                limit: MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+            });
+        }
+        // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard.
+        // `visiting` is the chain of nodes whose annotation digest is
+        // being computed up the stack (this call, plus every ancestor
+        // frame that reached it through a constraint expression). An
+        // expression edge back onto that chain is a cycle in the
+        // combined content+annotation graph -- `validate_structure`
+        // does not reject such cycles, so the encode-time policy is to
+        // refuse them with `Error::Cycle`. The id is removed on the Ok
+        // completion below; Err returns abort the whole ordering pass,
+        // so a dirty set on those paths is never observed.
+        if !visiting.insert(frame.id) {
+            return Err(Error::Cycle { node: frame.id.0 });
+        }
+        frame.entered = true;
+        // Rework 3 finding #2 (HIGH): only this subject's own
+        // annotations are examined, via the per-pass index. A node with
+        // no annotations has an empty signature, as before.
+        if annotation_index.get(&frame.id).is_none() {
+            visiting.remove(&frame.id);
+            return Ok(SigDigestStep::Done(SigDigestResult::Sig((Vec::new(), 0))));
+        }
+    }
+    // A signature frame is never stepped while it waits for a child
+    // frame: the driver always steps the top frame, and a waiting
+    // frame's child sits on top of it. (No debug-only assertion here:
+    // the red-team battery (H2.33) scans `src/` for one, since it
+    // would be compiled out in release builds.)
+    let own = annotation_index
+        .get(&frame.id)
+        .expect("the entry step returned early for a node with no annotations");
+    while frame.next_ann < own.len() {
+        let annotation = own[frame.next_ann];
+        #[cfg(test)]
+        note_annotation_signature_scan();
+        match &annotation.kind {
+            AnnotationKind::Intent(text) => {
+                let part = format!("i:{text}");
+                frame.billable = frame.billable.saturating_add(part.len());
+                frame.retain(part)?;
+                frame.next_ann += 1;
+            }
+            AnnotationKind::Constraint { source, expr } => {
+                let rendered = content_key_framed(nodes, *expr, work)?;
+                // Rework 5 finding #3 (HIGH): a successful render is
+                // charged to the pass work budget here, before the part
+                // is retained. The render is transient when the part is
+                // hashed into a subtree-annotation digest and dropped,
+                // so the old "kept keys are already capped" premise
+                // does not cover it. The retained bytes are still
+                // billed once only, by the caller through `key.len()`
+                // -- this charge is work, not retained bytes.
+                work.charge(rendered.len())?;
+                frame.pending = Some(PendingConstraint {
+                    expr: *expr,
+                    source: source.clone(),
+                    rendered,
+                });
+                return Ok(SigDigestStep::Push(SigDigestFrame::Sig(SigFrame::new(
+                    *expr,
+                    frame.depth + 1,
+                ))));
+            }
+            AnnotationKind::AiImmutable(flag) => {
+                let part = format!("m:{flag}");
+                frame.billable = frame.billable.saturating_add(part.len());
+                frame.retain(part)?;
+                frame.next_ann += 1;
+            }
+        }
+    }
+    frame.parts.sort();
+    visiting.remove(&frame.id);
+    let parts = std::mem::take(&mut frame.parts);
+    Ok(SigDigestStep::Done(SigDigestResult::Sig((
+        parts,
+        frame.billable,
+    ))))
+}
+
+/// Step one digest frame: enter it (dangling-root, cycle-guard and
+/// pass-memo checks, then the root charge and the walk start), then run
+/// the content walk until a new child needs its signature (push a child
+/// frame) or the walk finishes (complete with the root digest). The
+/// walk itself is the recursive original's iterative walk, unchanged:
+/// memoised children fold straight into the parent hasher, shared
+/// subtrees are reused from the pass cache, and a content cycle is
+/// refused by the `in_progress` guard.
+fn step_digest_frame(
+    nodes: &[crate::ir::Inode],
+    work: &mut KeyWork,
+    visiting: &mut HashSet<NodeId>,
+    frame: &mut AnnotationDigestTask,
+) -> Result<SigDigestStep> {
+    if !frame.entered {
+        let Some(root_node) = nodes.get(frame.root.index()) else {
+            return Err(Error::EncodeDangling(frame.root.0));
+        };
+        // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard
+        // for this walk's root -- a node already being digested up the
+        // stack is a cycle in the combined content+annotation graph,
+        // refused with `Error::Cycle`. Checked before the pass-memo
+        // hit: a node in progress cannot have a completed digest
+        // memoised, so a hit here would be a stale reuse, not a
+        // legitimate share.
+        if visiting.contains(&frame.root) {
+            return Err(Error::Cycle { node: frame.root.0 });
+        }
+        // Shared with the whole ordering pass: a subtree already
+        // digested for another subject is reused, never re-walked. The
+        // caller already computed the root's parts for the key, so a
+        // memo hit here costs nothing extra.
+        if let Some(digest) = work.subtree_annotation_digests.get(&frame.root).copied() {
+            return Ok(SigDigestStep::Done(SigDigestResult::Digest(digest)));
+        }
+        visiting.insert(frame.root);
+        frame.entered = true;
+        // Charge the root's own walk before hashing it.
+        work.charge(1 + frame.root_billable)?;
+        frame.in_progress.insert(frame.root);
+        let root_parts = std::mem::take(&mut frame.root_parts);
+        frame.stack.push(AnnotationDigestFrame::new(
+            frame.root,
+            root_node.children(),
+            &root_parts,
+        ));
+    }
+    // A digest frame is never stepped while it waits for a child
+    // frame: the driver always steps the top frame, and a waiting
+    // frame's child sits on top of it. (No debug-only assertion here,
+    // for the same red-team H2.33 reason as in `step_sig_frame`.)
+    loop {
+        // Short borrows only: the frame is never held across a push or
+        // a pop of the stack itself.
+        let next_child = {
+            let top = frame
+                .stack
+                .last()
+                .expect("the walk stack starts non-empty and only empties by returning");
+            if top.next < top.children.len() {
+                Some(top.children[top.next])
+            } else {
+                None
+            }
+        };
+        if let Some(child) = next_child {
+            {
+                let top = frame
+                    .stack
+                    .last_mut()
+                    .expect("the walk stack starts non-empty and only empties by returning");
+                top.next += 1;
+            }
+            if let Some(digest) = frame.memo.get(&child) {
+                let top = frame
+                    .stack
+                    .last_mut()
+                    .expect("the walk stack starts non-empty and only empties by returning");
+                top.hasher.update(digest);
+                continue;
+            }
+            // Shared with the whole ordering pass: a subtree already
+            // digested for another subject is reused, never re-walked.
+            if let Some(digest) = work.subtree_annotation_digests.get(&child).copied() {
+                let top = frame
+                    .stack
+                    .last_mut()
+                    .expect("the walk stack starts non-empty and only empties by returning");
+                top.hasher.update(&digest);
+                frame.memo.insert(child, digest);
+                continue;
+            }
+            if !frame.in_progress.insert(child) {
+                return Err(Error::Cycle { node: child.0 });
+            }
+            let Some(node) = nodes.get(child.index()) else {
+                return Err(Error::EncodeDangling(child.0));
+            };
+            frame.waiting_child = Some((child, node.children()));
+            return Ok(SigDigestStep::Push(SigDigestFrame::Sig(SigFrame::new(
+                child,
+                frame.depth,
+            ))));
+        }
+        let popped = frame
+            .stack
+            .pop()
+            .expect("the walk stack starts non-empty and only empties by returning");
+        let digest = *popped.hasher.finalize().as_bytes();
+        frame.in_progress.remove(&popped.id);
+        frame.memo.insert(popped.id, digest);
+        // Bounded cross-walk sharing (rework 4 finding #3): share every
+        // popped frame with the pass memo while it holds less than
+        // `MAX_PASS_DIGEST_MEMO_BYTES` of digests; past the cap a later
+        // walk re-walks the un-memoised nodes, charged to the work budget.
+        if work.subtree_annotation_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
+            work.subtree_annotation_digests.insert(popped.id, digest);
+        }
+        if let Some(parent) = frame.stack.last_mut() {
+            parent.hasher.update(&digest);
+        } else {
+            visiting.remove(&frame.root);
+            return Ok(SigDigestStep::Done(SigDigestResult::Digest(digest)));
+        }
+    }
+}
+
+/// Deliver a completed child frame's result to its parent frame.
+/// Returns the next child frame to push, if the delivery starts one
+/// (a signature result starts its expression's digest walk); `None`
+/// means the parent is ready to be stepped again.
+fn deliver_sig_digest_result(
+    work: &mut KeyWork,
+    parent: &mut SigDigestFrame,
+    result: SigDigestResult,
+) -> Result<Option<SigDigestFrame>> {
+    match (parent, result) {
+        (SigDigestFrame::Sig(sig), SigDigestResult::Sig((parts, billable))) => {
+            // The parent was waiting for this expression's signature:
+            // its digest walk runs next, at one annotation edge deeper.
+            // The pending constraint stays in place -- its source and
+            // rendered expression build the part once the digest
+            // arrives.
+            let pending = sig.pending.as_ref().expect(
+                "a signature frame only waits for its pending constraint's expression signature",
+            );
+            let expr = pending.expr;
+            let depth = sig.depth + 1;
+            Ok(Some(SigDigestFrame::Digest(AnnotationDigestTask::new(
+                expr, depth, parts, billable,
+            ))))
+        }
+        (SigDigestFrame::Sig(sig), SigDigestResult::Digest(digest)) => {
+            // The expression's digest arrived: build the constraint
+            // part, exactly as the recursive code did -- the part
+            // carries the Blake3 digest of the expression subtree's
+            // annotations (rework 5 finding #2), length-prefixed on
+            // both attacker-controlled strings (rework 3 finding #3),
+            // and only the framing, source and digest bytes are
+            // billable (rework 4 finding #4: the rendered expression
+            // is NOT billed here).
+            let pending = sig.pending.take().expect(
+                "a signature frame only waits for its pending constraint's expression digest",
+            );
+            let part = format!(
+                "c:{}:{}:{}:{}:{}",
+                pending.source.len(),
+                pending.source,
+                pending.rendered.len(),
+                pending.rendered,
+                crate::ir::hash_hex(&digest)
+            );
+            sig.billable = sig
+                .billable
+                .saturating_add(part.len() - pending.rendered.len());
+            sig.retain(part)?;
+            sig.next_ann += 1;
+            Ok(None)
+        }
+        (SigDigestFrame::Digest(digest_frame), SigDigestResult::Sig((parts, billable))) => {
+            // The waiting child's signature arrived: charge the walk
+            // (one unit plus the annotation-part bytes hashed for it,
+            // rework 4 finding #1) and push its walk frame. Content
+            // edges do not grow an annotation chain: the child is
+            // reached from this walk's root by content, so its own
+            // expression edges are counted from the same depth the root
+            // was counted from.
+            let (child, children) = digest_frame
+                .waiting_child
+                .take()
+                .expect("a digest frame only waits for one child's signature");
+            work.charge(1 + billable)?;
+            digest_frame
+                .stack
+                .push(AnnotationDigestFrame::new(child, children, &parts));
+            Ok(None)
+        }
+        (SigDigestFrame::Digest(_), SigDigestResult::Digest(_)) => {
+            unreachable!("a digest frame never spawns a digest child frame")
         }
     }
 }
@@ -3464,12 +4010,21 @@ impl AnnotationDigestFrame {
 /// multiply the walk N times without tripping the budget.
 /// The digest is closed over annotation-expression edges through the
 /// parts themselves (rework 5 finding #2): every constraint part binds
-/// the expression node's annotation digest, computed recursively by
-/// `annotation_signature`, so an expression node's own annotations --
-/// and, recursively, annotations under its expressions -- are in the
-/// key. The walk itself follows content `children()` only; an
-/// annotation-edge cycle is refused with `Error::Cycle` by the
-/// `visiting` guard shared with `annotation_signature`.
+/// the expression node's annotation digest, computed by the same
+/// explicit-stack machine that evaluates `annotation_signature`, so an
+/// expression node's own annotations -- and, recursively, annotations
+/// under its expressions -- are in the key. The walk itself follows
+/// content `children()` only; an annotation-edge cycle is refused with
+/// `Error::Cycle` by the `visiting` guard shared with
+/// `annotation_signature`.
+///
+/// Evaluation is iterative through the machine (rework 8 finding #1,
+/// CRITICAL): this function is a thin wrapper over
+/// `run_sig_digest_machine`, like `annotation_signature`. The walk
+/// itself was already iterative; what changed is that the per-child
+/// signature call no longer recurses -- it suspends the walk as a
+/// machine frame -- so a chain that interleaves content and annotation
+/// edges no longer grows the native stack one walk frame per level.
 fn subtree_annotation_digest(
     nodes: &[crate::ir::Inode],
     root: NodeId,
@@ -3484,123 +4039,23 @@ fn subtree_annotation_digest(
     // as one tuple (rework 6 fix1b: the separate params plus the depth
     // bound put this function over clippy's 7-argument limit).
     let (root_parts, root_billable) = root_sig;
-    let Some(root_node) = nodes.get(root.index()) else {
-        return Err(Error::EncodeDangling(root.0));
-    };
-    // Rework 5 finding #2 (HIGH): the annotation-edge cycle guard for
-    // this walk's root -- a node already being digested up the stack
-    // (its parts are being computed by an ancestor
-    // `annotation_signature` call, or it is the root of an enclosing
-    // walk) is a cycle in the combined content+annotation graph,
-    // refused with `Error::Cycle`. Checked before the pass-memo hit: a
-    // node in progress cannot have a completed digest memoised, so a
-    // hit here would be a stale reuse, not a legitimate share. The root
-    // is removed on the Ok return below; Err returns abort the whole
-    // ordering pass, so a dirty set on those paths is never observed.
-    if visiting.contains(&root) {
-        return Err(Error::Cycle { node: root.0 });
-    }
-    // Shared with the whole ordering pass: a subtree already digested
-    // for another subject is reused, never re-walked. The caller already
-    // computed the root's parts for the key, so a memo hit here costs
-    // nothing extra.
-    if let Some(digest) = work.subtree_annotation_digests.get(&root).copied() {
-        return Ok(digest);
-    }
-    visiting.insert(root);
-    // Charge the root's own walk before hashing it.
-    work.charge(1 + root_billable)?;
-    // Memoised by node id: a shared subtree is digested once per walk.
-    // Worst case the memo holds one 32-byte digest per node of the
-    // subject -- the same transient shape as `subtree_digest`'s local
-    // `memo`, and likewise outside `max_working_bytes`.
-    let mut memo: HashMap<NodeId, [u8; 32]> = HashMap::new();
-    // Defence-in-depth: a cycle cannot reach here (`prepare()`
-    // validates acyclicity before the order is derived), but without
-    // this set a cyclic graph would push frames forever.
-    let mut in_progress: HashSet<NodeId> = HashSet::new();
-    in_progress.insert(root);
-    let mut stack = vec![AnnotationDigestFrame::new(
-        root,
-        root_node.children(),
-        root_parts,
-    )];
-    while !stack.is_empty() {
-        // Short borrows only: the frame is never held across a push or
-        // a pop of the stack itself.
-        let next_child = {
-            let frame = stack
-                .last()
-                .expect("the loop only runs on a non-empty stack");
-            if frame.next < frame.children.len() {
-                Some(frame.children[frame.next])
-            } else {
-                None
-            }
-        };
-        if let Some(child) = next_child {
-            {
-                let frame = stack
-                    .last_mut()
-                    .expect("the loop only runs on a non-empty stack");
-                frame.next += 1;
-            }
-            if let Some(digest) = memo.get(&child) {
-                let frame = stack
-                    .last_mut()
-                    .expect("the loop only runs on a non-empty stack");
-                frame.hasher.update(digest);
-                continue;
-            }
-            // Shared with the whole ordering pass: a subtree already
-            // digested for another subject is reused, never re-walked.
-            if let Some(digest) = work.subtree_annotation_digests.get(&child).copied() {
-                let frame = stack
-                    .last_mut()
-                    .expect("the loop only runs on a non-empty stack");
-                frame.hasher.update(&digest);
-                memo.insert(child, digest);
-                continue;
-            }
-            if !in_progress.insert(child) {
-                return Err(Error::Cycle { node: child.0 });
-            }
-            let Some(node) = nodes.get(child.index()) else {
-                return Err(Error::EncodeDangling(child.0));
-            };
-            // Charge the walk: one unit per node plus the annotation
-            // bytes hashed for it (rework 4 finding #1).
-            let (parts, billable) =
-                // Content edges do not grow an annotation chain: the
-                // child is reached from this walk's root by content, so
-                // its own expression edges are counted from the same
-                // depth the root was counted from.
-                annotation_signature(nodes, annotation_index, child, work, visiting, depth)?;
-            work.charge(1 + billable)?;
-            stack.push(AnnotationDigestFrame::new(child, node.children(), &parts));
-            continue;
-        }
-        let frame = stack
-            .pop()
-            .expect("the loop only runs on a non-empty stack");
-        let digest = *frame.hasher.finalize().as_bytes();
-        in_progress.remove(&frame.id);
-        memo.insert(frame.id, digest);
-        // Bounded cross-walk sharing (rework 4 finding #3): share every
-        // popped frame with the pass memo while it holds less than
-        // `MAX_PASS_DIGEST_MEMO_BYTES` of digests; past the cap a later
-        // walk re-walks the un-memoised nodes, charged to the work budget.
-        if work.subtree_annotation_digests.len() < MAX_PASS_DIGEST_MEMO_ENTRIES {
-            work.subtree_annotation_digests.insert(frame.id, digest);
-        }
-        if let Some(parent) = stack.last_mut() {
-            parent.hasher.update(&digest);
-        } else {
-            visiting.remove(&root);
-            return Ok(digest);
+    match run_sig_digest_machine(
+        nodes,
+        annotation_index,
+        work,
+        visiting,
+        SigDigestFrame::Digest(AnnotationDigestTask::new(
+            root,
+            depth,
+            root_parts.to_vec(),
+            root_billable,
+        )),
+    )? {
+        SigDigestResult::Digest(digest) => Ok(digest),
+        SigDigestResult::Sig(_) => {
+            unreachable!("a digest task returns a digest, never a signature")
         }
     }
-    unreachable!("the stack starts non-empty and only empties by returning the root digest");
 }
 
 /// The sharing-structure digest of a subject's combined graph

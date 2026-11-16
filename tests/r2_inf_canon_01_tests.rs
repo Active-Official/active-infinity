@@ -1893,3 +1893,236 @@ fn p22_cycle_report_is_the_lowest_node_on_or_behind_the_cycle() {
         ),
     }
 }
+
+/// Rework 10 finding #5 (LOW): no test covered two distinct
+/// Constraints on one subject -- the exact index the re-read in
+/// `deliver_sig_digest_result` depends on (`own[sig.next_ann]`).
+/// `own[0]` is only exercised where each node has one annotation
+/// (p7/p8/p9/p14/p20; p9's "duplicate" is an identical annotation
+/// that dedups; p10 duplicates Intents). A regression that read
+/// `own[0]` would panic at the `unreachable!` for an
+/// `[Intent, Constraint]` subject, and one that mis-advanced
+/// `next_ann` would silently bind the wrong source to an expression
+/// -- with the suite green. This test has three tied subjects
+/// (`Array[Int(1)]` each): A carries Intent plus two distinct
+/// Constraints (different sources and expressions), B carries Intent
+/// plus two distinct Constraints sharing A's first expression, and C
+/// carries Intent plus one Constraint. The permuted build swaps the
+/// arena order; the fixed point pins the bytes.
+#[test]
+fn p23_two_distinct_constraints_on_one_subject_break_the_tie() {
+    fn two_constraint_subject_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        // Expression nodes, each with its own Intent so their
+        // digests differ.
+        let ea = module.push(Inode::Int(1));
+        module.annotate(ea, AnnotationKind::Intent("ea".to_string()));
+        let eb = module.push(Inode::Int(2));
+        module.annotate(eb, AnnotationKind::Intent("eb".to_string()));
+        let ec = module.push(Inode::Int(3));
+        module.annotate(ec, AnnotationKind::Intent("ec".to_string()));
+        let ed = module.push(Inode::Int(4));
+        module.annotate(ed, AnnotationKind::Intent("ed".to_string()));
+        let build_a = |module: &mut InfinityModule| {
+            let child = module.push(Inode::Int(1));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(subject, AnnotationKind::Intent("mark-a".to_string()));
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "alpha".to_string(),
+                    expr: ea,
+                },
+            );
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "beta".to_string(),
+                    expr: eb,
+                },
+            );
+        };
+        let build_b = |module: &mut InfinityModule| {
+            let child = module.push(Inode::Int(1));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(subject, AnnotationKind::Intent("mark-b".to_string()));
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "alpha".to_string(),
+                    expr: ea,
+                },
+            );
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "gamma".to_string(),
+                    expr: ec,
+                },
+            );
+        };
+        let build_c = |module: &mut InfinityModule| {
+            let child = module.push(Inode::Int(1));
+            let subject = module.push(Inode::Array {
+                elements: vec![child],
+            });
+            module.annotate(subject, AnnotationKind::Intent("mark-c".to_string()));
+            module.annotate(
+                subject,
+                AnnotationKind::Constraint {
+                    source: "delta".to_string(),
+                    expr: ed,
+                },
+            );
+        };
+        if swapped {
+            build_c(&mut module);
+            build_b(&mut module);
+            build_a(&mut module);
+        } else {
+            build_a(&mut module);
+            build_b(&mut module);
+            build_c(&mut module);
+        }
+        module
+    }
+    let forward = two_constraint_subject_module(false);
+    let reversed = two_constraint_subject_module(true);
+    let a = assert_fixed_point(&forward, "p23 forward");
+    let b = assert_fixed_point(&reversed, "p23 reversed");
+    println!("p23 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p23 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p23 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 10 #5: two build orders of the same two-constraint subjects encode to different bytes"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 10 #5: the two build orders must be structurally equal"
+    );
+}
+
+/// Rework 10 finding #6 (LOW): no content+annotation INTERLEAVED
+/// CYCLE test existed (only pure annotation cycles, p14, and
+/// interleaved chains, p20/p21). A cycle alternating content and
+/// annotation edges -- S annotated `Constraint{expr: Array[S]}` --
+/// is exactly what spec §6.1's combined-graph claim covers. The
+/// encoder sweep (`prepare`) and the wire validator must both return
+/// infinity/cycle: the module side refuses on encode, and the
+/// hand-built wire image is refused by lenient AND default decode.
+/// The reported cycle node ids are printed, not pinned: the encoder
+/// reports pre-remap arena ids and the validator wire-order ids,
+/// and the two need not agree (rework-9 residual).
+#[test]
+fn p24_interleaved_content_annotation_cycle_refuses_both_decodes() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let subject = module.push(Inode::Array {
+        elements: vec![root],
+    });
+    let expr = module.push(Inode::Array {
+        elements: vec![subject],
+    });
+    module.annotate(
+        subject,
+        AnnotationKind::Constraint {
+            source: String::new(),
+            expr,
+        },
+    );
+    match encode(&module) {
+        Err(Error::Cycle { node }) => println!("p24 encode cycle node: {node}"),
+        other => panic!(
+            "R2-INF-CANON-01 rework 10 #6: encode of the interleaved-cycle module must refuse with infinity/cycle; got {other:?}"
+        ),
+    }
+    let image = deep_chain_image::build_interleaved_cycle_image();
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    match decode_with(&image, lenient) {
+        Err(Error::Cycle { node }) => println!("p24 lenient decode cycle node: {node}"),
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 10 #6: lenient decode of the interleaved-cycle image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 10 #6: lenient decode of the interleaved-cycle image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+    match decode(&image) {
+        Err(Error::Cycle { node }) => println!("p24 default decode cycle node: {node}"),
+        Err(other) => panic!(
+            "R2-INF-CANON-01 rework 10 #6: default decode of the interleaved-cycle image must refuse with infinity/cycle; got Err {other:?}"
+        ),
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 10 #6: default decode of the interleaved-cycle image must refuse with infinity/cycle; got Ok"
+        ),
+    }
+}
+
+/// Rework 10 finding #7 (LOW): `prepare` held 3-4 whole copies of
+/// annotation text (the `to_vec`, the redaction map, the remap).
+/// After the fix the raw list is dropped after the redaction map and
+/// the remap moves (rather than clones) each text when no secret
+/// applies. The clone counts are not test-observable -- the remapped
+/// list is byte-identical either way -- so this test pins the
+/// observable contract of the restructured path: a large annotation
+/// text survives the encode/decode round-trip VERBATIM on both
+/// branches (no-secrets move branch, secrets-present clone branch
+/// with a non-matching secret), and both are fixed points. A remap
+/// that moved the wrong value (or dropped the text) fails the
+/// verbatim assertion, not just the fixed point (a self-consistent
+/// corruption would still be a fixed point).
+#[test]
+fn p25_large_annotation_text_survives_prepare_verbatim_on_both_remap_branches() {
+    let text = "t".repeat(8 << 20);
+    // No-secrets branch (the move branch).
+    let mut plain = InfinityModule::new();
+    let root = plain.push(Inode::Int(0));
+    plain.set_root(Some(root));
+    let subject = plain.push(Inode::Array {
+        elements: vec![root],
+    });
+    plain.annotate(subject, AnnotationKind::Intent(text.clone()));
+    let image = assert_fixed_point(&plain, "p25 no-secrets");
+    let decoded = decode(&image).expect("p25 no-secrets: decode must succeed");
+    assert!(
+        decoded
+            .annotations()
+            .iter()
+            .any(|a| matches!(&a.kind, AnnotationKind::Intent(t) if t == &text)),
+        "R2-INF-CANON-01 rework 10 #7: the 8 MiB Intent must survive the no-secrets encode/decode verbatim"
+    );
+    // Secrets-present branch (the clone branch): the secret literal
+    // does not occur in the text, so redaction must leave it alone.
+    // The secret node is a content child of the subject, so the
+    // module stays reachable (an unreachable node refuses encode).
+    let mut secreted = InfinityModule::new();
+    let root = secreted.push(Inode::Int(0));
+    secreted.set_root(Some(root));
+    let secret = secreted.push(Inode::Secret(SecretBytes::from(
+        "does-not-occur-in-the-text",
+    )));
+    let subject = secreted.push(Inode::Array {
+        elements: vec![root, secret],
+    });
+    secreted.annotate(subject, AnnotationKind::Intent(text.clone()));
+    let image = assert_fixed_point(&secreted, "p25 secrets-present");
+    let decoded = decode(&image).expect("p25 secrets-present: decode must succeed");
+    assert!(
+        decoded
+            .annotations()
+            .iter()
+            .any(|a| matches!(&a.kind, AnnotationKind::Intent(t) if t == &text)),
+        "R2-INF-CANON-01 rework 10 #7: the 8 MiB Intent must survive the secrets-present encode/decode verbatim"
+    );
+}

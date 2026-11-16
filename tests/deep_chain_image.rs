@@ -499,3 +499,51 @@ pub fn build_mutual_expr_cycle_image() -> Vec<u8> {
     let counts: [u32; 17] = [5, 1, 0, 0, 1, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1];
     assemble_with_flags(&bodies, &counts, FLAG_ANNOTATIONS)
 }
+
+/// Build a wire image of the INTERLEAVED content+annotation cycle
+/// (rework 10 finding #6): node 0 is `Int(0)` (the module root and
+/// the subject's child); node 1 is `Array[0]` (S) annotated
+/// `Constraint{expr: 2}`; node 2 is `Array[1]` (E = Array[S]) -- the
+/// content edge 2 -> 1 closes the cycle 1 ->(annotation) 2
+/// ->(content) 1, so `check_acyclic` refuses the image with
+/// `infinity/cycle`.
+pub fn build_interleaved_cycle_image() -> Vec<u8> {
+    let mut nodes = Vec::with_capacity(3 * 32);
+    push_node(&mut nodes, 2, 0, 0, 0);
+    push_node(&mut nodes, 7, 0, 1, 0);
+    push_node(&mut nodes, 7, 1, 1, 0);
+    let mut children = Vec::with_capacity(8);
+    push_u32(&mut children, 0);
+    push_u32(&mut children, 1);
+    let mut edges = Vec::with_capacity(16);
+    push_u32(&mut edges, 0);
+    push_u32(&mut edges, 1);
+    push_u32(&mut edges, 1);
+    push_u32(&mut edges, 2);
+    let strings = strings_body(&[""]);
+    let mut annotations = Vec::with_capacity(16);
+    push_annotation(&mut annotations, 1, 1, 0, 2);
+    let bindings = root_bindings(0);
+    let empty: Vec<u8> = Vec::new();
+    let bodies: [&[u8]; 17] = [
+        &nodes,
+        &children,
+        &empty,
+        &empty,
+        &edges,
+        &strings,
+        &empty,
+        &annotations,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &empty,
+        &bindings,
+    ];
+    let counts: [u32; 17] = [3, 2, 0, 0, 2, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    assemble_with_flags(&bodies, &counts, FLAG_ANNOTATIONS)
+}

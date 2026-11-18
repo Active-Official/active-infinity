@@ -289,14 +289,19 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
         hex32(&content_digest)
     );
     println!("INF-11 200x16MiB image raw blake3 {}", hex32(&raw_digest));
+    // Re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump,
+    // Option A + Option (a)): the image length is unchanged (16,786,352)
+    // and rewriting the post-bump header (minor 2 -> 1, dialect 2 -> 1.1)
+    // and re-hashing reproduces both old digests exactly, so only the
+    // dialect-dependent header moved.
     assert_eq!(
         hex32(&content_digest),
-        "4e42ca8f98d0c7c3decaf0e2b5daa9be92f18933ac66e8f520e1ea54b56ea080",
+        "446d377d49a491a845d7e84b1089a59c193a80fae562203e37975775e1405d66",
         "200x16MiB canonical bytes moved — the fix is not allocation-only"
     );
     assert_eq!(
         hex32(&raw_digest),
-        "c08344400fb0178afa97781e0a470f9d00f7960a6106a7c19b637a91c3739087",
+        "dd7ca57ac57019c48a07d32048bff31bbd9c73e6095d6bd42bca76061b385762",
         "200x16MiB image bytes moved — the fix is not allocation-only"
     );
     assert!(
@@ -451,9 +456,13 @@ fn mixed_blobs_keep_their_canonical_bytes() {
         image.len()
     );
     // Golden pin, captured pre-fix (record §4): the fix must not move a
-    // single canonical byte.
+    // single canonical byte. Re-pinned at the dialect-2 bump (R2-INF-CANON-01
+    // dialect bump, Option A + Option (a)): the image length is unchanged
+    // (2808) and rewriting the post-bump header (minor 2 -> 1, dialect 2 ->
+    // 1.1) and re-hashing reproduces the old golden exactly, so only the
+    // dialect-dependent header moved.
     assert_eq!(
-        hash_hex, "d9aad3895fe3a57b94692493d46e0e91418d97b8bebad8d6c1c897fbd53b0b41",
+        hash_hex, "8051c849316f9afa082e14d7142320941bd8c1135da2bbd0eeedd2f7f308d1a8",
         "mixed-blobs canonical bytes moved — the fix is not allocation-only"
     );
     // Five presence classes, five table entries: shared (x2 nodes),

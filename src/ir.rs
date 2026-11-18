@@ -2013,6 +2013,12 @@ impl InfinityModule {
                     // not produce an image it cannot read back.
                     return Err(Error::Encode("named unit has an empty name"));
                 }
+                if UnitTag::is_builtin_name(name) {
+                    // The wire rejects a named unit that spells a built-in
+                    // (INF-UNIT-03 §4.7), so the encoder must not produce an
+                    // image it cannot read back.
+                    return Err(Error::Encode("named unit spells a built-in unit name"));
+                }
             }
         }
         for (index, node) in self.nodes.iter().enumerate() {

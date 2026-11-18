@@ -21,7 +21,7 @@
 #![allow(dead_code)]
 
 use active_infinity::hash_image;
-use active_infinity::layout::{DIALECT_HASH_GOLDEN, FLAG_ANNOTATIONS, HEADER_SIZE};
+use active_infinity::layout::{DIALECT_HASH_GOLDEN, FLAG_ANNOTATIONS, FORMAT_MINOR, HEADER_SIZE};
 
 fn align8(value: usize) -> usize {
     value.saturating_add(7) & !7
@@ -138,7 +138,7 @@ fn assemble_with_flags(bodies: &[&[u8]; 17], counts: &[u32; 17], flags: u16) -> 
     let mut image = vec![0u8; HEADER_SIZE];
     image[0..4].copy_from_slice(b"AINF");
     image[4..6].copy_from_slice(&1u16.to_le_bytes());
-    image[6..8].copy_from_slice(&1u16.to_le_bytes());
+    image[6..8].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
     image[8..10].copy_from_slice(&flags.to_le_bytes());
     image[10..12].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
     // [12..16] reserved zero; [16..48] content hash, patched below.

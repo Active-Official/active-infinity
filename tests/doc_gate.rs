@@ -593,3 +593,56 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
         "layout spec must state what `prepare` does not enforce"
     );
 }
+
+#[test]
+fn layout_spec_states_the_dialect_2_preimage_verbatim() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains(active_infinity::layout::DIALECT_CANONICAL_TEXT),
+        "layout spec §1.2 must carry the dialect-2 preimage text verbatim, so the prose and the code cannot drift"
+    );
+    assert!(
+        spec.contains("0xe4a4_7eb6_8ae8_5acb"),
+        "layout spec §1.2 must state the dialect-2 golden"
+    );
+    assert!(
+        spec.contains("format 1.2"),
+        "layout spec must name format 1.2"
+    );
+}
+
+#[test]
+fn layout_spec_states_the_named_builtin_unit_rule() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Prose wraps, so the pin is on the words, not the line breaks.
+    let flat = spec.replace('\n', " ");
+    assert!(
+        flat.contains(
+            "A named unit whose name equals a built-in name (§5.2) is `infinity/unit-ref`; the built-in spelling is reserved"
+        ),
+        "layout spec §4.7 must state the named-built-in-unit rule verbatim (INF-UNIT-03 §4.7)"
+    );
+}
+
+#[test]
+fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Prose wraps, so the pins are on the words, not the line breaks.
+    let flat = spec.replace('\n', " ");
+    assert!(
+        flat.contains("the legacy 1.1 and 1.0 dialects"),
+        "layout spec §10 must state that the 1.1 and 1.0 dialects stay accepted"
+    );
+    assert!(
+        flat.contains("no migration path"),
+        "layout spec must name the classes with no migration path"
+    );
+    assert!(
+        flat.contains("interleaved annotation chains over 128 edges"),
+        "layout spec must name the >128-edge no-migration class"
+    );
+    assert!(
+        flat.contains("images with a named unit that spells a built-in name"),
+        "layout spec must name the named-builtin-unit no-migration class"
+    );
+}

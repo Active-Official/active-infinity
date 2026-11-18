@@ -4,6 +4,36 @@
 
 ### Changed (hash-affecting — re-encode required)
 
+- **The dialect is now version 2; the format is now 1.2 (R2-INF-CANON-01, INF-UNIT-03 §4.7).**
+  The dialect-2 canonical-form rules (`DIALECT_CANONICAL_TEXT`) replace the
+  stale `+secret-digests` clause with the framed tie-break the fix actually
+  implements: tied subjects order by the framed render plus the
+  length-prefixed redacted annotation parts plus the subtree-annotation
+  digest plus the sharing-structure digest, with no path carrying more than
+  128 annotation edges. Two tied-secret modules that encoded differently
+  before this bump now share one content hash. The 1.2 dialect is
+  `0xe4a4_7eb6_8ae8_5acb`; the 1.1 dialect (`0x23f9_4360_a471_a63e`) and the
+  1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
+  structurally valid but not canonical under 1.2: migrate by decoding
+  leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
+  storing the 1.2 image, which has a new content hash — except two classes
+  that have no migration path and must be rebuilt from source: interleaved
+  annotation chains over 128 edges (refused by both decode modes with
+  `infinity/limit`, kind `annotation depth`) and images with a named unit
+  that spells a built-in name (refused as `infinity/unit-ref`, see below).
+  A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
+  the signature covers the 1.1 bytes, so re-encoding invalidates it --
+  re-sign the 1.2 image instead.
+
+- **A named unit that spells a built-in name is refused (INF-UNIT-03 §4.7).**
+  `Named("seconds")` and the built-in `Seconds` share a `name()` spelling,
+  so a stored name could be read as the built-in. The wire validator now
+  refuses such an image as `infinity/unit-ref`, and the encoder refuses to
+  produce one. A stored 1.0 or 1.1 image that carries such a unit is refused
+  and has no migration path: rename the unit and rebuild the module. The
+  conformance vector `invalid/named_builtin_collision.ainf` pins the
+  refusal.
+
 - **The dialect is versioned; the format is now 1.1 (INF-03, BND-F1, R2-VER-03).**
   `dialect_hash()` no longer covers `FORMAT_MINOR`: it covers the format major,
   a new explicit `DIALECT_VERSION` (currently 1) and the canonical-form rules

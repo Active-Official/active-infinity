@@ -1035,7 +1035,14 @@ impl<'a> Validated<'a> {
                 if name >= self.header.span(Section::Strings).count {
                     return Err(Error::UnitRef(name));
                 }
-                if self.string(name)?.is_empty() {
+                let name_str = self.string(name)?;
+                if name_str.is_empty() {
+                    return Err(Error::UnitRef(name));
+                }
+                // A named unit that spells a built-in name is reserved
+                // (INF-UNIT-03 §4.7): the spelling must never survive a
+                // round trip, or a peer could read it as the built-in.
+                if UnitTag::is_builtin_name(name_str) {
                     return Err(Error::UnitRef(name));
                 }
             } else {

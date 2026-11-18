@@ -9,7 +9,7 @@ This document is the written compatibility contract required by H8.1 and H8.5.
 | major (`1.x` → `2.0`) | may change layout, meaning or canonical rules; readers refuse the old major with `infinity/version-major` |
 | minor (`1.0` → `1.1`) | may add a section, node kind, unit or error code; an old reader refuses the new minor with `infinity/version-minor` |
 | patch | no wire change; fixes must keep every valid image valid and every canonical image byte-identical |
-| dialect hash | changes only when the meaning of an existing id changes, which the major/minor rules forbid under the same major |
+| dialect hash | changes when the meaning of an existing id changes (which the major/minor rules forbid under the same major) or when a canonical-form rule changes — that change bumps `DIALECT_VERSION` and `FORMAT_MINOR` together, never in a patch release; a reader accepts the current dialect and the legacy 1.1 and 1.0 dialects |
 
 A reader refuses a different dialect before parsing a record (`infinity/dialect`). A writer always emits the current major/minor.
 

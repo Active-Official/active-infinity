@@ -44,7 +44,10 @@ fn fixture() -> InfinityModule {
         let number = module.push(Inode::Int(7));
         module.push(Inode::Quantity {
             value: number,
-            unit: UnitTag::Named("widgets".into()),
+            // "sdigits" sorts between "schema" and "secret" in the heap, so
+            // patching it to "seconds" below keeps the heap sorted — the
+            // validator refuses an unsorted heap before it reaches the units.
+            unit: UnitTag::Named("sdigits".into()),
         })
     };
     let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from(
@@ -459,6 +462,30 @@ fn main() {
     patch_u32(&mut unit_ref, node_field_offset(&base, quantity, 8), 9_999);
     fix_hash(&mut unit_ref);
     push("unit_ref", "infinity/unit-ref", unit_ref, "");
+
+    // A named unit that spells a built-in: the heap patch keeps the image
+    // structurally identical (same 7-byte length) and only the name changes.
+    // INF-UNIT-03 §4.7: the wire validator refuses it as `infinity/unit-ref`.
+    let mut named_builtin_collision = base.clone();
+    let positions: Vec<_> = named_builtin_collision
+        .windows(b"sdigits".len())
+        .enumerate()
+        .filter(|(_, w)| *w == b"sdigits")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the fixture heap must hold exactly one copy of the unit name"
+    );
+    named_builtin_collision[positions[0]..positions[0] + 7].copy_from_slice(b"seconds");
+    fix_hash(&mut named_builtin_collision);
+    push(
+        "named_builtin_collision",
+        "infinity/unit-ref",
+        named_builtin_collision,
+        "",
+    );
 
     let mut bad_type = base.clone();
     let schema = find_node(&base, |node| matches!(node, Inode::SchemaField(_)));

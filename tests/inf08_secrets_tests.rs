@@ -134,7 +134,11 @@ fn drop_zeroizes_spare_capacity() {
 /// heap, so removing it must not change a single output byte. Golden values
 /// recorded pre-fix at HEAD `94527c1` (fail-before probe run):
 /// len 344, content hash
-/// `113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c`.
+/// `113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c`,
+/// re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump, Option A +
+/// Option (a)): the image length is unchanged and rewriting the post-bump
+/// header (minor 2 -> 1, dialect 2 -> 1.1) and re-hashing reproduces the
+/// old golden exactly, so only the dialect-dependent header moved.
 #[test]
 fn secret_module_golden_hash() {
     let module = secret_module();
@@ -143,7 +147,7 @@ fn secret_module_golden_hash() {
     let hash = content_hash(&bytes).unwrap();
     let rendered = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(
-        rendered, "113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c",
+        rendered, "d5a55c86833acafbf71da7faf5ad3382db7d96837ae0c49ac92628598fb085a2",
         "encoded bytes changed"
     );
     let decoded = active_infinity::decode(&bytes).unwrap();

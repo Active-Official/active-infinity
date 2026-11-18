@@ -257,6 +257,13 @@ impl UnitTag {
     }
 
     /// Stable textual name, independent of source spelling.
+    ///
+    /// Not injective across the built-in / `Named` boundary:
+    /// `Named("seconds")` and `Seconds` both return `"seconds"` — see
+    /// [`UnitTag::is_builtin_name`]. A named unit that spells a built-in
+    /// is refused at the wire and encode boundaries (INF-UNIT-02; spec
+    /// INF-UNIT-03 §4.7); the name itself is unchanged, so this function
+    /// still returns the spelling for both.
     pub fn name(&self) -> &str {
         match self {
             UnitTag::Nanoseconds => "nanoseconds",
@@ -344,6 +351,24 @@ impl UnitTag {
     /// True for the closed built-in table and false for `Named`.
     pub fn is_builtin(&self) -> bool {
         !matches!(self, UnitTag::Named(_))
+    }
+
+    /// Whether a name spells a built-in unit (INF-UNIT-03 §4.7).
+    ///
+    /// Compares against every built-in name from [`UnitTag::name`] by
+    /// discriminant, so the table cannot drift: adding a built-in adds its
+    /// spelling here automatically. The match is exact and case-sensitive;
+    /// near-misses such as `"Seconds"` or `"seconds "` are ordinary names.
+    ///
+    /// Scope: no wire image can carry the collision as stored, and a
+    /// projection of such a stored unit is refused at encode before it can
+    /// render. Redaction can still synthesise a built-in spelling from a
+    /// non-colliding stored name (INF-UNIT-02 review HIGH #1); that is a
+    /// separate finding, not closed by this predicate.
+    pub fn is_builtin_name(name: &str) -> bool {
+        (0..=UNIT_MAX_BUILTIN)
+            .filter_map(UnitTag::from_discriminant)
+            .any(|unit| unit.name() == name)
     }
 }
 
@@ -546,6 +571,44 @@ mod tests {
         assert_eq!(unit.discriminant(), UNIT_NAMED);
         assert_eq!(unit.name(), "widgets");
         assert!(!unit.is_builtin());
+    }
+
+    #[test]
+    fn builtin_names_are_recognised_and_nothing_else_is() {
+        for disc in 0..=UNIT_MAX_BUILTIN {
+            let unit = UnitTag::from_discriminant(disc).expect("builtin in range");
+            assert!(
+                UnitTag::is_builtin_name(unit.name()),
+                "{} must be recognised as a built-in name",
+                unit.name()
+            );
+        }
+        for name in [
+            "Seconds",
+            "SECONDS",
+            "second",
+            "seconds ",
+            " seconds",
+            "per_second",
+            "kilo-tokens ",
+            "widgets",
+            "",
+        ] {
+            assert!(
+                !UnitTag::is_builtin_name(name),
+                "{name:?} must not be recognised as a built-in name"
+            );
+        }
+    }
+
+    #[test]
+    fn named_unit_spelling_a_builtin_shares_its_name_but_not_its_tag() {
+        let named = UnitTag::Named("seconds".to_string());
+        assert_eq!(named.name(), UnitTag::Seconds.name());
+        assert_ne!(named.discriminant(), UnitTag::Seconds.discriminant());
+        assert!(!named.is_builtin());
+        assert!(UnitTag::Seconds.is_builtin());
+        assert!(UnitTag::is_builtin_name(named.name()));
     }
 
     #[test]

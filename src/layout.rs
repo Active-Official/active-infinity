@@ -19,10 +19,14 @@ pub const STREAM_MAGIC: [u8; 4] = *b"AINS";
 pub const FORMAT_MAJOR: u16 = 1;
 /// Minor format version implemented by this crate.
 ///
-/// Format 1.1 is the dialect-versioned format (INF-03 / BND-F1 / R2-VER-03):
-/// the dialect hash no longer covers the minor, so a reader at 1.1 accepts
-/// 1.0 images (see [`DIALECT_HASH_GOLDEN_1_0`]).
-pub const FORMAT_MINOR: u16 = 1;
+/// Format 1.2 is the second dialect bump (R2-INF-CANON-01 / INF-UNIT-03 §4.7):
+/// `DIALECT_VERSION` 2 with the dialect-2 canonical-form rules
+/// (`DIALECT_CANONICAL_TEXT`). A reader at 1.2 accepts 1.1 images
+/// (see [`DIALECT_HASH_GOLDEN_1_1`]) and 1.0 images
+/// (see [`DIALECT_HASH_GOLDEN_1_0`]) at the dialect gate; whether such an
+/// image migrates by re-encoding depends on its class (see the
+/// [`DIALECT_HASH_GOLDEN_1_1`] docs).
+pub const FORMAT_MINOR: u16 = 2;
 /// Fixed header size in bytes.
 pub const HEADER_SIZE: usize = 224;
 /// Fixed node record size in bytes.
@@ -843,35 +847,57 @@ pub const DIALECT_AUX_TAGS_TEXT: &str = "aux-tags:0,1,2,3,4,10,11,12,20,21,22,23
 /// it) — never in a patch release (INF-03). The wire minor is a header field,
 /// not a hash input, so a minor bump no longer re-addresses every stored image
 /// the way R2-VER-03 proved a naive bump would.
-pub const DIALECT_VERSION: u64 = 1;
+pub const DIALECT_VERSION: u64 = 2;
 
 /// The canonical-form rules the dialect hash covers, as a frozen descriptor.
 ///
 /// Each clause names a rule as implemented by `canonical::prepare` at dialect
-/// version 1: roots are numbered in content order, bindings by name, tied
-/// subjects are ordered by the framed (injective) render plus the redacted
-/// annotation multiset plus sorted secret digests, the annotation signature
-/// length-prefixes every part, and enum members are sorted before interning.
+/// version 2: roots are numbered in content order, bindings by name, tied
+/// subjects are ordered by the framed (injective) render plus the
+/// length-prefixed redacted annotation parts plus the subtree-annotation
+/// digest plus the sharing-structure digest, no path carries more than 128
+/// annotation edges, and enum members are sorted before interning.
 /// Change any of these and the dialect version must move with it: update this
 /// text, bump [`DIALECT_VERSION`], and record the re-addressing event in the
 /// changelog.
-pub const DIALECT_CANONICAL_TEXT: &str = "canonical:1;roots-content-order;bindings-by-name;ties-framed-render+redacted-annotation-multiset+secret-digests;signature-parts-length-prefixed;enum-members-sorted";
+pub const DIALECT_CANONICAL_TEXT: &str = "canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted";
 
 /// The dialect hash every image carries at this format version.
 ///
 /// Pinned by a test: changing the value changes every image, so it is a format
 /// decision with a version bump, never a side effect of an edit.
-pub const DIALECT_HASH_GOLDEN: u64 = 0x23f9_4360_a471_a63e;
+pub const DIALECT_HASH_GOLDEN: u64 = 0xe4a4_7eb6_8ae8_5acb;
 
 /// The dialect hash format 1.0 images carry: the golden value before the
 /// dialect was versioned (INF-03 / BND-F1 / R2-VER-03).
 ///
 /// The 1.0 preimage baked `FORMAT_MINOR` (0) into the hash, so every stored
 /// 1.0 image carries this value. It stays accepted by [`is_accepted_dialect`]
-/// so a store full of 1.0 images keeps loading under a 1.1 decoder; a 1.0
-/// image is valid but not canonical under 1.1, and migrates by re-encoding.
+/// so a store full of 1.0 images keeps loading under a 1.2 decoder; a 1.0
+/// image is valid but not canonical under 1.2, and migrates by re-encoding,
+/// except the two no-migration classes documented on
+/// [`DIALECT_HASH_GOLDEN_1_1`], which apply to 1.0 images as well.
 /// Remove this acceptance only at a future major version, never silently.
 pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
+
+/// The dialect hash format 1.1 images carry: the golden value before the
+/// dialect-2 bump (R2-INF-CANON-01 / INF-UNIT-03 §4.7).
+///
+/// The 1.1 preimage baked dialect version 1 plus the dialect-1
+/// canonical-form text into the hash. It stays accepted by
+/// [`is_accepted_dialect`] so a store full of 1.1 images keeps loading
+/// under a 1.2 decoder; a 1.1 image is valid but not canonical under 1.2,
+/// and migrates by lenient decode followed by re-encoding -- except two
+/// classes that have no migration path and must be rebuilt from source:
+/// (1) interleaved annotation chains over 128 edges, refused by both
+/// decode modes with `Error::Limit { kind: "annotation depth" }` (the
+/// depth sweep runs before the canonical proof, so legacy acceptance
+/// cannot resurrect them); (2) images with a named unit that spells a
+/// built-in name, refused by the wire validator as `infinity/unit-ref`
+/// (INF-UNIT-03 §4.7). Legacy acceptance only passes the dialect gate;
+/// the decoder's own checks still apply. Remove this acceptance only at
+/// a future major version, never silently.
+pub const DIALECT_HASH_GOLDEN_1_1: u64 = 0x23f9_4360_a471_a63e;
 
 /// Dialect identity: format major plus the dialect version plus the semantic
 /// tables (unit discriminants, node kinds, aux tags) plus the canonical-form
@@ -916,11 +942,12 @@ pub fn dialect_hash_1_0() -> u64 {
 }
 
 /// Whether a stored dialect hash is one this build accepts: the current
-/// dialect, or the legacy 1.0 dialect (the migration acceptance — see
+/// dialect, or the legacy 1.1 dialect (the migration acceptance — see
+/// [`DIALECT_HASH_GOLDEN_1_1`]), or the legacy 1.0 dialect (see
 /// [`DIALECT_HASH_GOLDEN_1_0`]). The image and stream paths must both use
 /// this one predicate, or they diverge again (R2-VER-03).
 pub fn is_accepted_dialect(hash: u64) -> bool {
-    hash == dialect_hash() || hash == DIALECT_HASH_GOLDEN_1_0
+    hash == dialect_hash() || hash == DIALECT_HASH_GOLDEN_1_1 || hash == DIALECT_HASH_GOLDEN_1_0
 }
 
 #[cfg(test)]

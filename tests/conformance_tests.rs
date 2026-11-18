@@ -302,11 +302,11 @@ fn valid_vectors_validate_and_reencode_identically() {
 #[test]
 fn invalid_vectors_are_rejected_with_their_declared_code() {
     let entries = parse_index("invalid");
-    // INF-POLY-03: pin the exact count -- the manifest lists 35 invalid
+    // INF-POLY-03: pin the exact count -- the manifest lists 36 invalid
     // vectors. A slack `>=` let a dropped vector pass silently.
     assert_eq!(
         entries.len(),
-        35,
+        36,
         "the invalid set must cover every byte-reachable validation class"
     );
     for entry in entries {

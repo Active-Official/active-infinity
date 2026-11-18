@@ -967,3 +967,117 @@ fn an_extension_flag_without_blocks_is_rejected() {
     let error = validate(&bytes).expect_err("a flag without blocks must be rejected");
     assert_eq!(error.code(), "infinity/extension");
 }
+
+#[test]
+fn validator_rejects_named_unit_spelling_a_builtin() {
+    // Build a module with a named unit, then patch the string heap so the
+    // stored name spells a built-in. Same 7-byte length, so no section
+    // moves; only the content hash is recomputed.
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("widgets".to_string()),
+    });
+    module.set_root(Some(quantity));
+    let mut bytes = encode(&module).unwrap();
+    let positions: Vec<_> = bytes
+        .windows(b"widgets".len())
+        .enumerate()
+        .filter(|(_, w)| *w == b"widgets")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the heap must hold exactly one copy of the unit name"
+    );
+    bytes[positions[0]..positions[0] + 7].copy_from_slice(b"seconds");
+    let hash = hash_image(&bytes).unwrap();
+    bytes[16..48].copy_from_slice(&hash);
+    let error = validate(&bytes).unwrap_err();
+    assert_eq!(error.code(), "infinity/unit-ref", "{error:?}");
+    let error = decode(&bytes).unwrap_err();
+    assert_eq!(error.code(), "infinity/unit-ref", "{error:?}");
+}
+
+#[test]
+fn encode_refuses_named_unit_spelling_a_builtin() {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("seconds".to_string()),
+    });
+    module.set_root(Some(quantity));
+    let error = encode(&module).expect_err("a named unit spelling a built-in must not encode");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("named unit spells a built-in unit name"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn every_builtin_name_is_refused_at_encode_and_near_misses_pass() {
+    for disc in 0..=active_infinity::unit::UNIT_MAX_BUILTIN {
+        let unit = UnitTag::from_discriminant(disc).expect("builtin in range");
+        let mut module = InfinityModule::new();
+        let number = module.push(Inode::Int(1));
+        let quantity = module.push(Inode::Quantity {
+            value: number,
+            unit: UnitTag::Named(unit.name().to_string()),
+        });
+        module.set_root(Some(quantity));
+        let error = encode(&module).expect_err("every built-in spelling must be refused");
+        assert_eq!(error.code(), "infinity/encode", "for {}", unit.name());
+    }
+    for name in [
+        "Seconds",
+        "SECONDS",
+        "second",
+        "seconds ",
+        "per_second",
+        "widgets",
+    ] {
+        let mut module = InfinityModule::new();
+        let number = module.push(Inode::Int(1));
+        let quantity = module.push(Inode::Quantity {
+            value: number,
+            unit: UnitTag::Named(name.to_string()),
+        });
+        module.set_root(Some(quantity));
+        let bytes = encode(&module).expect("a near-miss name must encode");
+        let decoded = decode(&bytes).expect("a near-miss name must round-trip");
+        assert_eq!(decoded, module);
+    }
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn json_projection_refuses_a_named_unit_spelling_a_builtin() {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("seconds".to_string()),
+    });
+    module.set_root(Some(quantity));
+    let error = active_infinity::interop::to_redacted_json(&module)
+        .expect_err("a stored colliding unit must not project");
+    assert_eq!(error.code(), "infinity/encode");
+}
+
+#[test]
+fn protobuf_projection_refuses_a_named_unit_spelling_a_builtin() {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("seconds".to_string()),
+    });
+    module.set_root(Some(quantity));
+    let error = active_infinity::to_protobuf(&module)
+        .expect_err("a stored colliding unit must not project");
+    assert_eq!(error.code(), "infinity/encode");
+}

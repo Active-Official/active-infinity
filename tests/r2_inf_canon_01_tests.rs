@@ -497,13 +497,17 @@ fn p6e_non_tied_secret_subject_keeps_its_primary_key_bytes() {
     let image = assert_fixed_point(&module, "p6e");
     let hash = content_hash_hex(&image).unwrap();
     // Golden pin: captured from the post-fix run
-    // (f2-r2infcanon01-rework2-newtests.log). A single annotated subject
-    // never enters the tie-break, so its primary-key bytes -- and hence
-    // this hash -- must not move; any change needs a dialect decision
-    // (review finding #2).
+    // (f2-r2infcanon01-rework2-newtests.log), re-pinned at the dialect-2
+    // bump (R2-INF-CANON-01 dialect bump, Option A + Option (a)). A single
+    // annotated subject never enters the tie-break, so its primary-key
+    // bytes must not move -- and they did not: rewriting the post-bump
+    // image's header (minor 2 -> 1, dialect 2 -> 1.1) and re-hashing
+    // reproduces the old golden exactly, so the only change is the
+    // dialect-dependent header. Any further change still needs a dialect
+    // decision (review finding #2).
     assert_eq!(
         hash,
-        "b826e4a8e7d800d73e1eb748061417ccbeea5303d68b7fdeb849e38359876683",
+        "665a104725d0651186543ef55095d09085c1cc39781c5909491d3dc97dc0f297",
         "R2-INF-CANON-01 re-review #6(e): a non-tied secret-bearing annotated module changed its primary-key bytes"
     );
 }

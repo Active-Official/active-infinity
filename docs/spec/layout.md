@@ -1,4 +1,4 @@
-# Active Infinity wire layout (`AINF`, format 1.1)
+# Active Infinity wire layout (`AINF`, format 1.2)
 
 **Status:** normative. This document is the contract: an implementation that
 disagrees with it is wrong, and the repository's `tests/doc_gate.rs` fails the
@@ -11,7 +11,7 @@ children, never stored independently, so a module cannot carry a graph that
 disagrees with its nodes.
 
 - The magic is `AINF`.
-- The format version is 1, with the minor number currently 1.
+- The format version is 1, with the minor number currently 2.
 - The fixed header size is 224 bytes.
 - The content hash is Blake3-256 over the whole canonical image with the hash
   field zeroed.
@@ -27,7 +27,7 @@ disagrees with its nodes.
 |-------:|-----:|-------|
 | 0 | 4 | magic `41 49 4E 46` (`AINF`) |
 | 4 | 2 | format major version (`1`) |
-| 6 | 2 | format minor version (`1`) |
+| 6 | 2 | format minor version (`2`) |
 | 8 | 2 | header flags |
 | 10 | 2 | header size (`224`) |
 | 12 | 4 | reserved (zero) |
@@ -67,33 +67,41 @@ canonical-form)`.
 
 The preimage is byte-exact and independent of host endianness or language:
 `major` is 2-byte little-endian, `dialect-version` is 8-byte little-endian
-(currently 1), `unit-table-limit` is 4-byte little-endian
+(currently 2), `unit-table-limit` is 4-byte little-endian
 (`max(UNIT_MAX_BUILTIN)`, currently 66), and the three fragments are ASCII
 with no terminator:
 
 ```text
 node-kinds:0..=24
 aux-tags:0,1,2,3,4,10,11,12,20,21,22,23,24,25,26,30,31
-canonical:1;roots-content-order;bindings-by-name;ties-framed-render+redacted-annotation-multiset+secret-digests;signature-parts-length-prefixed;enum-members-sorted
+canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted
 ```
 
 The tag list is in ascending order, comma-separated, with no spaces. The
 constants that produce it (`NODE_KIND_MAX`, `AUX_TAGS`, `DIALECT_KINDS_TEXT`,
 `DIALECT_AUX_TAGS_TEXT`, `DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the
-golden value `0x23f9_4360_a471_a63e` are pinned
+golden value `0xe4a4_7eb6_8ae8_5acb` are pinned
 by `tests/marathon_layout_tests.rs`, which fails if a tag or kind is added
 without updating the preimage. The canonical-form fragment names the rules
 the dialect covers; changing any of them moves the dialect version (see §10).
+The previous golden, `0x23f9_4360_a471_a63e`, is the legacy 1.1 dialect
+(`DIALECT_HASH_GOLDEN_1_1`); the legacy 1.0 dialect is
+`0x7782_d0ea_5e28_b75d` (`DIALECT_HASH_GOLDEN_1_0`, whose preimage baked the
+minor in).
 
 The wire minor is deliberately NOT part of the preimage: a minor bump must
-not re-address stored images. A reader accepts the current dialect and the
-legacy format-1.0 dialect `0x7782_d0ea_5e28_b75d` (whose preimage baked the
-minor in), and refuses any other dialect with `infinity/dialect` before
-parsing any record. A 1.0 image is structurally valid but not canonical
-under 1.1: it migrates by re-encoding, which writes the 1.1 header and a new
-content hash. The dialect changes only when the meaning of an existing id
-changes, which the versioning rules forbid (§10), or when a canonical-form
-rule changes, which moves the dialect version instead.
+not re-address stored images. A reader accepts the current dialect, the
+legacy 1.1 dialect, and the legacy 1.0 dialect, and refuses any other
+dialect with `infinity/dialect` before parsing any record. A 1.0 or 1.1
+image is structurally valid but not canonical under 1.2: it migrates by
+re-encoding, which writes the 1.2 header and a new content hash — except
+two classes that have no migration path and must be rebuilt from source:
+interleaved annotation chains over 128 edges (refused by both decode modes
+with `infinity/limit`, kind `annotation depth`) and images with a named
+unit that spells a built-in name (refused as `infinity/unit-ref`, §4.7).
+The dialect changes only when the meaning of an existing id changes, which
+the versioning rules forbid (§10), or when a canonical-form rule changes,
+which moves the dialect version instead.
 
 ### 1.3 Content hash
 
@@ -371,8 +379,12 @@ through unchanged.
 
 Discriminants `0..=66` are built-in (§5.2) and their `name` field is `0`.
 Discriminant `0xFFFF` is a named unit and `name` must point at a non-empty
-string. Any other discriminant is `infinity/unknown-unit`. Records are strictly
-increasing by `(discriminant, name)`.
+string. A named unit whose name equals a built-in name (§5.2) is
+`infinity/unit-ref`; the built-in spelling is reserved. The encoder refuses
+such a module, so no new image can carry the collision — but a stored 1.0 or
+1.1 image that carries one is refused by the validator and has no migration
+path (see §1.2). Any other discriminant is `infinity/unknown-unit`. Records
+are strictly increasing by `(discriminant, name)`.
 
 ### 4.8 Aux
 
@@ -695,7 +707,7 @@ messages. Every code below is part of the contract.
 | `infinity/node` | node record violates its kind contract |
 | `infinity/utf8` | invalid UTF-8 in the string heap |
 | `infinity/unknown-unit` | unit discriminant not implemented |
-| `infinity/unit-ref` | dangling unit reference |
+| `infinity/unit-ref` | dangling unit reference, or a named unit whose name equals a built-in name (§4.7) |
 | `infinity/type` | malformed type record |
 | `infinity/edge` | invalid, unsorted or forged edge table |
 | `infinity/annotation` | malformed annotation record |
@@ -788,8 +800,8 @@ this is an encoder-side error rather than a wire error.
   bumps `FORMAT_MINOR` with it and is never shipped in a patch release: the
   2.4.0/2.4.1/2.4.2 same-day re-addressing (INF-03) is the failure this rule
   exists to prevent.
-- A reader accepts the current dialect and the legacy 1.0 dialect; the legacy
-  acceptance is removed only at a future major version.
+- A reader accepts the current dialect and the legacy 1.1 and 1.0 dialects;
+  the legacy acceptance is removed only at a future major version.
 
 ---
 

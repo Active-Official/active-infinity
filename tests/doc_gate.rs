@@ -645,6 +645,14 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         flat.contains("images with a named unit that spells a built-in name"),
         "layout spec must name the named-builtin-unit no-migration class"
     );
+    assert!(
+        flat.contains("annotation `Constraint { expr }` closes a cycle with the content graph"),
+        "layout spec must name the combined content-and-annotation cycle no-migration class"
+    );
+    assert!(
+        flat.contains("edit the annotation and rebuild"),
+        "layout spec must give the edit-the-annotation guidance for the cycle class"
+    );
 }
 
 #[test]
@@ -670,9 +678,22 @@ fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
         flat.contains("AINF 1.1 is the latest released wire version"),
         "compatibility must name the latest released wire version, not 1.0"
     );
+    assert!(
+        flat.contains(
+            "an annotation `Constraint { expr }` that closes a cycle with the content graph"
+        ),
+        "compatibility must name the combined content-and-annotation cycle no-migration class"
+    );
+    assert!(
+        flat.contains("edit the annotation and rebuild"),
+        "compatibility must give the edit-the-annotation guidance for the cycle class"
+    );
     let runbook =
         fs::read_to_string(repo_path("docs/release-runbook.md")).expect("release runbook");
-    let flat = runbook.replace('\n', " ");
+    // The runbook is CRLF: strip the carriage returns first, or a pinned
+    // phrase spanning a line break would carry a stray '\r' and never
+    // match after flattening (found by the F2 cycle-phrase gate).
+    let flat = runbook.replace("\r\n", " ").replace('\n', " ");
     assert!(
         flat.contains("Store migration across a dialect bump"),
         "the release runbook must carry the store-migration section"
@@ -684,6 +705,14 @@ fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
     assert!(
         flat.contains("The CLI has no migrate command"),
         "the runbook must not imply a migrate command exists"
+    );
+    assert!(
+        flat.contains("annotation `Constraint { expr }` closes a cycle with the content graph"),
+        "the runbook must name the combined content-and-annotation cycle no-migration class"
+    );
+    assert!(
+        flat.contains("Edit the annotation and rebuild"),
+        "the runbook must give the edit-the-annotation guidance for the cycle class"
     );
 }
 

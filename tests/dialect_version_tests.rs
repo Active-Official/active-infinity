@@ -34,9 +34,11 @@
 //! wire and encode boundaries. The 1.1 dialect
 //! (`0x23f9_4360_a471_a63e`, the old golden) stays accepted, so stored 1.1
 //! images migrate the same way — lenient decode → `encode` → store the 1.2
-//! image — except the two classes with no migration path: interleaved
-//! annotation chains over 128 edges (refused by both decode modes) and
-//! images with a named unit spelling a built-in (`infinity/unit-ref`).
+//! image — except the three classes with no migration path: interleaved
+//! annotation chains over 128 edges (refused by both decode modes),
+//! images with a named unit spelling a built-in (`infinity/unit-ref`),
+//! and images whose annotation `Constraint { expr }` closes a cycle with
+//! the content graph (refused by both decode modes with `infinity/cycle`).
 //!
 //! The 1.0 fixture is `tests/fixtures/dialect-1_0.ainf`: a 440-byte image
 //! produced by the pre-fix encoder (format 1.0, dialect
@@ -53,6 +55,16 @@
 //! secret-swapped tables with the same `Intent("same-rule")` annotation).
 //! Its dialect-2 migration output is checked in as
 //! `tests/fixtures/dialect-2-tied-secret.ainf`.
+//!
+//! The 1.0 cycle fixture is `tests/fixtures/dialect-1_0-annotation-cycle.ainf`:
+//! a 400-byte image produced by the released 2.4.2 encoder (format 1.0,
+//! dialect `0x7782_d0ea_5e28_b75d`, content hash
+//! `beb04060ca2a2579719a6593dce19addd035f6687a201aca5e5985c539cc4449`),
+//! the cycle module `S = Table{x:1}`, `T = Ref(S)`, root `T`,
+//! `annotate(S, Constraint{expr:T})`: the annotation edge `S -> T` closes
+//! a cycle with the content edge `T -> S`. It has no migration path —
+//! both decode modes refuse it with `infinity/cycle`, and the current
+//! encoder refuses the same source — so it must be edited, not rebuilt.
 
 use active_infinity::layout::{
     is_accepted_dialect, Header, DIALECT_CANONICAL_TEXT, DIALECT_HASH_GOLDEN,
@@ -61,8 +73,8 @@ use active_infinity::layout::{
 };
 use active_infinity::stream::{encode_stream, FrameKind, StreamDecoder};
 use active_infinity::{
-    decode_with, encode, hash_image, validate, validate_canonical, validate_with, DecodeOpts,
-    InfinityModule, Inode, UnitTag,
+    decode_with, encode, hash_image, validate, validate_canonical, validate_with, AnnotationKind,
+    DecodeOpts, InfinityModule, Inode, UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -508,4 +520,73 @@ fn the_dialect_2_preimage_unit_names_text_is_pinned_verbatim() {
         "units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel",
         "the dialect preimage's unit-names fragment is a frozen descriptor: any change is a dialect bump, never a silent edit"
     );
+}
+
+/// The 1.0 cycle fixture, produced by the released 2.4.2 encoder.
+const LEGACY_1_0_CYCLE_FIXTURE: &[u8] =
+    include_bytes!("fixtures/dialect-1_0-annotation-cycle.ainf");
+
+/// The F2 cycle module: S = Table{x:1}, T = Ref(S), root T,
+/// annotate(S, Constraint{expr:T}).
+fn annotation_cycle_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let x = module.push(Inode::Int(1));
+    let s = module.push(Inode::Table {
+        fields: vec![("x".into(), x)],
+    });
+    let t = module.push(Inode::Ref(s));
+    module.set_root(Some(t));
+    module.annotate(
+        s,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: t,
+        },
+    );
+    module
+}
+
+#[test]
+fn a_format_1_0_image_with_a_combined_content_and_annotation_cycle_is_refused() {
+    // R2-INF-CANON-01 dialect-bump follow-up 2 F2 (MEDIUM): a released
+    // 2.4.2 encoder could produce a canonical 1.0 image whose annotation
+    // `Constraint { expr }` closes a cycle with the content graph. Both
+    // decode modes refuse it with `infinity/cycle` — the cycle check runs
+    // before any migration can start — and the current encoder refuses the
+    // same source, so the image must be EDITED (remove or re-point the
+    // annotation), not rebuilt from source.
+    let header = Header::parse(LEGACY_1_0_CYCLE_FIXTURE).expect("the 1.0 header parses");
+    assert_eq!(
+        (header.major, header.minor),
+        (1, 0),
+        "the fixture is format 1.0"
+    );
+    assert_eq!(
+        header.dialect_hash, DIALECT_HASH_GOLDEN_1_0,
+        "the fixture carries the legacy 1.0 dialect"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(LEGACY_1_0_CYCLE_FIXTURE).expect("hash the fixture")
+        ),
+        "beb04060ca2a2579719a6593dce19addd035f6687a201aca5e5985c539cc4449",
+        "the fixture bytes hash to the pinned 2.4.2 content hash"
+    );
+    let error = validate_with(LEGACY_1_0_CYCLE_FIXTURE, lenient())
+        .expect_err("lenient validation must refuse the cyclic 1.0 image");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    let error = validate(LEGACY_1_0_CYCLE_FIXTURE)
+        .expect_err("plain validation must refuse the cyclic 1.0 image");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    let error = decode_with(LEGACY_1_0_CYCLE_FIXTURE, lenient())
+        .expect_err("lenient decode must refuse the cyclic 1.0 image");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    let error = decode_with(LEGACY_1_0_CYCLE_FIXTURE, DecodeOpts::default())
+        .expect_err("default decode must refuse the cyclic 1.0 image");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    // And the current encoder refuses the same source, so no re-encode
+    // migration exists: the annotation must be edited, not rebuilt.
+    let error = encode(&annotation_cycle_module())
+        .expect_err("the current encoder must refuse the cyclic source");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
 }

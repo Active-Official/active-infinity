@@ -373,6 +373,19 @@ impl UnitTag {
             .filter_map(UnitTag::from_discriminant)
             .any(|unit| unit.name() == name)
     }
+
+    /// True when a `Named` unit carrying this name can never be encoded:
+    /// the empty name and every built-in spelling are both refused at the
+    /// wire and encode boundaries (INF-UNIT-03 §4.7). Redaction can
+    /// synthesise either shape — deleting a secret out of `Named("EE")`
+    /// leaves `""`, deleting one out of `Named("seconds*")` leaves
+    /// `Seconds` — so both the projections (`build_projected`) and
+    /// `Redactor::redact` refuse a redacted name this predicate flags
+    /// (R2-INF-CANON-01 dialect-bump follow-up F1, follow-up 2 F1 for the
+    /// empty name).
+    pub fn is_unencodable_named_unit(name: &str) -> bool {
+        name.is_empty() || Self::is_builtin_name(name)
+    }
 }
 
 impl fmt::Display for UnitTag {

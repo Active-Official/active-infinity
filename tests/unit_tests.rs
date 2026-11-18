@@ -1202,3 +1202,112 @@ fn redaction_synthesised_builtin_module() -> InfinityModule {
     module.set_root(Some(root));
     module
 }
+
+// R2-INF-CANON-01 dialect-bump follow-up 2 F1 (MEDIUM): the round-1 guard
+// refused only a redaction-synthesised built-in spelling. A name made
+// only of copies of the secret redacts to the empty string — `Named("EE")`
+// + `Secret("E")` — which `is_builtin_name("")` does not catch, so
+// `redact_module` returned `Ok` with a module `encode` refuses ("named
+// unit has an empty name") and both projections emitted `{"unit":""}`.
+// The `seconds*` + `*` case (built-in synthesis) already has three-path
+// coverage above; these tests pin the empty synthesis.
+#[cfg(feature = "json")]
+#[test]
+fn json_projection_refuses_a_redaction_synthesised_empty_unit() {
+    let module = redaction_synthesised_empty_unit_module();
+    // The input is a valid canonical image first: the refusal is the
+    // projection's, not the encoder's.
+    let image = encode(&module).expect("a valid stored unit plus secret encodes");
+    validate(&image).expect("the stored image validates");
+    let error = active_infinity::interop::to_redacted_json(&module)
+        .expect_err("a redaction that would synthesise an empty unit name must not project");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is empty"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn protobuf_projection_refuses_a_redaction_synthesised_empty_unit() {
+    let module = redaction_synthesised_empty_unit_module();
+    let error = active_infinity::to_protobuf(&module)
+        .expect_err("a redaction that would synthesise an empty unit name must not project");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is empty"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn redact_module_refuses_a_redaction_synthesised_empty_unit() {
+    let module = redaction_synthesised_empty_unit_module();
+    let error = active_infinity::interop::redact_module(&module)
+        .expect_err("redaction must not return a module encode then refuses");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is empty"),
+        "unexpected message: {error}"
+    );
+}
+
+// R2-INF-CANON-01 dialect-bump follow-up 2 F1 (MEDIUM): marker-clean
+// control — `Named("EEx")` + `Secret("E")` redacts to the non-empty,
+// non-built-in `"x"`, so all three paths must still project.
+#[cfg(feature = "json")]
+#[test]
+fn json_projection_keeps_a_redacted_nonempty_named_unit() {
+    let module = redaction_kept_named_unit_module();
+    let image = encode(&module).expect("a valid stored unit plus secret encodes");
+    validate(&image).expect("the stored image validates");
+    assert_eq!(
+        active_infinity::interop::to_redacted_json(&module)
+            .expect("a redaction that leaves a usable unit name must project"),
+        r#"{"quantity":{"value":1,"unit":"x"},"secret":""}"#
+    );
+    active_infinity::to_protobuf(&module)
+        .expect("a redaction that leaves a usable unit name must project");
+    let redacted = active_infinity::interop::redact_module(&module)
+        .expect("redaction that leaves a usable unit name must succeed");
+    encode(&redacted).expect("the redacted module must encode");
+}
+
+// The follow-up-2 F1 module: a valid stored `Named("EE")` quantity plus a
+// `Secret("E")` in the same table. `"E"` is a substring of the marker, so
+// the hiding placeholder is the empty string and redaction deletes both
+// copies, synthesising the empty name.
+fn redaction_synthesised_empty_unit_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("EE".to_string()),
+    });
+    let secret = module.push(Inode::Secret(SecretBytes::from("E")));
+    let root = module.push(Inode::Table {
+        fields: vec![("quantity".into(), quantity), ("secret".into(), secret)],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+// The marker-clean control module: `Named("EEx")` + `Secret("E")`
+// redacts to `"x"` — non-empty and not a built-in — so it projects.
+// Same cfg as its only caller: without `json` the control test is
+// compiled out and this helper would be dead code.
+#[cfg(feature = "json")]
+fn redaction_kept_named_unit_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("EEx".to_string()),
+    });
+    let secret = module.push(Inode::Secret(SecretBytes::from("E")));
+    let root = module.push(Inode::Table {
+        fields: vec![("quantity".into(), quantity), ("secret".into(), secret)],
+    });
+    module.set_root(Some(root));
+    module
+}

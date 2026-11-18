@@ -99,10 +99,14 @@ legacy 1.1 dialect, and the legacy 1.0 dialect, and refuses any other
 dialect with `infinity/dialect` before parsing any record. A 1.0 or 1.1
 image is structurally valid but not canonical under 1.2: it migrates by
 re-encoding, which writes the 1.2 header and a new content hash — except
-two classes that have no migration path and must be rebuilt from source:
-interleaved annotation chains over 128 edges (refused by both decode modes
-with `infinity/limit`, kind `annotation depth`) and images with a named
-unit that spells a built-in name (refused as `infinity/unit-ref`, §4.7).
+three classes that have no migration path: interleaved annotation chains
+over 128 edges (refused by both decode modes with `infinity/limit`, kind
+`annotation depth`), images with a named unit that spells a built-in name
+(refused as `infinity/unit-ref`, §4.7), and images whose annotation
+`Constraint { expr }` closes a cycle with the content graph (refused by
+both decode modes with `infinity/cycle`). The first two classes must be
+rebuilt from source; for the cycle class, edit the annotation and rebuild,
+because the new encoder refuses the same source.
 The dialect changes only when the meaning of an existing id changes, which
 the versioning rules forbid (§10), or when a canonical-form rule changes,
 which moves the dialect version instead.

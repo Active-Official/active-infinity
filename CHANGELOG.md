@@ -16,11 +16,15 @@
   1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
   structurally valid but not canonical under 1.2: migrate by decoding
   leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
-  storing the 1.2 image, which has a new content hash — except two classes
-  that have no migration path and must be rebuilt from source: interleaved
-  annotation chains over 128 edges (refused by both decode modes with
-  `infinity/limit`, kind `annotation depth`) and images with a named unit
-  that spells a built-in name (refused as `infinity/unit-ref`, see below).
+  storing the 1.2 image, which has a new content hash — except three classes
+  that have no migration path: interleaved annotation chains over 128
+  edges (refused by both decode modes with `infinity/limit`, kind
+  `annotation depth`), images with a named unit that spells a built-in
+  name (refused as `infinity/unit-ref`, see below), and images whose
+  annotation `Constraint { expr }` closes a cycle with the content graph
+  (refused by both decode modes with `infinity/cycle`). The first two
+  classes must be rebuilt from source; for the cycle class, edit the
+  annotation and rebuild, because the new encoder refuses the same source.
   A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
   the signature covers the 1.1 bytes, so re-encoding invalidates it --
   re-sign the 1.2 image instead. The 1.2 preimage also commits to the

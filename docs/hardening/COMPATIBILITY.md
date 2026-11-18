@@ -35,13 +35,18 @@ header-only); the vectors are not a frozen suite. `tests/vectors/invalid`
 holds one image per declared failure code, so a change that silently accepts
 a previously rejected class fails the suite.
 
-Legacy coverage is the two fixtures `tests/fixtures/dialect-1_0.ainf` and
-`tests/fixtures/dialect-1_1.ainf` plus the migration tests in
-`tests/dialect_version_tests.rs`: a stored 1.0 or 1.1 image still validates
-structurally under the lenient options and migrates to the current form by
-lenient decode → `encode` → store. Older corpus bytes live in git history
-(`git show <pre-bump commit>:tests/vectors/...`); there is no frozen `v1`
-suite and the vectors were never moved to one.
+Legacy coverage is the three fixtures `tests/fixtures/dialect-1_0.ainf`,
+`tests/fixtures/dialect-1_1.ainf` and
+`tests/fixtures/dialect-1_0-annotation-cycle.ainf` plus the migration tests
+in `tests/dialect_version_tests.rs`: a stored 1.0 or 1.1 image still
+validates structurally under the lenient options and migrates to the
+current form by lenient decode → `encode` → store — except the three
+classes with no migration path (see `docs/spec/layout.md` §1.2):
+interleaved annotation chains over 128 edges, a named unit spelling a
+built-in name, and an annotation `Constraint { expr }` that closes a cycle
+with the content graph. Older corpus bytes live in git history (`git show
+<pre-bump commit>:tests/vectors/...`); there is no frozen `v1` suite and
+the vectors were never moved to one.
 
 AINF 1.1 is the latest released wire version (shipped in Active Infinity
 2.4.2); 1.2 is the current development format. A store holding an image
@@ -49,7 +54,11 @@ whose named unit spells a built-in is reported by `Store::get` as "absent
 or unreadable" — the store collapses validation faults into that single
 error — not as "invalid but present"; such an image has no migration path
 and must be rebuilt from source with the unit renamed (see the store
-migration section in `docs/release-runbook.md`).
+migration section in `docs/release-runbook.md`). A store holding an image
+whose annotation closes a cycle with the content graph is reported the
+same way; edit the annotation and rebuild from the edited source —
+remove or re-point the annotation that closes the cycle — since the new
+encoder refuses the same source.
 
 ## Active RPC (ARP1)
 

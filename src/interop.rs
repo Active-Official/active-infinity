@@ -1481,20 +1481,26 @@ impl Redactor {
                 // must not survive the redaction (pass 2, #1). The redaction
                 // must not land on a reserved built-in spelling either:
                 // deleting a secret out of `Named("seconds*")` would
-                // synthesise `Seconds`, and the redacted module would then
-                // fail `encode` — so refuse here, fail-closed (F1,
-                // INF-UNIT-03 §4.7). The check runs even when nothing was
-                // redacted: a module that already carries a reserved
-                // spelling must not redact into a module `encode` refuses.
+                // synthesise `Seconds`, and deleting one out of
+                // `Named("EE")` would synthesise the empty name — either
+                // way the redacted module would then fail `encode`, so
+                // refuse here, fail-closed (F1, INF-UNIT-03 §4.7;
+                // follow-up 2 F1 for the empty name). The check runs even
+                // when nothing was redacted: a module that already carries
+                // a reserved spelling must not redact into a module `encode`
+                // refuses.
                 Inode::Quantity {
                     value,
                     unit: UnitTag::Named(name),
                 } => {
                     let redacted = redact_within(name, &self.secrets, &mut budget)?;
-                    if UnitTag::is_builtin_name(&redacted) {
-                        return Err(Error::Encode(
-                            "redacted unit name is a reserved built-in spelling",
-                        ));
+                    if UnitTag::is_unencodable_named_unit(&redacted) {
+                        let message = if redacted.is_empty() {
+                            "redacted unit name is empty"
+                        } else {
+                            "redacted unit name is a reserved built-in spelling"
+                        };
+                        return Err(Error::Encode(message));
                     }
                     (redacted != *name).then(|| Inode::Quantity {
                         value: *value,
@@ -2205,18 +2211,23 @@ fn build_projected<'m>(
                 // A built-in unit is never redacted: the module stored no
                 // text for it, so redacting its name would invent a
                 // custom-looking unit (F2). A Named unit redacts like any
-                // label — except onto a reserved built-in spelling: deleting
-                // a secret out of `Named("seconds*")` would synthesise
-                // `Seconds`, so the projection refuses instead (F1,
-                // INF-UNIT-03 §4.7).
+                // label — except onto a reserved built-in spelling or the
+                // empty name: deleting a secret out of `Named("seconds*")`
+                // would synthesise `Seconds`, and deleting one out of
+                // `Named("EE")` would synthesise `""`, so the projection
+                // refuses instead (F1, INF-UNIT-03 §4.7; follow-up 2 F1
+                // for the empty name).
                 let unit = if unit.is_builtin() {
                     unit.name().to_string()
                 } else {
                     let redacted = redact_within(unit.name(), secrets, redaction)?;
-                    if UnitTag::is_builtin_name(&redacted) {
-                        return Err(Error::Encode(
-                            "redacted unit name is a reserved built-in spelling",
-                        ));
+                    if UnitTag::is_unencodable_named_unit(&redacted) {
+                        let message = if redacted.is_empty() {
+                            "redacted unit name is empty"
+                        } else {
+                            "redacted unit name is a reserved built-in spelling"
+                        };
+                        return Err(Error::Encode(message));
                     }
                     redacted
                 };

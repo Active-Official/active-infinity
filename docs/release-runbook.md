@@ -92,6 +92,13 @@ validator refuses them (`infinity/unit-ref`), and the store reports them
 as "absent or unreadable". Rebuild those from source with the unit renamed,
 and re-sign the object if it is enveloped, instead of exporting them.
 
+Images whose annotation `Constraint { expr }` closes a cycle with the
+content graph likewise have no migration path: the new validator refuses
+them (`infinity/cycle`), and the store reports them as "absent or
+unreadable". Edit the annotation and rebuild from the edited source —
+remove or re-point the annotation that closes the cycle — instead of
+exporting them.
+
 ## Rollback
 
 - A published version cannot be replaced: `cargo yank --version X.Y.Z` stops new

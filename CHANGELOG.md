@@ -12,7 +12,7 @@
   digest plus the sharing-structure digest, with no path carrying more than
   128 annotation edges. Two tied-secret modules that encoded differently
   before this bump now share one content hash. The 1.2 dialect is
-  `0xe4a4_7eb6_8ae8_5acb`; the 1.1 dialect (`0x23f9_4360_a471_a63e`) and the
+  `0xd88b_ecc2_cd76_e657`; the 1.1 dialect (`0x23f9_4360_a471_a63e`) and the
   1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
   structurally valid but not canonical under 1.2: migrate by decoding
   leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
@@ -23,7 +23,11 @@
   that spells a built-in name (refused as `infinity/unit-ref`, see below).
   A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
   the signature covers the 1.1 bytes, so re-encoding invalidates it --
-  re-sign the 1.2 image instead.
+  re-sign the 1.2 image instead. The 1.2 preimage also commits to the
+  built-in unit-name table (`DIALECT_UNIT_NAMES_TEXT`, §5.2 of the layout
+  spec), so renaming a built-in spelling changes the dialect instead of
+  shipping silently; the follow-up re-pin moved the golden from
+  `0xe4a4_7eb6_8ae8_5acb` to `0xd88b_ecc2_cd76_e657`.
 
 - **A named unit that spells a built-in name is refused (INF-UNIT-03 §4.7).**
   `Named("seconds")` and the built-in `Seconds` share a `name()` spelling,

@@ -28,12 +28,28 @@ A reader refuses a different dialect before parsing a record (`infinity/dialect`
 ## Old images
 
 The conformance suite is the regression contract. `tests/vectors/valid` holds
-images that must validate and re-encode identically on every patch and minor
-release. `tests/vectors/invalid` holds one image per declared failure code, so a
-change that silently accepts a previously rejected class fails the suite.
+images that must validate and re-encode identically on every patch release.
+On a minor release that bumps the dialect, the valid vectors are regenerated
+in place (the header is re-addressed and the content hash re-pinned, proven
+header-only); the vectors are not a frozen suite. `tests/vectors/invalid`
+holds one image per declared failure code, so a change that silently accepts
+a previously rejected class fails the suite.
 
-AINF 1.0 is the only released wire version. When a 1.1 layout lands, the 1.0
-vectors move to a frozen `v1` suite and remain in CI; they are never edited.
+Legacy coverage is the two fixtures `tests/fixtures/dialect-1_0.ainf` and
+`tests/fixtures/dialect-1_1.ainf` plus the migration tests in
+`tests/dialect_version_tests.rs`: a stored 1.0 or 1.1 image still validates
+structurally under the lenient options and migrates to the current form by
+lenient decode → `encode` → store. Older corpus bytes live in git history
+(`git show <pre-bump commit>:tests/vectors/...`); there is no frozen `v1`
+suite and the vectors were never moved to one.
+
+AINF 1.1 is the latest released wire version (shipped in Active Infinity
+2.4.2); 1.2 is the current development format. A store holding an image
+whose named unit spells a built-in is reported by `Store::get` as "absent
+or unreadable" — the store collapses validation faults into that single
+error — not as "invalid but present"; such an image has no migration path
+and must be rebuilt from source with the unit renamed (see the store
+migration section in `docs/release-runbook.md`).
 
 ## Active RPC (ARP1)
 

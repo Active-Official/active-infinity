@@ -61,6 +61,37 @@ Signing, attestation and the Sigstore spike: `docs/release-attestation.md`.
 6. **Record.** Append the version, the two remote SHAs and the date to
    `STATUS.md`.
 
+## Store migration across a dialect bump
+
+A dialect bump re-addresses every stored image: the old bytes are not
+canonical under the new dialect, and a store holding them cannot migrate
+them on its own — `Store::get` proves canonical form, so after the upgrade
+it reports a stored 1.1 image as "absent or unreadable", and `Store::put`
+refuses the old bytes for the same reason. Export before upgrading:
+
+1. List the objects: each is a `<hex>.ainf` file in the store root
+   (default `.active-store`).
+2. Export every object with the OLD binary, before upgrading:
+   ```text
+   active-infinity-cli store get <hash> --output <path>
+   ```
+   (`<hash>` is the file name without `.ainf`.) Exporting with the old
+   binary works because the old bytes are canonical under the old dialect.
+3. Upgrade the binary, then re-encode each exported image and store it:
+   ```text
+   active-infinity-cli store put <image.ainf>
+   ```
+   Re-encoding is the library migration path — lenient decode
+   (`DecodeOpts { verify_canonical: false, ..Default::default() }`) then
+   `encode` — or, where the source text exists, `encode <source.active>
+   --output <image.ainf>` from source. The CLI has no migrate command;
+   do not `store put` the exported old bytes, the new binary refuses them.
+
+Images whose named unit spells a built-in have no migration path: the new
+validator refuses them (`infinity/unit-ref`), and the store reports them
+as "absent or unreadable". Rebuild those from source with the unit renamed,
+and re-sign the object if it is enveloped, instead of exporting them.
+
 ## Rollback
 
 - A published version cannot be replaced: `cargo yank --version X.Y.Z` stops new

@@ -513,7 +513,11 @@ mod bridge {
     /// Blob identity has no `active-core` 1.4.0 representation, and a secret has
     /// no structural form on the other side: a module that carries a blob or a
     /// secret node is refused with a stable error rather than silently dropping
-    /// the fingerprint or exporting the plaintext.
+    /// the fingerprint or exporting the plaintext. A module that fails
+    /// structural validation is refused with the validation error before any
+    /// node lowers — including a named unit that spells a built-in name,
+    /// which would otherwise lower to `CoreUnit::Custom` with the built-in
+    /// spelling (INF-UNIT-03 §4.7).
     ///
     /// Loss table: the bridge is lossy beyond those refusals -- provenance
     /// and extensions are dropped entirely, annotation spans are zeroed and
@@ -522,6 +526,13 @@ mod bridge {
     /// (INF-INTEROP-06); this function points there instead of repeating
     /// it.
     pub fn to_active_core(module: &InfinityModule) -> Result<CoreModule> {
+        // A hand-built module is arbitrary input: validate its structure
+        // first, exactly as `project_root` does — otherwise a named unit
+        // spelling a built-in (`Named("seconds")`) would lower to
+        // `CoreUnit::Custom("seconds")` with no tripwire (F1, INF-UNIT-03
+        // §4.7). The same call also refuses every other structurally
+        // invalid module instead of lowering it silently.
+        module.validate_structure(u32::MAX as u64, crate::layout::Limits::default().max_depth)?;
         // `active-core` models a secret as a plain string. Lowering one would
         // hand the plaintext to every consumer of the bridge, so a
         // secret-bearing module stays in Infinity (ADR-0010).
@@ -1467,12 +1478,24 @@ impl Redactor {
                     (redacted != *text).then_some(Inode::Ident(redacted))
                 }
                 // A custom unit name is text: a unit that copies a secret
-                // must not survive the redaction (pass 2, #1).
+                // must not survive the redaction (pass 2, #1). The redaction
+                // must not land on a reserved built-in spelling either:
+                // deleting a secret out of `Named("seconds*")` would
+                // synthesise `Seconds`, and the redacted module would then
+                // fail `encode` — so refuse here, fail-closed (F1,
+                // INF-UNIT-03 §4.7). The check runs even when nothing was
+                // redacted: a module that already carries a reserved
+                // spelling must not redact into a module `encode` refuses.
                 Inode::Quantity {
                     value,
                     unit: UnitTag::Named(name),
                 } => {
                     let redacted = redact_within(name, &self.secrets, &mut budget)?;
+                    if UnitTag::is_builtin_name(&redacted) {
+                        return Err(Error::Encode(
+                            "redacted unit name is a reserved built-in spelling",
+                        ));
+                    }
                     (redacted != *name).then(|| Inode::Quantity {
                         value: *value,
                         unit: UnitTag::Named(redacted),
@@ -2179,7 +2202,24 @@ fn build_projected<'m>(
                     .expect("a Quantity frame is only pushed with a child projection in flight");
                 // The unit is redacted after the child, exactly as the
                 // recursive walk did (the child is the first field).
-                let unit = redact_within(unit.name(), secrets, redaction)?;
+                // A built-in unit is never redacted: the module stored no
+                // text for it, so redacting its name would invent a
+                // custom-looking unit (F2). A Named unit redacts like any
+                // label — except onto a reserved built-in spelling: deleting
+                // a secret out of `Named("seconds*")` would synthesise
+                // `Seconds`, so the projection refuses instead (F1,
+                // INF-UNIT-03 §4.7).
+                let unit = if unit.is_builtin() {
+                    unit.name().to_string()
+                } else {
+                    let redacted = redact_within(unit.name(), secrets, redaction)?;
+                    if UnitTag::is_builtin_name(&redacted) {
+                        return Err(Error::Encode(
+                            "redacted unit name is a reserved built-in spelling",
+                        ));
+                    }
+                    redacted
+                };
                 charge_projection_bytes(bytes, &unit)?;
                 pending = Some(Projected::Quantity(Box::new(value), unit));
             }
@@ -2314,7 +2354,7 @@ mod projection {
     /// | `Ref` | the referenced value, projected | the indirection itself: a reference has no data of its own |
     /// | `Interpolate` | flattened text, `${}` where an expression part stood | the part structure: which expression each `${}` stood for. An interpolation that resolves to a secret renders as the marker, whole string |
     /// | `Blob` | identity only: hash, size, media type, taint | the payload, always. A tainted blob's media type becomes the marker |
-    /// | `Quantity` | `{"value": v, "unit": "<name>"}` | nothing: a unit IS its name (`UnitTag::name`) |
+    /// | `Quantity` | `{"value": v, "unit": "<name>"}` | nothing for a built-in unit: its name is never redacted, so it projects verbatim. A `Named` unit redacts like any label — and a redaction that would land on a reserved built-in spelling is refused, not emitted (see Refusals) |
     /// | `Float`, non-finite | JSON: `{"$float": "NaN"}` / `"Infinity"` / `"-Infinity"` (INF-INTEROP-03); Protobuf: the real IEEE double | JSON: the class only -- NaN payload bits are lost (the canonical form already normalises every NaN to one quiet NaN). Protobuf: nothing |
     /// | Table / record | fields in canonical (sorted, redacted-name) order | the in-memory field order. Two names that redact to one key are refused, not merged |
     /// | `DurationMs` | `{"ms": n}` | nothing |
@@ -2363,7 +2403,14 @@ mod projection {
     /// extension payload contains a secret literal is refused by
     /// `to_protobuf`; a projection deeper than 4096 edges, past the
     /// 100 000-visit node budget, or with two names redacting to one key
-    /// is refused rather than truncated. A protobuf projection whose
+    /// is refused rather than truncated. A projection or redaction whose
+    /// unit name redacts onto a reserved built-in spelling is refused
+    /// rather than emitting the built-in spelling (INF-UNIT-03 §4.7; a
+    /// `Named` unit that copies a secret deletes the secret's occurrences,
+    /// so `Named("seconds*")` plus a `"*"` secret would otherwise project
+    /// as the built-in `Seconds`). A module whose named unit already spells
+    /// a built-in is refused by `to_active_core` at its structural gate,
+    /// and by the projections at `encode`. A protobuf projection whose
     /// encoder work exceeds 64 MiB (`MAX_PROTOBUF_WORK`) is refused too:
     /// the encoder copies each nested message into its parent, so the
     /// work grows with the square of the depth -- a single-field

@@ -290,18 +290,20 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     );
     println!("INF-11 200x16MiB image raw blake3 {}", hex32(&raw_digest));
     // Re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump,
-    // Option A + Option (a)): the image length is unchanged (16,786,352)
-    // and rewriting the post-bump header (minor 2 -> 1, dialect 2 -> 1.1)
-    // and re-hashing reproduces both old digests exactly, so only the
-    // dialect-dependent header moved.
+    // Option A + Option (a)) and again at the dialect-bump follow-up
+    // (F5: the preimage now commits to the built-in unit-name table,
+    // golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
+    // (16,786,352) and rewriting the follow-up image's dialect bytes back
+    // to the bump golden and re-hashing reproduces both bump digests
+    // exactly, so only the dialect-dependent header moved.
     assert_eq!(
         hex32(&content_digest),
-        "446d377d49a491a845d7e84b1089a59c193a80fae562203e37975775e1405d66",
+        "905bddba9cbdaa0fb511d4c65ef444e371dee6c908ef848263757a72353a6b8a",
         "200x16MiB canonical bytes moved — the fix is not allocation-only"
     );
     assert_eq!(
         hex32(&raw_digest),
-        "dd7ca57ac57019c48a07d32048bff31bbd9c73e6095d6bd42bca76061b385762",
+        "794e05018fcc7113fc13e2961b2a6ccd16b04925d16b160ced65d0d44a133646",
         "200x16MiB image bytes moved — the fix is not allocation-only"
     );
     assert!(
@@ -457,12 +459,14 @@ fn mixed_blobs_keep_their_canonical_bytes() {
     );
     // Golden pin, captured pre-fix (record §4): the fix must not move a
     // single canonical byte. Re-pinned at the dialect-2 bump (R2-INF-CANON-01
-    // dialect bump, Option A + Option (a)): the image length is unchanged
-    // (2808) and rewriting the post-bump header (minor 2 -> 1, dialect 2 ->
-    // 1.1) and re-hashing reproduces the old golden exactly, so only the
-    // dialect-dependent header moved.
+    // dialect bump, Option A + Option (a)) and again at the dialect-bump
+    // follow-up (F5: the preimage now commits to the built-in unit-name
+    // table, golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
+    // (2808) and rewriting the follow-up image's dialect bytes back to the
+    // bump golden and re-hashing reproduces the bump golden exactly, so
+    // only the dialect-dependent header moved.
     assert_eq!(
-        hash_hex, "8051c849316f9afa082e14d7142320941bd8c1135da2bbd0eeedd2f7f308d1a8",
+        hash_hex, "06d5e2c603c84c881ec3df4a876a31d11947449d40855438039c5fbd6f69b789",
         "mixed-blobs canonical bytes moved — the fix is not allocation-only"
     );
     // Five presence classes, five table entries: shared (x2 nodes),

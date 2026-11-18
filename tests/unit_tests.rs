@@ -1081,3 +1081,124 @@ fn protobuf_projection_refuses_a_named_unit_spelling_a_builtin() {
         .expect_err("a stored colliding unit must not project");
     assert_eq!(error.code(), "infinity/encode");
 }
+
+// R2-INF-CANON-01 dialect-bump follow-up F1 (HIGH): the reviewer's exact
+// case — a valid stored `Named("seconds*")` plus a secret that is a
+// substring of the marker (`"*"`), so the hiding placeholder is the empty
+// string and deletion synthesises the built-in `Seconds`. The JSON
+// projection must refuse instead of emitting `{"unit":"seconds"}`.
+#[cfg(feature = "json")]
+#[test]
+fn json_projection_refuses_a_redaction_synthesised_builtin_unit() {
+    let module = redaction_synthesised_builtin_module();
+    // The input is a valid canonical image first: the refusal is the
+    // projection's, not the encoder's.
+    let image = encode(&module).expect("a valid stored unit plus secret encodes");
+    validate(&image).expect("the stored image validates");
+    let error = active_infinity::interop::to_redacted_json(&module)
+        .expect_err("a redaction that would synthesise a built-in spelling must not project");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is a reserved built-in spelling"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn protobuf_projection_refuses_a_redaction_synthesised_builtin_unit() {
+    let module = redaction_synthesised_builtin_module();
+    let error = active_infinity::to_protobuf(&module)
+        .expect_err("a redaction that would synthesise a built-in spelling must not project");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is a reserved built-in spelling"),
+        "unexpected message: {error}"
+    );
+}
+
+#[test]
+fn redact_module_refuses_a_redaction_synthesised_builtin_unit() {
+    let module = redaction_synthesised_builtin_module();
+    let error = active_infinity::interop::redact_module(&module)
+        .expect_err("redaction must not return a module encode then refuses");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("redacted unit name is a reserved built-in spelling"),
+        "unexpected message: {error}"
+    );
+}
+
+// R2-INF-CANON-01 dialect-bump follow-up F1 (HIGH): the `active-core`
+// bridge had no unit gate — an already-invalid in-memory module with
+// `Named("seconds")` lowered to `CoreUnit::Custom("seconds")`.
+#[cfg(feature = "active-core")]
+#[test]
+fn active_core_bridge_refuses_a_named_unit_spelling_a_builtin() {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("seconds".to_string()),
+    });
+    module.set_root(Some(quantity));
+    let error = active_infinity::interop::to_active_core(&module)
+        .expect_err("a named unit spelling a built-in must not lower to the bridge");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("named unit spells a built-in unit name"),
+        "unexpected message: {error}"
+    );
+}
+
+// R2-INF-CANON-01 dialect-bump follow-up F2 (MEDIUM): a built-in unit
+// plus any secret that is a substring of its name (`"on"` in `"seconds"`)
+// projected as `"sec***SECRET***ds"`. The module stored no text for a
+// built-in, so the name projects verbatim.
+#[cfg(feature = "json")]
+#[test]
+fn json_projection_keeps_a_builtin_unit_name_verbatim() {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Seconds,
+    });
+    let secret = module.push(Inode::Secret(SecretBytes::from("on")));
+    let root = module.push(Inode::Table {
+        fields: vec![("quantity".into(), quantity), ("secret".into(), secret)],
+    });
+    module.set_root(Some(root));
+    assert_eq!(
+        active_infinity::interop::to_redacted_json(&module)
+            .expect("a built-in unit plus a secret substring must project"),
+        r#"{"quantity":{"value":1,"unit":"seconds"},"secret":"***SECRET***"}"#
+    );
+    let protobuf = active_infinity::to_protobuf(&module)
+        .expect("a built-in unit plus a secret substring must project");
+    assert!(
+        protobuf.windows(7).any(|w| w == b"seconds"),
+        "the protobuf projection must carry the built-in name verbatim"
+    );
+    assert!(
+        !protobuf.windows(19).any(|w| w == b"sec***SECRET***ds"),
+        "the protobuf projection must not mangle the built-in name"
+    );
+}
+
+// The F1 module: a valid stored `Named("seconds*")` quantity plus a
+// `Secret("*")` in the same table. `"*"` is a substring of the marker, so
+// the hiding placeholder is the empty string and redaction deletes.
+fn redaction_synthesised_builtin_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(1));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("seconds*".to_string()),
+    });
+    let secret = module.push(Inode::Secret(SecretBytes::from("*")));
+    let root = module.push(Inode::Table {
+        fields: vec![("quantity".into(), quantity), ("secret".into(), secret)],
+    });
+    module.set_root(Some(root));
+    module
+}

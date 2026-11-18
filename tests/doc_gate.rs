@@ -602,7 +602,7 @@ fn layout_spec_states_the_dialect_2_preimage_verbatim() {
         "layout spec §1.2 must carry the dialect-2 preimage text verbatim, so the prose and the code cannot drift"
     );
     assert!(
-        spec.contains("0xe4a4_7eb6_8ae8_5acb"),
+        spec.contains("0xd88b_ecc2_cd76_e657"),
         "layout spec §1.2 must state the dialect-2 golden"
     );
     assert!(
@@ -644,5 +644,129 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
     assert!(
         flat.contains("images with a named unit that spells a built-in name"),
         "layout spec must name the named-builtin-unit no-migration class"
+    );
+}
+
+#[test]
+fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
+    // R2-INF-CANON-01 dialect-bump follow-up F4 (MEDIUM): the old
+    // "Old images" text claimed a frozen `v1` suite that never existed
+    // and that valid vectors re-encode identically on every minor release.
+    // The corrected contract pins the store behaviour — a store holding a
+    // reserved-spelling image reports it as absent or unreadable, not as
+    // invalid but present — and the runbook's old-binary export step.
+    let compatibility =
+        fs::read_to_string(repo_path("docs/hardening/COMPATIBILITY.md")).expect("compatibility");
+    let flat = compatibility.replace('\n', " ");
+    assert!(
+        flat.contains("absent or unreadable"),
+        "compatibility must state how the store reports a reserved-spelling image"
+    );
+    assert!(
+        flat.contains("there is no frozen `v1` suite"),
+        "compatibility must state plainly that no frozen v1 suite exists"
+    );
+    assert!(
+        flat.contains("AINF 1.1 is the latest released wire version"),
+        "compatibility must name the latest released wire version, not 1.0"
+    );
+    let runbook =
+        fs::read_to_string(repo_path("docs/release-runbook.md")).expect("release runbook");
+    let flat = runbook.replace('\n', " ");
+    assert!(
+        flat.contains("Store migration across a dialect bump"),
+        "the release runbook must carry the store-migration section"
+    );
+    assert!(
+        flat.contains("Export every object with the OLD binary"),
+        "the runbook must name the old-binary export step"
+    );
+    assert!(
+        flat.contains("The CLI has no migrate command"),
+        "the runbook must not imply a migrate command exists"
+    );
+}
+
+#[test]
+fn layout_spec_unit_table_matches_the_dialect_preimage_names() {
+    // R2-INF-CANON-01 dialect-bump follow-up F5 (MEDIUM): the dialect
+    // preimage commits to the built-in name spelling table
+    // (`DIALECT_UNIT_NAMES_TEXT`), so the spec's §5.2 table, the
+    // `UnitTag::name()` table and the preimage fragment must all agree —
+    // a rename in any one of them fails this test instead of shipping
+    // silently under the same dialect.
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = spec
+        .split("### 5.2 Unit discriminants")
+        .nth(1)
+        .expect("layout spec must carry the §5.2 unit table");
+    let mut rows: Vec<(u32, String)> = Vec::new();
+    for line in section.lines() {
+        let line = line.trim();
+        if !line.starts_with('|') {
+            if !rows.is_empty() {
+                break;
+            }
+            continue;
+        }
+        // The header row and the `|---:|` separator carry no numeric id.
+        if line.contains("| Id |") || line.contains("|---:") {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        // Cells are ["", id, name, id, name, id, name, ""];
+        for pair in cells[1..].chunks(2) {
+            if pair.len() < 2 {
+                continue;
+            }
+            let (id, name) = (pair[0], pair[1]);
+            if id.is_empty() {
+                continue; // padding cell on the last row
+            }
+            if id == "`0xFFFF`" {
+                continue; // the named-unit escape hatch, not a built-in
+            }
+            let id: u32 = id
+                .parse()
+                .unwrap_or_else(|_| panic!("§5.2 id must be numeric, got {id}"));
+            let builtin = active_infinity::UnitTag::from_discriminant(id)
+                .unwrap_or_else(|| panic!("§5.2 id {id} must be a built-in discriminant"));
+            assert_eq!(
+                builtin.name(),
+                name,
+                "§5.2 row {id} must name the unit {name} spells in code"
+            );
+            rows.push((id, name.to_string()));
+        }
+    }
+    assert_eq!(
+        rows.len(),
+        67,
+        "§5.2 must list all 67 built-in units, found {}",
+        rows.len()
+    );
+    let mut ids: Vec<u32> = rows.iter().map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        (0..=66u32).collect::<Vec<u32>>(),
+        "§5.2 must list exactly discriminants 0..=66"
+    );
+    // Rebuild the preimage fragment from the spec table and compare it
+    // with the const, in discriminant order.
+    let mut sorted = rows.clone();
+    sorted.sort_by_key(|(id, _)| *id);
+    let fragment = format!(
+        "units:{}",
+        sorted
+            .iter()
+            .map(|(id, name)| format!("{id}={name}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    );
+    assert_eq!(
+        fragment,
+        active_infinity::layout::DIALECT_UNIT_NAMES_TEXT,
+        "the §5.2 table must rebuild the dialect preimage's unit-names fragment exactly"
     );
 }

@@ -56,12 +56,13 @@
 
 use active_infinity::layout::{
     is_accepted_dialect, Header, DIALECT_CANONICAL_TEXT, DIALECT_HASH_GOLDEN,
-    DIALECT_HASH_GOLDEN_1_0, DIALECT_HASH_GOLDEN_1_1, DIALECT_VERSION, FORMAT_MAJOR, FORMAT_MINOR,
+    DIALECT_HASH_GOLDEN_1_0, DIALECT_HASH_GOLDEN_1_1, DIALECT_UNIT_NAMES_TEXT, DIALECT_VERSION,
+    FORMAT_MAJOR, FORMAT_MINOR,
 };
 use active_infinity::stream::{encode_stream, FrameKind, StreamDecoder};
 use active_infinity::{
     decode_with, encode, hash_image, validate, validate_canonical, validate_with, DecodeOpts,
-    InfinityModule, Inode,
+    InfinityModule, Inode, UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -378,4 +379,133 @@ fn a_legacy_1_1_interleaved_chain_over_128_edges_is_not_resurrected() {
         }
         other => panic!("expected the annotation-depth limit, got {other:?}"),
     }
+}
+
+// R2-INF-CANON-01 dialect-bump follow-up F3 (MEDIUM): the legacy fixtures
+// carry no units, so the new rule (INF-UNIT-03 §4.7) had no legacy-image
+// regression coverage. The minimal unit module — one `Int(42)` plus one
+// `Quantity` whose named unit is the only heap string — so patching the
+// unit name has exactly one occurrence and cannot break heap sortedness.
+fn named_unit_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let number = module.push(Inode::Int(42));
+    let quantity = module.push(Inode::Quantity {
+        value: number,
+        unit: UnitTag::Named("widgets".to_string()),
+    });
+    module.set_root(Some(quantity));
+    module
+}
+
+/// The 1.2 image of `named_unit_module`, rewritten to the legacy 1.1
+/// header (minor 1, 1.1 dialect hash) and re-stamped, next to the original
+/// 1.2 bytes the migration must reproduce.
+fn legacy_1_1_unit_image() -> (Vec<u8>, Vec<u8>) {
+    let module = named_unit_module();
+    let image = encode(&module).expect("the unit module encodes");
+    let mut legacy = image.clone();
+    legacy[6..8].copy_from_slice(&1u16.to_le_bytes());
+    legacy[48..56].copy_from_slice(&DIALECT_HASH_GOLDEN_1_1.to_le_bytes());
+    legacy[16..48].copy_from_slice(&[0u8; 32]);
+    let hash = hash_image(&legacy).expect("hash the rewritten image");
+    legacy[16..48].copy_from_slice(&hash);
+    (legacy, image)
+}
+
+#[test]
+fn a_format_1_1_image_with_a_named_unit_migrates_to_1_2() {
+    let (legacy, image) = legacy_1_1_unit_image();
+    let header = Header::parse(&legacy).expect("the rewritten header parses");
+    assert_eq!((header.major, header.minor), (1, 1));
+    assert_eq!(header.dialect_hash, DIALECT_HASH_GOLDEN_1_1);
+    // The image path accepts the legacy dialect: structural validation
+    // passes under the lenient options, and lenient decode recovers the
+    // module — the named unit is an ordinary name, so the new rule does
+    // not block its migration.
+    validate_with(&legacy, lenient())
+        .expect("a stored 1.1 unit image still validates structurally");
+    let module = decode_with(&legacy, lenient()).expect("the 1.1 unit image decodes leniently");
+    assert_eq!(module, named_unit_module());
+    let reencoded = encode(&module).expect("re-encode the migrated module");
+    assert_eq!(
+        reencoded, image,
+        "the migration output is the 1.2 encoding of the same module, byte for byte"
+    );
+    // Plain `validate()` still proves canonical form, so it refuses the
+    // 1.1 bytes as not-canonical — the same shape as the fixture test.
+    let error = validate(&legacy).expect_err("plain validate() proves canonical form by default");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error:?}");
+}
+
+#[test]
+fn a_format_1_1_image_with_a_named_unit_spelling_a_builtin_is_refused() {
+    let (mut legacy, _) = legacy_1_1_unit_image();
+    // The unit name is the only heap string, so the patch has exactly one
+    // occurrence; assert it, so a stray occurrence fails loudly instead of
+    // silently testing the wrong bytes.
+    let occurrences: Vec<usize> = legacy
+        .windows(b"widgets".len())
+        .enumerate()
+        .filter(|(_, w)| *w == b"widgets")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        occurrences.len(),
+        1,
+        "the unit name must occur exactly once in the 1.1 image; found at {occurrences:?}"
+    );
+    legacy[occurrences[0]..occurrences[0] + b"seconds".len()].copy_from_slice(b"seconds");
+    // The 1.1 header is untouched, so the dialect gate passes — the new
+    // unit rule refuses the image in both lenient paths.
+    let error = decode_with(&legacy, lenient())
+        .expect_err("a 1.1 image whose named unit spells a built-in must not decode");
+    assert_eq!(error.code(), "infinity/unit-ref", "{error:?}");
+    let error = validate_with(&legacy, lenient())
+        .expect_err("a 1.1 image whose named unit spells a built-in must not validate");
+    assert_eq!(error.code(), "infinity/unit-ref", "{error:?}");
+}
+
+#[test]
+fn a_stream_begin_with_the_legacy_1_1_dialect_is_accepted() {
+    // The 1.0 Begin test covers minor 0 + the 1.0 dialect; this covers
+    // minor 1 + the 1.1 dialect, so both legacy acceptance paths are
+    // pinned. The reassembled image is regenerated with the current
+    // header, so the generation is a 1.2 image.
+    let module = named_unit_module();
+    let mut frames = encode_stream(&module, 4096).expect("stream frames");
+    assert_eq!(frames[0].kind, FrameKind::Begin);
+    assert_eq!(frames[0].payload.len(), 24);
+    // Rewrite the Begin to the 1.1 producer's values: minor 1, 1.1 dialect.
+    frames[0].payload[2..4].copy_from_slice(&1u16.to_le_bytes());
+    frames[0].payload[8..16].copy_from_slice(&DIALECT_HASH_GOLDEN_1_1.to_le_bytes());
+    let mut decoder = StreamDecoder::new();
+    decoder
+        .push(&frames[0])
+        .expect("Begin with minor 1 + the 1.1 dialect");
+    for frame in &frames[1..] {
+        decoder.push(frame).expect("the rest of the generation");
+    }
+    let streamed = decoder.finish().expect("the generation completes");
+    let header = Header::parse(&streamed.image).expect("the reassembled header parses");
+    assert_eq!((header.major, header.minor), (1, 2));
+    assert_eq!(header.dialect_hash, DIALECT_HASH_GOLDEN);
+    validate_canonical(&streamed.image, Default::default())
+        .expect("the reassembled image is canonical under 1.2");
+    let decoded = active_infinity::decode(&streamed.image).expect("the reassembled image decodes");
+    assert_eq!(decoded, module);
+}
+
+#[test]
+fn the_dialect_2_preimage_unit_names_text_is_pinned_verbatim() {
+    // R2-INF-CANON-01 dialect-bump follow-up F5 (MEDIUM): the dialect
+    // preimage commits to the built-in name spelling table, so the
+    // fragment is a frozen descriptor like DIALECT_CANONICAL_TEXT — any
+    // change is a dialect bump, never a silent edit. The §5.2 table
+    // comparison in tests/doc_gate.rs proves the fragment matches the
+    // spec and the `UnitTag::name()` table; this test pins the literal.
+    assert_eq!(
+        DIALECT_UNIT_NAMES_TEXT,
+        "units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel",
+        "the dialect preimage's unit-names fragment is a frozen descriptor: any change is a dialect bump, never a silent edit"
+    );
 }

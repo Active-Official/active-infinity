@@ -136,9 +136,12 @@ fn drop_zeroizes_spare_capacity() {
 /// len 344, content hash
 /// `113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c`,
 /// re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump, Option A +
-/// Option (a)): the image length is unchanged and rewriting the post-bump
-/// header (minor 2 -> 1, dialect 2 -> 1.1) and re-hashing reproduces the
-/// old golden exactly, so only the dialect-dependent header moved.
+/// Option (a)) and again at the dialect-bump follow-up (F5: the preimage
+/// now commits to the built-in unit-name table, golden
+/// 0xd88b_ecc2_cd76_e657): the image length is unchanged and rewriting the
+/// follow-up image's dialect bytes back to the bump golden and re-hashing
+/// reproduces the bump golden exactly, so only the dialect-dependent
+/// header moved.
 #[test]
 fn secret_module_golden_hash() {
     let module = secret_module();
@@ -147,7 +150,7 @@ fn secret_module_golden_hash() {
     let hash = content_hash(&bytes).unwrap();
     let rendered = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(
-        rendered, "d5a55c86833acafbf71da7faf5ad3382db7d96837ae0c49ac92628598fb085a2",
+        rendered, "49cb21cc3076e4bd1d785aaee7a5105636a2afde02128e02e600d23c72b1f9bc",
         "encoded bytes changed"
     );
     let decoded = active_infinity::decode(&bytes).unwrap();

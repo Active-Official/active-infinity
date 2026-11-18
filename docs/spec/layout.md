@@ -62,25 +62,29 @@ without its section, is `infinity/annotation`, `infinity/provenance`,
 ### 1.2 Dialect hash
 
 `dialect_hash = first 8 bytes of Blake3("active-infinity/dialect" || major ||
-dialect-version || unit-table-limit || node-kind-range || aux-tag-set ||
-canonical-form)`.
+dialect-version || unit-table-limit || unit-name-table || node-kind-range ||
+aux-tag-set || canonical-form)`.
 
 The preimage is byte-exact and independent of host endianness or language:
 `major` is 2-byte little-endian, `dialect-version` is 8-byte little-endian
 (currently 2), `unit-table-limit` is 4-byte little-endian
-(`max(UNIT_MAX_BUILTIN)`, currently 66), and the three fragments are ASCII
-with no terminator:
+(`max(UNIT_MAX_BUILTIN)`, currently 66), and the four fragments are ASCII
+with no terminator. The unit-name table lists every built-in unit's spelling
+by discriminant (`id=name`, `;`-separated, §5.2), so renaming a built-in
+changes the dialect:
 
 ```text
+units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel
 node-kinds:0..=24
 aux-tags:0,1,2,3,4,10,11,12,20,21,22,23,24,25,26,30,31
 canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted
 ```
 
-The tag list is in ascending order, comma-separated, with no spaces. The
-constants that produce it (`NODE_KIND_MAX`, `AUX_TAGS`, `DIALECT_KINDS_TEXT`,
-`DIALECT_AUX_TAGS_TEXT`, `DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the
-golden value `0xe4a4_7eb6_8ae8_5acb` are pinned
+The aux-tag list is in ascending order, comma-separated, with no spaces.
+The constants that produce the preimage (`NODE_KIND_MAX`, `AUX_TAGS`,
+`DIALECT_KINDS_TEXT`, `DIALECT_AUX_TAGS_TEXT`, `DIALECT_UNIT_NAMES_TEXT`,
+`DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the golden value
+`0xd88b_ecc2_cd76_e657` are pinned
 by `tests/marathon_layout_tests.rs`, which fails if a tag or kind is added
 without updating the preimage. The canonical-form fragment names the rules
 the dialect covers; changing any of them moves the dialect version (see §10).

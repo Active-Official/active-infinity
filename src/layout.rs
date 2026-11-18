@@ -840,6 +840,19 @@ pub const DIALECT_KINDS_TEXT: &str = "node-kinds:0..=24";
 /// The aux-tag fragment of the dialect preimage.
 pub const DIALECT_AUX_TAGS_TEXT: &str = "aux-tags:0,1,2,3,4,10,11,12,20,21,22,23,24,25,26,30,31";
 
+/// The built-in unit-name fragment of the dialect preimage.
+///
+/// Lists every built-in unit's spelling by discriminant (`UnitTag::name`,
+/// §5.2 of the layout spec), in discriminant order. The dialect hash
+/// covers it, so renaming a built-in — or adding an alias that changes
+/// which named units are accepted and what the projections emit — changes
+/// the dialect instead of shipping silently (R2-INF-CANON-01 dialect-bump
+/// follow-up F5). The fragment is a frozen descriptor like
+/// [`DIALECT_KINDS_TEXT`]: any change is a dialect bump, never a silent
+/// edit. Pinned verbatim by `tests/dialect_version_tests.rs` and by the
+/// spec-table comparison in `tests/doc_gate.rs`.
+pub const DIALECT_UNIT_NAMES_TEXT: &str = "units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel";
+
 /// The dialect version this build implements: the version of the canonical-form
 /// rules covered by the dialect hash.
 ///
@@ -866,7 +879,7 @@ pub const DIALECT_CANONICAL_TEXT: &str = "canonical:2;roots-content-order;bindin
 ///
 /// Pinned by a test: changing the value changes every image, so it is a format
 /// decision with a version bump, never a side effect of an edit.
-pub const DIALECT_HASH_GOLDEN: u64 = 0xe4a4_7eb6_8ae8_5acb;
+pub const DIALECT_HASH_GOLDEN: u64 = 0xd88b_ecc2_cd76_e657;
 
 /// The dialect hash format 1.0 images carry: the golden value before the
 /// dialect was versioned (INF-03 / BND-F1 / R2-VER-03).
@@ -900,9 +913,9 @@ pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
 pub const DIALECT_HASH_GOLDEN_1_1: u64 = 0x23f9_4360_a471_a63e;
 
 /// Dialect identity: format major plus the dialect version plus the semantic
-/// tables (unit discriminants, node kinds, aux tags) plus the canonical-form
-/// rules. Stored in every header so a peer can refuse a module produced by an
-/// incompatible build before parsing a single record.
+/// tables (unit discriminants and names, node kinds, aux tags) plus the
+/// canonical-form rules. Stored in every header so a peer can refuse a module
+/// produced by an incompatible build before parsing a single record.
 ///
 /// The wire minor is deliberately NOT an input: a minor bump must not
 /// re-address stored images (R2-VER-03 — the minor-acceptance branch in
@@ -914,6 +927,7 @@ pub fn dialect_hash() -> u64 {
     hasher.update(&FORMAT_MAJOR.to_le_bytes());
     hasher.update(&DIALECT_VERSION.to_le_bytes());
     hasher.update(&crate::unit::UNIT_MAX_BUILTIN.to_le_bytes());
+    hasher.update(DIALECT_UNIT_NAMES_TEXT.as_bytes());
     hasher.update(DIALECT_KINDS_TEXT.as_bytes());
     hasher.update(DIALECT_AUX_TAGS_TEXT.as_bytes());
     hasher.update(DIALECT_CANONICAL_TEXT.as_bytes());

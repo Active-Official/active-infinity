@@ -362,9 +362,12 @@ impl UnitTag {
     ///
     /// Scope: no wire image can carry the collision as stored, and a
     /// projection of such a stored unit is refused at encode before it can
-    /// render. Redaction can still synthesise a built-in spelling from a
-    /// non-colliding stored name (INF-UNIT-02 review HIGH #1); that is a
-    /// separate finding, not closed by this predicate.
+    /// render. Redaction synthesising a built-in spelling from a
+    /// non-colliding stored name is refused where it happens instead: the
+    /// projections (`build_projected`) and `Redactor::redact` both refuse
+    /// when a redacted unit name lands on a reserved spelling (R2-INF-CANON-01
+    /// dialect-bump follow-up F1, closing INF-UNIT-02 review HIGH #1); this
+    /// predicate only names the spelling, it does not close that path.
     pub fn is_builtin_name(name: &str) -> bool {
         (0..=UNIT_MAX_BUILTIN)
             .filter_map(UnitTag::from_discriminant)

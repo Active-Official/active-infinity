@@ -7,6 +7,7 @@
 //! 1. Every built-in unit discriminant round-trips through encode/decode.
 //! 2. An unknown discriminant in the unit table is `infinity/unknown-unit`.
 //! 3. A quantity that points past the unit table is `infinity/unit-ref`.
+//! 4. A named unit spelling a built-in is `infinity/unit-ref` (INF-UNIT-03 §4.7).
 //!
 //! Run with `cargo +nightly fuzz run fuzz_unit_discriminants -- -runs=200000`.
 
@@ -107,6 +108,32 @@ fuzz_target!(|data: &[u8]| {
     }
     if found && common::rehash(&mut out_of_range) {
         let error = validate(&out_of_range).expect_err("an out-of-range unit must be refused");
+        assert_eq!(error.code(), "infinity/unit-ref");
+    }
+
+    // 4. A named unit spelling a built-in (INF-UNIT-03 §4.7). Patch the
+    // heap name of a Named unit onto a built-in spelling; the validator
+    // must refuse the image as `infinity/unit-ref`. The heap holds only
+    // the one name, so the patch has exactly one occurrence; any other
+    // shape skips the branch instead of asserting on the wrong bytes.
+    let module = quantity_with(UnitTag::Named("widgets".into()));
+    let Ok(named) = encode(&module) else {
+        return;
+    };
+    let occurrences: Vec<usize> = named
+        .windows(b"widgets".len())
+        .enumerate()
+        .filter(|(_, w)| *w == b"widgets")
+        .map(|(i, _)| i)
+        .collect();
+    if occurrences.len() != 1 {
+        return;
+    }
+    let mut collision = named.clone();
+    collision[occurrences[0]..occurrences[0] + b"seconds".len()].copy_from_slice(b"seconds");
+    if common::rehash(&mut collision) {
+        let error =
+            validate(&collision).expect_err("a named unit spelling a built-in must be refused");
         assert_eq!(error.code(), "infinity/unit-ref");
     }
 });

@@ -62,10 +62,15 @@ fn distinct_secret_subjects_are_order_independent() {
             let id = module.push(Inode::Secret(text.into()));
             ids.insert(text, id);
         }
+        // R2-INF-CANON-02 rework 2 F4: the fields are named `a`/`b` and
+        // the secrets stay VALUES, so the module encodes and the two-secret
+        // tie-break is exercised again. Field names equal to the secrets
+        // would refuse the encode; the equality-refusal cases live in
+        // `tests/r2_inf_canon_02_tests.rs`.
         let root = module.push(Inode::Table {
             fields: vec![
-                ("alpha".to_string(), ids["alpha"]),
-                ("bravo".to_string(), ids["bravo"]),
+                ("a".to_string(), ids["alpha"]),
+                ("b".to_string(), ids["bravo"]),
             ],
         });
         module.set_root(Some(root));
@@ -77,35 +82,9 @@ fn distinct_secret_subjects_are_order_independent() {
             ids["bravo"],
             AnnotationKind::Intent("bravo-rule".to_string()),
         );
-        (module, ids["alpha"], ids["bravo"])
+        module
     };
-    // R2-INF-CANON-02, Option A: the field names ARE the whole secrets, so
-    // the raw modules no longer encode -- and they refuse identically in
-    // both arena orders. The mapping itself is checked in memory: each
-    // secret node still carries its own annotation whichever slot it
-    // landed in (the redacted form cannot carry this property: both names
-    // redact to the same marker, so redact_module refuses the collision
-    // instead).
-    let (first, first_alpha, first_bravo) = build(false);
-    let (second, second_alpha, second_bravo) = build(true);
-    for (module, alpha, bravo) in [
-        (&first, first_alpha, first_bravo),
-        (&second, second_alpha, second_bravo),
-    ] {
-        assert!(
-            module.annotations().iter().any(|annotation| annotation.node == alpha
-                && matches!(&annotation.kind, AnnotationKind::Intent(text) if text == "alpha-rule")),
-            "alpha lost its annotation in this arena order"
-        );
-        assert!(
-            module.annotations().iter().any(|annotation| annotation.node == bravo
-                && matches!(&annotation.kind, AnnotationKind::Intent(text) if text == "bravo-rule")),
-            "bravo lost its annotation in this arena order"
-        );
-        let error = encode(module).expect_err("a whole secret used as a label is refused");
-        assert_eq!(error.code(), "infinity/encode", "{error}");
-        assert!(error.to_string().contains("secret"), "{error}");
-    }
+    assert_order_independent(build(false), build(true));
 }
 
 #[test]

@@ -36,8 +36,11 @@ syntax = "proto3";
 package active.infinity.v1;
 
 message Module {
-  bytes content_hash = 1;   // Blake3-256 of the canonical AINF image
-  uint64 total_size = 2;    // canonical AINF image size in bytes
+  bytes content_hash = 1;   // Blake3-256 of the redacted canonical AINF image
+                          // (the image this projection is built from; a module
+                          // whose labels copy a whole secret has no encodable
+                          // original -- see layout.md section 1.2)
+  uint64 total_size = 2;    // redacted canonical AINF image size in bytes
   Value root = 3;           // omitted when the module has no root
   repeated Binding bindings = 4;
   Provenance provenance = 5; // omitted when absent

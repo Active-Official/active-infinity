@@ -23,8 +23,8 @@
 //! package active.infinity.v1;
 //!
 //! message Module {
-//!   bytes content_hash = 1;   // Blake3-256 of the canonical AINF image
-//!   uint64 total_size = 2;    // canonical AINF image size in bytes
+//!   bytes content_hash = 1;   // Blake3-256 of the redacted canonical AINF image
+//!   uint64 total_size = 2;    // redacted canonical AINF image size in bytes
 //!   Value root = 3;           // omitted when the module has no root
 //!   repeated Binding bindings = 4;
 //!   Provenance provenance = 5; // omitted when absent
@@ -407,8 +407,8 @@ fn encode_value(value: &Projected, out: &mut Vec<u8>, work: &mut usize) -> Resul
 /// is not this value: the field exists so a future layout can change
 /// without old readers silently misreading it. The value is deliberately
 /// separate from the AINF image version -- it versions this projection
-/// only, and the `content_hash` (Blake3 of the canonical AINF image) is
-/// unaffected by it.
+/// only, and the `content_hash` (Blake3 of the redacted canonical AINF
+/// image) is unaffected by it.
 pub const PROTOBUF_FORMAT_VERSION: u32 = 1;
 
 /// Largest projection this function will build, in bytes.
@@ -429,8 +429,9 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// Project `module` into protobuf wire format.
 ///
 /// The result is deterministic and redacted. The `content_hash` field is the
-/// Blake3-256 of the canonical AINF image, so a consumer can request or verify
-/// the authoritative bytes with [`validate()`](crate::validate::validate) and the
+/// Blake3-256 of the redacted canonical AINF image — the image this projection
+/// is built from, not the caller's original module — so a consumer can request
+/// or verify those bytes with [`validate()`](crate::validate::validate) and the
 /// usual content addressing.
 ///
 /// The projection is built from the *canonical* module (the decode of its own
@@ -443,10 +444,9 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// so is a module whose opaque extension payload contains a copy of a secret
 /// literal: that copy would otherwise leave through the projection.
 ///
-/// The module is redacted in memory first (R2-INF-CANON-02, Option A), so
-/// the envelope hash and image length describe the REDACTED canonical image,
-/// not the caller's original module: a whole secret used as a structural
-/// label would make the original unencodable, and the projection is a view
+/// The module is redacted in memory first (R2-INF-CANON-02, Option A): a
+/// whole secret used as a structural label would make the original
+/// unencodable, so the projection redacts before it encodes and is a view
 /// of the redacted image.
 ///
 /// Loss table: this projection is lossy by design, and it differs from the
@@ -620,7 +620,7 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     // INF-PROTOBUF-03: the projection format version, always emitted and
     // last, so the fields stay in ascending order. Two bytes (tag 0x40,
     // value 1). The content_hash above is unchanged by this field: it
-    // covers the canonical AINF image, not the projection.
+    // covers the redacted canonical AINF image, not the projection.
     uint(&mut out, 8, u64::from(PROTOBUF_FORMAT_VERSION));
     check_size(&out)?;
 

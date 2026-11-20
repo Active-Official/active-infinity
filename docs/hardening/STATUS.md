@@ -232,6 +232,14 @@ durable evidence, and the CI run is the remote oracle.
 - **Timing.** Validation is data-independent in control flow but not
   constant-time; a local attacker who can measure cache behaviour is outside the
   threat model.
+- **A label containing a whole secret is stored verbatim.** The R2-INF-CANON-02
+  refusal covers only a label that IS a whole stored secret; a label such as
+  `password-<secret>` still lands in the public string heap, readable by a
+  `strings` scan of the image, and is hidden only by the projections (which
+  substring-redact). Pinned by
+  `control_label_containing_a_secret_as_a_substring_encodes` in
+  `tests/r2_inf_canon_02_tests.rs`; the normative statement is `layout.md`
+  §3.1.
 
 ### Sustained-assurance window (H9.5)
 

@@ -41,8 +41,9 @@
 //! the fragment refusal.
 
 use active_infinity::{
-    decode, encode, validate_canonical, AnnotationKind, Constraint, DecodeOpts, InfinityModule,
-    Inode, Limits, PatchOp, SchemaFieldSpec, SecretBytes, Section, TypeSpec, UnitTag, Validated,
+    content_hash, decode, decode_with, encode, encode_with, hash_image, interop, validate,
+    validate_canonical, AnnotationKind, Constraint, DecodeOpts, EncodeOpts, InfinityModule, Inode,
+    Limits, NodeId, PatchOp, SchemaFieldSpec, SecretBytes, Section, TypeSpec, UnitTag, Validated,
 };
 
 /// The secret heap holds the secret by design; the question is whether the
@@ -434,4 +435,213 @@ fn control_empty_secret_does_not_veto_ordinary_labels() {
     module.annotate(root, AnnotationKind::Intent(String::new()));
     assert_fixed_point(&module, "empty-secret control");
     println!("empty-secret control: encoded");
+}
+
+/// R2-INF-CANON-02 rework 2 F1/F2: a pre-fix (<= 2.4.1) image whose public
+/// string heap holds an entry equal to a secret-table entry.
+///
+/// Built by encoding a module whose field name and secret differ, then
+/// patching the secret bytes in the secrets section to equal the field
+/// name and re-hashing: exactly the shape the <= 2.4.1 encoder produced
+/// (a field named after the secret was legal then), now non-canonical
+/// under 1.2. Returns the legacy image and the label text (16 `B`s) that
+/// now equals the secret.
+fn legacy_image_with_secret_label() -> (Vec<u8>, String) {
+    let label = "B".repeat(16);
+    let secret = "A".repeat(16);
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Secret(SecretBytes::from(secret.as_str())));
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![(label.clone(), one), ("s".to_string(), pw)],
+    });
+    module.set_root(Some(root));
+    let mut image = encode(&module).expect("encode pre-patch module");
+    // The secret bytes occur exactly once (the secrets section): the
+    // strings section holds the label (`B`s) and `s`, never the secret.
+    let positions: Vec<usize> = image
+        .windows(secret.len())
+        .enumerate()
+        .filter(|(_, window)| *window == secret.as_bytes())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the pre-patch secret must occur exactly once (the secrets section), found at {positions:?}"
+    );
+    image[positions[0]..positions[0] + secret.len()].copy_from_slice(label.as_bytes());
+    let hash = hash_image(&image).expect("re-hash patched image");
+    image[16..48].copy_from_slice(&hash);
+    // Setup proof: the label now occurs twice (strings + secrets sections).
+    let label_positions = image
+        .windows(label.len())
+        .filter(|window| *window == label.as_bytes())
+        .count();
+    assert_eq!(
+        label_positions, 2,
+        "the patched label must occur twice (strings + secrets sections)"
+    );
+    (image, label)
+}
+
+/// R2-INF-CANON-02 rework 2 F1: a pre-fix image whose heap holds an entry
+/// equal to a secret-table entry is non-canonical under 1.2 -- every
+/// default entry point refuses it -- but it is recoverable: lenient decode
+/// then `redact_module` re-encodes to a canonical image. NON-BUMP
+/// decision: the dialect does not move for this rule; a 1.2 image of this
+/// shape is non-canonical and recovery is `redact_image`, not re-encode
+/// (layout.md §1.2, sixth no-migration class).
+#[test]
+fn pre_fix_image_with_a_secret_label_is_recoverable_but_not_canonical() {
+    let (legacy, label) = legacy_image_with_secret_label();
+    let error = validate(&legacy).expect_err("validate must refuse the legacy image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error}");
+    let error = validate_canonical(&legacy, Limits::default())
+        .expect_err("validate_canonical must refuse the legacy image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error}");
+    let error = decode(&legacy).expect_err("decode must refuse the legacy image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error}");
+    let error = content_hash(&legacy).expect_err("content_hash must refuse the legacy image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error}");
+    // The lenient decode still verifies the hash, so a corrupt image is
+    // not laundered into a recovery: only the canonical proof is off.
+    let lenient = decode_with(
+        &legacy,
+        DecodeOpts {
+            verify_canonical: false,
+            ..Default::default()
+        },
+    )
+    .expect("lenient decode of a hash-correct legacy image");
+    let redacted = interop::redact_module(&lenient).expect("redact the lenient module");
+    let image = encode(&redacted).expect("re-encode the redacted module");
+    validate_canonical(&image, Limits::default()).expect("recovered image is canonical");
+    assert!(
+        !strings_section_contains(&image, label.as_bytes()),
+        "the recovered image must carry no copy of the secret in its public string heap"
+    );
+    println!("F1: legacy image refused by all four default entry points, recovered via lenient decode + redact_module");
+}
+
+/// R2-INF-CANON-02 rework 2 F2: `redact_image` recovers a hash-correct
+/// legacy image -- it decodes leniently, so the canonical proof cannot
+/// refuse the image before the redaction that fixes it runs -- and the
+/// result is canonical and carries no copy of the secret in its public
+/// string heap.
+#[test]
+fn redact_image_recovers_a_hash_correct_legacy_image() {
+    let (legacy, label) = legacy_image_with_secret_label();
+    let recovered =
+        interop::redact_image(&legacy).expect("redact_image must recover a legacy image");
+    validate_canonical(&recovered, Limits::default()).expect("recovered image is canonical");
+    assert!(
+        !strings_section_contains(&recovered, label.as_bytes()),
+        "the recovered image must carry no copy of the secret in its public string heap"
+    );
+    // Fixed point: redacting the recovered image changes nothing.
+    assert_eq!(
+        interop::redact_image(&recovered).expect("re-redact"),
+        recovered,
+        "redact_image must be a fixed point on the recovered image"
+    );
+    println!("F2: redact_image recovered the legacy image to a canonical image with no secret copy in the strings section");
+}
+
+/// R2-INF-CANON-02 rework 2 F3(a): an orphaned secret dropped by
+/// `drop_unreachable` must not veto the encode -- stream deltas and merge
+/// leave the replaced subtree in the arena and re-encode with
+/// `drop_unreachable: true`, and the produced image contains no secret.
+#[test]
+fn orphaned_secret_with_an_equal_label_encodes_when_dropped() {
+    let secret = "orphan-secret-xyz";
+    let mut module = InfinityModule::new();
+    let _orphan = module.push(Inode::Secret(SecretBytes::from(secret)));
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![(secret.to_string(), one)],
+    });
+    module.set_root(Some(root));
+    let image = encode_with(
+        &module,
+        EncodeOpts {
+            drop_unreachable: true,
+            ..Default::default()
+        },
+    )
+    .expect("an orphaned secret dropped from the image must not veto the encode");
+    validate_canonical(&image, Limits::default()).expect("canonical");
+    let decoded = decode(&image).expect("decode");
+    assert!(
+        !decoded.has_secret(),
+        "the produced image must contain no secret (the orphan was dropped)"
+    );
+    // Control: the same label with the secret reachable still refuses.
+    let mut control = InfinityModule::new();
+    let pw = control.push(Inode::Secret(SecretBytes::from(secret)));
+    let one = control.push(Inode::Int(1));
+    let table = control.push(Inode::Table {
+        fields: vec![(secret.to_string(), one)],
+    });
+    let root = control.push(Inode::Array {
+        elements: vec![table, pw],
+    });
+    control.set_root(Some(root));
+    assert_secret_label_refused(&control, secret, "reachable-secret control");
+    println!("F3(a): orphaned secret encodes when dropped; reachable secret still refused");
+}
+
+/// R2-INF-CANON-02 rework 2 F3(b): a literal shared between the module
+/// root and a `SecretRef` locator is deliberately NOT promoted (the root
+/// publishes it), so the encode must succeed -- the module encoded
+/// pre-commit -- and the projection still redacts the published copy to
+/// the marker.
+#[test]
+fn root_published_locator_literal_encodes_and_projects_to_the_marker() {
+    let shared = "shared-secret-abcdef";
+    let mut module = InfinityModule::new();
+    let literal = module.push(Inode::Str(shared.to_string()));
+    let secret_ref = module.push(Inode::SecretRef { locator: literal });
+    let root = module.push(Inode::Table {
+        fields: vec![("copy".to_string(), literal), ("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let image = assert_fixed_point(&module, "root-published locator literal");
+    // The image carries the locator text in the public heap (the root
+    // publishes it) -- that is the documented shape, not a leak of a
+    // stored secret: no `Secret` node is stored for it.
+    let decoded = decode(&image).expect("decode");
+    let stored_secret = (0..decoded.node_count())
+        .any(|index| matches!(decoded.get(NodeId(index as u32)), Some(Inode::Secret(_))));
+    assert!(
+        !stored_secret,
+        "no Secret node is stored for a root-published locator literal"
+    );
+    // The projection redacts the published copy to the marker.
+    let proto = active_infinity::to_protobuf(&module).expect("protobuf projection");
+    let proto_text = String::from_utf8_lossy(&proto);
+    assert!(
+        !proto_text.contains(shared),
+        "the protobuf projection must not carry the shared literal"
+    );
+    assert!(
+        proto_text.contains("***SECRET***"),
+        "the protobuf projection must carry the marker for the shared literal"
+    );
+    #[cfg(feature = "json")]
+    {
+        let json = interop::to_redacted_json(&module).expect("json projection");
+        let value: serde_json::Value =
+            serde_json::from_str(&json).expect("the json projection parses");
+        assert_eq!(
+            value["copy"],
+            serde_json::Value::String("***SECRET***".to_string()),
+            "the projected `copy` value must be the marker, got {json}"
+        );
+        assert!(
+            !json.contains(shared),
+            "the json projection must not carry the shared literal"
+        );
+    }
+    println!("F3(b): root-published locator literal encodes and projects to the marker");
 }

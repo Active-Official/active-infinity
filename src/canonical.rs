@@ -780,9 +780,28 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // a plain `Str` value, which `Inode::strings` interns too). Refuse the
     // encode: a label is a structural identifier, so redacting it would
     // change the module's meaning. Checked here, on the exact set of
-    // strings that will land in the heap, against the exact secret set
-    // prose is redacted against (`storage_secret_texts`).
-    reject_secrets_in_labels(&strings, &secret_literals)?;
+    // strings that will land in the heap.
+    //
+    // Rework 2 F3: the secret set is the secrets the image actually
+    // stores -- the `Inode::Secret` nodes in the post-order `nodes` --
+    // not `storage_secret_texts` over the whole pre-promotion arena. The
+    // old set was a superset in two ways: a secret orphaned by a stream
+    // delta or merge (dropped from `nodes` by `drop_unreachable`) still
+    // vetoed the encode although the produced image contains no secret,
+    // and a `SecretRef` locator literal the module root also reaches --
+    // deliberately NOT promoted, so it stays public -- vetoed a module
+    // that encoded pre-commit. Promotion has already moved every other
+    // locator literal into a `Secret` node, so the stored set still
+    // catches every genuine case: promoted locator literals, plain `Str`
+    // copies, and labels equal to a `Secret`.
+    let stored_secrets: Vec<String> = nodes
+        .iter()
+        .filter_map(|node| match node {
+            Inode::Secret(secret) => Some(String::from_utf8_lossy(secret.expose()).into_owned()),
+            _ => None,
+        })
+        .collect();
+    reject_secrets_in_labels(&strings, &stored_secrets)?;
     let string_index: HashMap<String, u32> = strings
         .iter()
         .enumerate()

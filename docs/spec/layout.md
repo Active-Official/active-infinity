@@ -99,8 +99,8 @@ legacy 1.1 dialect, and the legacy 1.0 dialect, and refuses any other
 dialect with `infinity/dialect` before parsing any record. A 1.0 or 1.1
 image is structurally valid but not canonical under 1.2: it migrates by
 re-encoding, which writes the 1.2 header and a new content hash — except
-five classes that have no migration path. All five classes require editing
-the source — a plain rebuild fails, because the current encoder refuses
+six classes that have no migration path. Five of the six classes require
+editing the source — a plain rebuild fails, because the current encoder refuses
 each of these shapes too: interleaved annotation chains over 128 edges
 (refused by both decode modes with `infinity/limit`, kind
 `annotation depth`; shorten the chain to 128 edges or fewer), images with
@@ -117,10 +117,22 @@ Interpolate at the deepest node gains a promoted Secret child, making
 the encoded depth 4097), and images whose annotation key work exceeds 80
 MiB (refused by both decode modes with `infinity/limit`, kind
 `annotation key work`; consolidate or remove constraint annotations, or
-reduce the number of tied subjects, then rebuild).
+reduce the number of tied subjects, then rebuild), and images whose public
+string heap holds an entry equal to a secret-table entry (refused by both
+decode modes with `infinity/not-canonical`: the canonical proof re-encodes
+and the re-encode is refused, so the image is non-canonical under 1.2;
+recovery is `redact_image`, not re-encode and not a source edit —
+R2-INF-CANON-02).
 The dialect changes only when the meaning of an existing id changes, which
 the versioning rules forbid (§10), or when a canonical-form rule changes,
-which moves the dialect version instead.
+which moves the dialect version instead. The one exception is the sixth
+class above: it IS a canonical-form rule change (a heap entry equal to a
+stored secret is refused where 1.1 accepted it), but it does NOT move the
+dialect. The standing decision is one bump to dialect 2; a 1.2 image of
+this shape is therefore non-canonical under 1.2 as written, and its
+recovery is `redact_image`, not a dialect move and not a re-encode. A
+future canonical-form rule change still moves the dialect per the rule
+above.
 
 ### 1.3 Content hash
 
@@ -226,7 +238,14 @@ is redacted before the string heap is collected, so the unredacted copy is never
 interned. Structural names - table field names, binding names,
 unit names and an env variable's name - are schema, not free text, and are
 carried verbatim; a module that puts secret material into a name publishes that
-name, just as the secret table carries the secret itself. An interpolation's
+name, just as the secret table carries the secret itself — with one exception:
+a name that IS a whole stored secret is refused at encode (`infinity/encode`,
+R2-INF-CANON-02) instead of being stored, because a label is a structural
+identifier and redacting it would change what the module means. A name that
+merely CONTAINS a whole secret as a substring is still stored verbatim: the
+refusal is whole-secret equality only, so a `strings` scan of the image still
+reads the secret out of such a name. That gap is a recorded residual risk (see
+`docs/hardening/STATUS.md`). An interpolation's
 literal parts are *not* schema: they are secret material and move to the secret
 heap (step 2 below).
 
@@ -567,16 +586,29 @@ canonical image reproduces it byte for byte:
    sorted and deduplicated. Secrets are ordered by node order and not
    deduplicated; node order itself is canonical, but the framed tie-break
    in step 3 can order tied subjects by `blake3(secret)` (see step 3).
-5. **Derive edges.** For every node, each child contributes `(child, node)`.
+5. **Refuse a whole secret stored as a label.** After the string heap is
+   collected, every heap entry is checked against the secrets the image
+   actually stores (the `Secret` nodes in the canonical node set): an entry
+   equal to a whole stored secret refuses the encode with
+   `infinity/encode` (R2-INF-CANON-02). A label is a structural identifier,
+   so it is refused, not redacted. The check is whole-secret equality only:
+   a heap entry that merely contains a secret as a substring is stored
+   verbatim (see §3.1). Because the refusal runs inside `prepare()`, it is
+   part of the canonicality proof: a 1.2 image whose heap holds such an
+   entry is non-canonical (see §1.2, sixth no-migration class) and is
+   recovered with `redact_image`, not re-encoded.
+6. **Derive edges.** For every node, each child contributes `(child, node)`.
    The resulting table is sorted and deduplicated. It must equal the stored
    edge table exactly (`infinity/edge`).
-6. **Lay out.** Sections in §2 order, zero padding, then hash.
+7. **Lay out.** Sections in §2 order, zero padding, then hash.
 
 Consequences, all tested:
 
 - logically equal modules have identical bytes and identical hashes;
 - construction order, arena order and field insertion order are irrelevant;
-- a decoded canonical module re-encodes to the same bytes;
+- a decoded canonical module re-encodes to the same bytes; a 1.2 image
+  whose heap holds an entry equal to a secret-table entry is the one
+  exception — it is non-canonical and re-encoding is refused (§1.2);
 - every node in a valid image is reachable from a root (`infinity/node`,
   reason `unreachable node`).
 

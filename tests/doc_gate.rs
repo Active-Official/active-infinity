@@ -415,6 +415,9 @@ fn status_publishes_residual_risks_and_the_sign_off_block() {
         "H0 inventory complete",
         "H9 continuous assurance active",
         "Sign-off",
+        // R2-INF-CANON-02 rework 2 F6: the substring-label gap is a
+        // documented residual risk, not a silent one.
+        "A label containing a whole secret is stored verbatim",
     ] {
         assert!(status.contains(phrase), "STATUS must contain {phrase}");
     }
@@ -638,12 +641,24 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         "layout spec must name the classes with no migration path"
     );
     assert!(
-        flat.contains("five classes that have no migration path"),
-        "layout spec must count five no-migration classes, not four"
+        flat.contains("six classes that have no migration path"),
+        "layout spec must count six no-migration classes, not five"
     );
     assert!(
-        flat.contains("All five classes require editing the source"),
-        "layout spec must state that all five classes require editing the source"
+        flat.contains("Five of the six classes require editing the source"),
+        "layout spec must state that five of the six classes require editing the source"
+    );
+    assert!(
+        flat.contains("public string heap holds an entry equal to a secret-table entry"),
+        "layout spec must name the secret-label no-migration class"
+    );
+    assert!(
+        flat.contains("recovery is `redact_image`"),
+        "layout spec must give the redact_image recovery for the secret-label class"
+    );
+    assert!(
+        flat.contains("does NOT move the dialect"),
+        "layout spec must state the secret-label rule does not move the dialect (non-bump decision)"
     );
     assert!(
         flat.contains("interleaved annotation chains over 128 edges"),
@@ -856,13 +871,17 @@ fn layout_spec_documents_every_structural_refusal_a_legacy_image_can_produce() {
     // with no documented class leaves an operator with a store full of
     // unreadable images and no edit to make. The table below is the
     // enumeration: each (code, class phrase) pair must appear in the
-    // section 1.2 no-migration paragraph. `infinity/not-canonical` is NOT
-    // in the table: it is the canonical proof, not a structural refusal,
-    // and it HAS a migration path (re-encode). When a new structural
+    // section 1.2 no-migration paragraph. `infinity/not-canonical` is in
+    // the table for exactly one class: it is the canonical proof, and a
+    // proof failure normally HAS a migration path (re-encode) -- but the
+    // secret-label shape does not, because the re-encode itself is
+    // refused; its recovery is `redact_image`. When a new structural
     // refusal is found, add its row here AND its class to section 1.2.
     // Follow-up 4 F1 (HIGH) + F2 (MEDIUM): the fifth class
     // (annotation key work) and the exactly-4096 Shape B sub-case
     // join the table below.
+    // R2-INF-CANON-02 rework 2 F1/F5: the sixth class (secret label)
+    // joins the table below.
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
     let paragraph = spec
         .split("\n\n")
@@ -890,6 +909,10 @@ fn layout_spec_documents_every_structural_refusal_a_legacy_image_can_produce() {
         (
             "infinity/cycle",
             "annotation `Constraint { expr }` closes a cycle with the content graph",
+        ),
+        (
+            "infinity/not-canonical",
+            "public string heap holds an entry equal to a secret-table entry",
         ),
     ] {
         assert!(

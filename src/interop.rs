@@ -28,6 +28,7 @@ use crate::ir::{
 };
 #[cfg(feature = "active-core")]
 use crate::ir::{BinOp, SchemaFieldSpec, SemanticTag, UnOp};
+use crate::layout::DecodeOpts;
 use crate::unit::UnitTag;
 
 /// Marker substituted for secret material in every projection.
@@ -1887,7 +1888,18 @@ pub fn redact_module(module: &InfinityModule) -> Result<InfinityModule> {
 
 /// [`redact_module`] over image bytes, returning image bytes.
 pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
-    let module = crate::decode(bytes)?;
+    // R2-INF-CANON-02 rework 2 F2: decode leniently. A legacy image whose
+    // labels copy a whole secret is non-canonical under 1.2, so the
+    // canonical proof refuses it -- but the redaction below removes those
+    // copies before the re-encode, which is the recovery path. The hash is
+    // still verified (`verify_hash` stays on).
+    let module = crate::decode_with(
+        bytes,
+        DecodeOpts {
+            verify_canonical: false,
+            ..Default::default()
+        },
+    )?;
     crate::encode(&redact_module(&module)?)
 }
 

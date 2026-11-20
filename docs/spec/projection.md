@@ -14,13 +14,21 @@ document covers the projections only.
 ## 0. Authority
 
 - The **AINF image is the system of record**. Its content hash is Blake3 over
-  the canonical bytes; nothing in this document changes that address.
+  the canonical bytes; nothing in this document changes that address. The
+  Protobuf envelope's `content_hash` names the REDACTED canonical image — the
+  image the projection is built from — not necessarily the caller's original
+  module: a module whose labels copy a whole secret is unencodable as written,
+  so the projection redacts it in memory first and the envelope describes the
+  redacted image (see §4.3).
 - A projection is a derived, lossy view and is **unauthenticated**. Editing the
   JSON or the Protobuf changes only the view: it never becomes the identity of
   the module and never overrides the hash.
 - To verify a module, validate the AINF bytes (`validate_canonical`) and compare
   the content hash. A projection cannot be re-addressed as an image, and
-  `validate` rejects projection bytes.
+  `validate` rejects projection bytes. To verify a PROJECTION, compare against
+  the redacted image's hash (`canonical_redacted`, then `encode`): the
+  envelope hash is not the hash of the caller's original module when that
+  module's labels copy a whole secret.
 - Secrets never enter either projection: the redaction pass in §2 replaces them
   before any renderer runs.
 - A consumer that treats a projection as authoritative has stepped outside this
@@ -75,8 +83,12 @@ Redaction is structural, not textual:
   document and whole-value replacement would erase it entirely for every
   consumer;
 - the rule has **no length threshold**: a one- or two-byte secret is redacted
-  exactly like a long one. Redaction in canonicalization follows the same
-  no-threshold rule, so a copy cannot survive in the image and then be hidden
+  exactly like a long one. The projection rule and the canonical-image rule
+  differ here: canonicalization refuses only a heap string EQUAL to a whole
+  stored secret, so a label that merely CONTAINS a secret as a substring DOES
+  survive in the image and is hidden only by the projections (a recorded
+  residual risk, see `layout.md` §3.1). A copy that IS a whole secret cannot
+  survive in the image at all — the encode refuses it — so it is never hidden
   only by the projections;
 - a replacement can create a new secret by joining the text around it, so the
   canonicalizer repeats the pass until the text is clean. When the marker itself
@@ -114,7 +126,10 @@ Structural names are the exception, in both directions:
   unit names, environment names, identifier names or blob media types. They are
   part of the module's identity: rewriting them would change what the module
   means, and two names that collapse onto the marker would create a duplicate
-  field the encoder must refuse.
+  field the encoder must refuse. It does, however, REFUSE a name that IS a
+  whole stored secret (`infinity/encode`, R2-INF-CANON-02): such a name is
+  never stored, so the image never carries it. A name that merely contains a
+  secret is stored verbatim (see `layout.md` §3.1).
 - the projections **do redact** those names, because an export must not carry a
   copy. A projection is therefore lossy for a module that embeds a secret inside
   such a name; a consumer that needs the exact names reads the AINF image
@@ -177,8 +192,8 @@ syntax = "proto3";
 package active.infinity.v1;
 
 message Module {
-  bytes content_hash = 1;    // Blake3-256 of the canonical AINF image
-  uint64 total_size = 2;     // canonical AINF image size in bytes
+  bytes content_hash = 1;    // Blake3-256 of the redacted canonical AINF image
+  uint64 total_size = 2;     // redacted canonical AINF image size in bytes
   Value root = 3;            // omitted when the module has no root
   repeated Binding bindings = 4;
   Provenance provenance = 5; // omitted when absent
@@ -271,7 +286,12 @@ oneof follows the same rule; kinds are never renumbered.
 The Protobuf form is a **view**, not a second canonical form. Content addressing,
 signatures and streaming all use the AINF image. A consumer that needs to verify
 what it received fetches the AINF bytes, checks them with `validate` or
-`validate_canonical`, and compares the hash with `Module.content_hash`.
+`validate_canonical`, and compares the hash with `Module.content_hash` — where
+the AINF bytes are the REDACTED canonical image's bytes, not the caller's
+original module's: `Module.content_hash` is the hash of the image the
+projection was built from, reproducible by encoding `canonical_redacted` of
+the module. A consumer that hashes its own unredacted module and compares
+will see a mismatch whenever the module's labels copy a whole secret.
 
 ### 4.4 Envelope difference from JSON
 

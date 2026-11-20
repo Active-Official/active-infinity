@@ -13,22 +13,29 @@ use active_infinity::{
 const SECRET: &str = "hunter2-canary";
 
 /// A module whose value plane copies the secret in every text position.
+///
+/// R2-INF-CANON-02 rework 2 F4: every copy CONTAINS the secret rather than
+/// equaling it, so the module still encodes and the pre-redaction image
+/// exists -- `redact_image` is again exercised on an image that carries a
+/// secret. A whole-secret copy in any of these positions would refuse the
+/// encode; the equality-refusal cases live in
+/// `tests/r2_inf_canon_02_tests.rs`.
 fn copied_everywhere() -> InfinityModule {
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(SECRET.into()));
-    let copy = module.push(Inode::Str(SECRET.to_string()));
+    let copy = module.push(Inode::Str(format!("copy-{SECRET}")));
     let partial = module.push(Inode::Str(format!("prefix-{SECRET}-suffix")));
-    let ident = module.push(Inode::Ident(SECRET.to_string()));
+    let ident = module.push(Inode::Ident(format!("ident-{SECRET}")));
     let env = module.push(Inode::Env {
-        name: SECRET.to_string(),
+        name: format!("env-{SECRET}"),
         default: Some(secret),
     });
     let interpolated = module.push(Inode::Interpolate {
-        parts: vec![InterpPart::Literal(SECRET.to_string())],
+        parts: vec![InterpPart::Literal(format!("interp-{SECRET}"))],
     });
     let app = module.push(Inode::Table {
         fields: vec![
-            (SECRET.to_string(), copy),
+            (format!("field-{SECRET}"), copy),
             ("partial".to_string(), partial),
             ("ident".to_string(), ident),
             ("env".to_string(), env),
@@ -39,7 +46,7 @@ fn copied_everywhere() -> InfinityModule {
         fields: vec![("app".to_string(), app), ("secret".to_string(), secret)],
     });
     module.set_root(Some(root));
-    module.bind(SECRET, app);
+    module.bind(format!("bind-{SECRET}"), app);
     module
 }
 
@@ -69,12 +76,11 @@ fn texts(image: &[u8]) -> Vec<String> {
 
 #[test]
 fn a_redacted_image_holds_no_text_that_contains_the_secret() {
-    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
-    // labels copy the whole secret), so the image is produced from the
-    // redacted module; redact_image over it must still be a fixed point
-    // that holds no text containing the secret.
-    let image =
-        encode(&interop::redact_module(&copied_everywhere()).expect("redact")).expect("encode");
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again (its
+    // copies contain the secret rather than equal it), so `redact_image`
+    // is fed the pre-redaction image that carries a secret -- not an
+    // already-redacted one.
+    let image = encode(&copied_everywhere()).expect("encode");
     let redacted = interop::redact_image(&image).expect("redact");
     let leaked: Vec<String> = texts(&redacted)
         .into_iter()
@@ -84,22 +90,28 @@ fn a_redacted_image_holds_no_text_that_contains_the_secret() {
         leaked.is_empty(),
         "redacted image still carries: {leaked:?}"
     );
+    // No text redacts to exactly the marker now: every copy contains the
+    // secret with a distinct prefix, so each redacts to
+    // `<prefix>-***SECRET***`. The marker's presence inside the texts is
+    // the equivalent pin (a whole-secret `Str` value, the one surface that
+    // redacted to exactly the marker, can no longer encode).
     assert!(
         texts(&redacted)
             .iter()
-            .any(|text| text == interop::SECRET_MARKER),
+            .any(|text| text.contains(interop::SECRET_MARKER)),
         "the marker replaces the copies"
     );
 }
 
 #[test]
 fn a_redacted_image_is_canonical_and_validates() {
-    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
-    // labels copy the whole secret), so the redacted image is produced
-    // from the redacted module; it must still validate, still be a fixed
-    // point, still hash, and redact_image must leave it unchanged.
-    let redacted =
-        encode(&interop::redact_module(&copied_everywhere()).expect("redact")).expect("encode");
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again, so the
+    // redacted image is produced from the pre-redaction image by
+    // `redact_image` (not from the redacted module); it must still
+    // validate, still be a fixed point, still hash, and `redact_image`
+    // must leave it unchanged.
+    let image = encode(&copied_everywhere()).expect("encode");
+    let redacted = interop::redact_image(&image).expect("redact");
     validate_canonical(&redacted, Default::default()).expect("canonical");
     assert_eq!(
         encode(&decode(&redacted).expect("decode")).expect("re-encode"),
@@ -111,14 +123,14 @@ fn a_redacted_image_is_canonical_and_validates() {
 
 #[test]
 fn a_module_redacted_in_memory_matches_the_byte_form() {
-    // R2-INF-CANON-02, Option A: the raw module no longer encodes, so the
-    // byte form is produced from the redacted module; the in-memory and
-    // byte paths must still agree, and the redacted image must be a fixed
-    // point of redact_image (it already carries no secret).
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again, so the
+    // byte form is the redaction of the raw image -- the in-memory and
+    // byte paths must agree on a module that carries a secret, not on an
+    // already-redacted one.
     let module = copied_everywhere();
     let in_memory = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
-    let image = interop::redact_image(&in_memory).expect("redact");
-    assert_eq!(image, in_memory);
+    let image = encode(&module).expect("encode");
+    assert_eq!(interop::redact_image(&image).expect("redact"), in_memory);
 }
 
 #[test]

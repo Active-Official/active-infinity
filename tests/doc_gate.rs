@@ -638,12 +638,12 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         "layout spec must name the classes with no migration path"
     );
     assert!(
-        flat.contains("four classes that have no migration path"),
-        "layout spec must count four no-migration classes, not three"
+        flat.contains("five classes that have no migration path"),
+        "layout spec must count five no-migration classes, not four"
     );
     assert!(
-        flat.contains("All four classes require editing the source"),
-        "layout spec must state that all four classes require editing the source"
+        flat.contains("All five classes require editing the source"),
+        "layout spec must state that all five classes require editing the source"
     );
     assert!(
         flat.contains("interleaved annotation chains over 128 edges"),
@@ -668,6 +668,18 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
     assert!(
         flat.contains("shorten the chain to 128 edges or fewer"),
         "layout spec must give the shorten-the-chain guidance for the >128-edge class"
+    );
+    assert!(
+        flat.contains("annotation key work exceeds 80 MiB"),
+        "layout spec must name the annotation-key-work no-migration class"
+    );
+    assert!(
+        flat.contains("consolidate or remove constraint annotations"),
+        "layout spec must give the consolidate-or-remove guidance for the key-work class"
+    );
+    assert!(
+        flat.contains("exactly 4096 whose re-encode grows a promoted secret child"),
+        "layout spec must name the exactly-4096 promoted-secret-child sub-case of the depth class"
     );
 }
 
@@ -848,6 +860,9 @@ fn layout_spec_documents_every_structural_refusal_a_legacy_image_can_produce() {
     // in the table: it is the canonical proof, not a structural refusal,
     // and it HAS a migration path (re-encode). When a new structural
     // refusal is found, add its row here AND its class to section 1.2.
+    // Follow-up 4 F1 (HIGH) + F2 (MEDIUM): the fifth class
+    // (annotation key work) and the exactly-4096 Shape B sub-case
+    // join the table below.
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
     let paragraph = spec
         .split("\n\n")
@@ -860,9 +875,14 @@ fn layout_spec_documents_every_structural_refusal_a_legacy_image_can_produce() {
             "combined content-plus-annotation depth is over 4096",
         ),
         (
+            "infinity/depth",
+            "exactly 4096 whose re-encode grows a promoted secret child",
+        ),
+        (
             "infinity/limit",
             "interleaved annotation chains over 128 edges",
         ),
+        ("infinity/limit", "annotation key work exceeds 80 MiB"),
         (
             "infinity/unit-ref",
             "images with a named unit that spells a built-in name",
@@ -885,11 +905,19 @@ fn compatibility_latest_released_wire_version_matches_the_release_record() {
     // never shipped -- v2.4.2, the latest release, carries FORMAT_MINOR
     // = 0, and the 1.1/1.2 entries sit under `## Unreleased` in the
     // changelog. The compatibility contract must say 1.0 is the latest
-    // released format, and the changelog's released sections must agree:
-    // the `## 2.4.2` section says the format "stayed 1.0", and no
-    // released section carries a "format is now 1.1/1.2" entry. The
-    // fixture docstring in `tests/dialect_version_tests.rs` agrees (the
-    // released 2.4.2 encoder produced a format 1.0 image).
+    // released format.
+    // R2-INF-CANON-01 dialect-bump follow-up 4 F3 (MEDIUM-LOW): the
+    // release-record half of that test was spliced by hard-coded
+    // headings -- `split("## 2.4.2")` checked a stale section once a
+    // later release was appended after it (the ascending order), and
+    // never inspected the newest release when one was inserted before
+    // 2.4.0; `.split("## 2.4.0").expect(...)` was dead (split always
+    // yields an item). The gate now finds the highest `## X.Y.Z`
+    // heading, whatever the section order, and asserts that section's
+    // format entry; it no longer asserts that no released section
+    // carries a 1.1/1.2 entry -- that historical fact must become false
+    // when 1.1 ships. When the next release ships with a new format,
+    // update the pinned phrase below to that release's format entry.
     let compatibility =
         fs::read_to_string(repo_path("docs/hardening/COMPATIBILITY.md")).expect("compatibility");
     let flat = compatibility.replace('\n', " ");
@@ -902,14 +930,15 @@ fn compatibility_latest_released_wire_version_matches_the_release_record() {
         "compatibility must state that 1.1 and 1.2 are unreleased development formats"
     );
     let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("changelog exists");
+    // The Unreleased block is the text after the `## Unreleased` heading
+    // up to the next `## ` heading (any release), not up to a hard-coded
+    // version.
     let unreleased = changelog
         .split("## Unreleased")
         .nth(1)
         .expect("changelog must carry an Unreleased section");
-    let unreleased = unreleased
-        .split("## 2.4.0")
-        .next()
-        .expect("changelog must carry a 2.4.0 section after Unreleased");
+    let unreleased_end = unreleased.find("\n## ").unwrap_or(unreleased.len());
+    let unreleased = &unreleased[..unreleased_end];
     assert!(
         unreleased.contains("format is now 1.1"),
         "the Unreleased changelog section must carry the 1.1 format entry"
@@ -918,28 +947,49 @@ fn compatibility_latest_released_wire_version_matches_the_release_record() {
         unreleased.contains("format is now 1.2"),
         "the Unreleased changelog section must carry the 1.2 format entry"
     );
-    let released = changelog
-        .split("## 2.4.2")
-        .nth(1)
-        .expect("changelog must carry a 2.4.2 release section");
-    assert!(
-        !released.contains("format is now 1.1"),
-        "no released changelog section may carry a 1.1 format entry"
-    );
-    assert!(
-        !released.contains("format is now 1.2"),
-        "no released changelog section may carry a 1.2 format entry"
-    );
-    let release_2_4_2 = released
-        .split("## CLI 0.3.1")
-        .next()
-        .expect("changelog must carry a CLI 0.3.1 section after 2.4.2");
+    // The newest release is the highest `## X.Y.Z` heading by semver.
+    // `## CLI 0.3.1` is not a bare version heading (its first token is
+    // `CLI`), so it is skipped, not parsed as a release.
+    let mut highest: Option<((u32, u32, u32), String)> = None;
+    for section in changelog.split("\n## ").skip(1) {
+        let first_line = section.lines().next().unwrap_or("");
+        let version_token = first_line.split_whitespace().next().unwrap_or("");
+        let mut nums = version_token.split('.');
+        let parsed = match (nums.next(), nums.next(), nums.next(), nums.next()) {
+            (Some(major), Some(minor), Some(patch), None) => {
+                match (
+                    major.parse::<u32>(),
+                    minor.parse::<u32>(),
+                    patch.parse::<u32>(),
+                ) {
+                    (Ok(major), Ok(minor), Ok(patch)) => Some((major, minor, patch)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(version) = parsed else {
+            continue;
+        };
+        let body = section.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+        let is_highest = match &highest {
+            None => true,
+            Some((held, _)) => version > *held,
+        };
+        if is_highest {
+            highest = Some((version, body.to_string()));
+        }
+    }
+    let (version, body) = highest.expect("changelog must carry a ## X.Y.Z release section");
     // The phrase spans a line break, and the changelog is CRLF: flatten
     // first, or the pinned phrase carries a stray '\r' and never matches.
-    let release_2_4_2 = release_2_4_2.replace("\r\n", " ").replace('\n', " ");
+    let body = body.replace("\r\n", " ").replace('\n', " ");
     assert!(
-        release_2_4_2.contains("the format stayed 1.0"),
-        "the 2.4.2 release section must record that the format stayed 1.0"
+        body.contains("the format stayed 1.0"),
+        "the newest release section (## {}.{}.{}) must record that the format stayed 1.0",
+        version.0,
+        version.1,
+        version.2
     );
     let dialect_tests = fs::read_to_string(repo_path("tests/dialect_version_tests.rs"))
         .expect("dialect tests exist");

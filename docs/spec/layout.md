@@ -99,7 +99,7 @@ legacy 1.1 dialect, and the legacy 1.0 dialect, and refuses any other
 dialect with `infinity/dialect` before parsing any record. A 1.0 or 1.1
 image is structurally valid but not canonical under 1.2: it migrates by
 re-encoding, which writes the 1.2 header and a new content hash — except
-four classes that have no migration path. All four classes require editing
+five classes that have no migration path. All five classes require editing
 the source — a plain rebuild fails, because the current encoder refuses
 each of these shapes too: interleaved annotation chains over 128 edges
 (refused by both decode modes with `infinity/limit`, kind
@@ -107,11 +107,17 @@ each of these shapes too: interleaved annotation chains over 128 edges
 a named unit that spells a built-in name (refused as `infinity/unit-ref`,
 §4.7; rename the unit), images whose annotation `Constraint { expr }`
 closes a cycle with the content graph (refused by both decode modes with
-`infinity/cycle`; remove or re-point the annotation), and images whose
+`infinity/cycle`; remove or re-point the annotation), images whose
 combined content-plus-annotation depth is over 4096 (refused by both
 decode modes with `infinity/depth`; shorten the chain, move the
 annotation to a shallower subject, or move the secret locator out of the
-deepest node).
+deepest node; an image at exactly 4096 whose re-encode grows a promoted
+secret child is in the same class — a SecretRef to a literal-only
+Interpolate at the deepest node gains a promoted Secret child, making
+the encoded depth 4097), and images whose annotation key work exceeds 80
+MiB (refused by both decode modes with `infinity/limit`, kind
+`annotation key work`; consolidate or remove constraint annotations, or
+reduce the number of tied subjects, then rebuild).
 The dialect changes only when the meaning of an existing id changes, which
 the versioning rules forbid (§10), or when a canonical-form rule changes,
 which moves the dialect version instead.

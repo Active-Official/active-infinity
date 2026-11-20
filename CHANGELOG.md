@@ -16,8 +16,8 @@
   1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
   structurally valid but not canonical under 1.2: migrate by decoding
   leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
-  storing the 1.2 image, which has a new content hash — except four classes
-  that have no migration path. All four classes require editing the source
+  storing the 1.2 image, which has a new content hash — except five classes
+  that have no migration path. All five classes require editing the source
   — a plain rebuild fails, because the current encoder refuses each of
   these shapes too: interleaved annotation chains over 128 edges (refused
   by both decode modes with `infinity/limit`, kind `annotation depth`;
@@ -25,11 +25,17 @@
   spells a built-in name (refused as `infinity/unit-ref`, see below;
   rename the unit), and images whose annotation `Constraint { expr }`
   closes a cycle with the content graph (refused by both decode modes with
-  `infinity/cycle`; remove or re-point the annotation), and images whose
+  `infinity/cycle`; remove or re-point the annotation), images whose
   combined content-plus-annotation depth is over 4096 (refused by both
   decode modes with `infinity/depth`; shorten the chain, move the
   annotation to a shallower subject, or move the secret locator out of the
-  deepest node).
+  deepest node; an image at exactly 4096 whose re-encode grows a promoted
+  secret child is in the same class — a SecretRef to a literal-only
+  Interpolate at the deepest node gains a promoted Secret child, making
+  the encoded depth 4097), and images whose annotation key work exceeds 80
+  MiB (refused by both decode modes with `infinity/limit`, kind
+  `annotation key work`; consolidate or remove constraint annotations, or
+  reduce the number of tied subjects, then rebuild).
   A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
   the signature covers the 1.1 bytes, so re-encoding invalidates it --
   re-sign the 1.2 image instead. The 1.2 preimage also commits to the

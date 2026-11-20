@@ -35,14 +35,16 @@ header-only); the vectors are not a frozen suite. `tests/vectors/invalid`
 holds one image per declared failure code, so a change that silently accepts
 a previously rejected class fails the suite.
 
-Legacy coverage is the four fixtures `tests/fixtures/dialect-1_0.ainf`,
+Legacy coverage is the six fixtures `tests/fixtures/dialect-1_0.ainf`,
 `tests/fixtures/dialect-1_1.ainf`,
-`tests/fixtures/dialect-1_0-annotation-cycle.ainf` and
-`tests/fixtures/dialect-1_0-combined-depth.ainf` plus the migration tests
+`tests/fixtures/dialect-1_0-annotation-cycle.ainf`,
+`tests/fixtures/dialect-1_0-combined-depth.ainf`,
+`tests/fixtures/dialect-1_0-annotation-key-work.ainf` and
+`tests/fixtures/dialect-1_0-shape-b-exact-4096.ainf` plus the migration tests
 in `tests/dialect_version_tests.rs`: a stored 1.0 or 1.1 image still
 validates structurally under the lenient options and migrates to the
-current form by lenient decode → `encode` → store — except the four
-classes with no migration path (see `docs/spec/layout.md` §1.2). All four
+current form by lenient decode → `encode` → store — except the five
+classes with no migration path (see `docs/spec/layout.md` §1.2). All five
 classes require editing the source — a plain rebuild fails, because the
 current encoder refuses each of these shapes too: interleaved annotation
 chains over 128 edges (shorten the chain to 128 edges or fewer), a named
@@ -50,7 +52,11 @@ unit spelling a built-in name (rename the unit), an annotation
 `Constraint { expr }` that closes a cycle with the content graph (remove
 or re-point the annotation), and a combined content-plus-annotation depth
 over 4096 (shorten the chain, move the annotation to a shallower subject,
-or move the secret locator out of the deepest node). Older corpus bytes live in git history (`git show
+or move the secret locator out of the deepest node; an image at exactly
+4096 whose re-encode grows a promoted secret child is in the same class),
+and images whose annotation key work exceeds 80 MiB (consolidate or remove
+constraint annotations, or reduce the number of tied subjects, then rebuild).
+Older corpus bytes live in git history (`git show
 <pre-bump commit>:tests/vectors/...`); there is no frozen `v1` suite and
 the vectors were never moved to one.
 
@@ -72,7 +78,10 @@ shorten the chain to 128 edges or fewer and rebuild from the edited source
 content-plus-annotation depth is over 4096 is reported the same way;
 shorten the chain, move the annotation to a shallower subject, or move the
 secret locator out of the deepest node, and rebuild from the edited source
-— the new encoder refuses the same shape (`infinity/depth`).
+— the new encoder refuses the same shape (`infinity/depth`). The same class
+covers an image at exactly 4096 whose re-encode grows a promoted secret child.
+
+A store holding an image whose annotation key work exceeds 80 MiB is reported the same way; consolidate or remove constraint annotations, or reduce the number of tied subjects, then rebuild from the edited source — the new encoder refuses the same shape (`infinity/limit`, kind `annotation key work`).
 
 ## Active RPC (ARP1)
 

@@ -888,7 +888,7 @@ pub const DIALECT_HASH_GOLDEN: u64 = 0xd88b_ecc2_cd76_e657;
 /// 1.0 image carries this value. It stays accepted by [`is_accepted_dialect`]
 /// so a store full of 1.0 images keeps loading under a 1.2 decoder; a 1.0
 /// image is valid but not canonical under 1.2, and migrates by re-encoding,
-/// except the four no-migration classes documented on
+/// except the five no-migration classes documented on
 /// [`DIALECT_HASH_GOLDEN_1_1`], which apply to 1.0 images as well.
 /// Remove this acceptance only at a future major version, never silently.
 pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
@@ -900,8 +900,8 @@ pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
 /// canonical-form text into the hash. It stays accepted by
 /// [`is_accepted_dialect`] so a store full of 1.1 images keeps loading
 /// under a 1.2 decoder; a 1.1 image is valid but not canonical under 1.2,
-/// and migrates by lenient decode followed by re-encoding -- except four
-/// classes that have no migration path. All four classes require editing
+/// and migrates by lenient decode followed by re-encoding -- except five
+/// classes that have no migration path. All five classes require editing
 /// the source -- a plain rebuild fails, because the current encoder
 /// refuses each of these shapes too: (1) interleaved annotation chains
 /// over 128 edges, refused by both decode modes with `Error::Limit {
@@ -916,7 +916,12 @@ pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
 /// content-plus-annotation depth is over 4096, refused by both decode
 /// modes with `Error::Depth` (`infinity/depth`; shorten the chain, move
 /// the annotation to a shallower subject, or move the secret locator out
-/// of the deepest node). Legacy acceptance only passes the dialect gate;
+/// of the deepest node; an image at exactly 4096 whose re-encode grows a
+/// promoted secret child is in the same class); (5) images whose annotation
+/// key work exceeds 80 MiB, refused by both decode modes with `Error::Limit {
+/// kind: "annotation key work" }` (`infinity/limit`; consolidate or remove
+/// constraint annotations, or reduce the number of tied subjects, then rebuild).
+/// Legacy acceptance only passes the dialect gate;
 /// the decoder's own checks still apply. Remove this acceptance only at
 /// a future major version, never silently.
 pub const DIALECT_HASH_GOLDEN_1_1: u64 = 0x23f9_4360_a471_a63e;

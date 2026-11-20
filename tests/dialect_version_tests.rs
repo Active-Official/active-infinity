@@ -34,13 +34,17 @@
 //! wire and encode boundaries. The 1.1 dialect
 //! (`0x23f9_4360_a471_a63e`, the old golden) stays accepted, so stored 1.1
 //! images migrate the same way — lenient decode → `encode` → store the 1.2
-//! image — except the four classes with no migration path: interleaved
+//! image — except the five classes with no migration path: interleaved
 //! annotation chains over 128 edges (refused by both decode modes),
 //! images with a named unit spelling a built-in (`infinity/unit-ref`),
 //! images whose annotation `Constraint { expr }` closes a cycle with the
 //! content graph (refused by both decode modes with `infinity/cycle`),
-//! and images whose combined content-plus-annotation depth is over 4096
-//! (refused by both decode modes with `infinity/depth`). All four classes
+//! images whose combined content-plus-annotation depth is over 4096
+//! (refused by both decode modes with `infinity/depth`; an image at
+//! exactly 4096 whose re-encode grows a promoted secret child is in the
+//! same class), and images whose annotation key work exceeds 80 MiB
+//! (refused by both decode modes with `infinity/limit`, kind
+//! `annotation key work`). All five classes
 //! require editing the source — a plain rebuild fails, because the
 //! current encoder refuses each of these shapes too.
 //!
@@ -80,6 +84,35 @@
 //! combined depth 4097. It has no migration path — both decode modes
 //! refuse it with `infinity/depth`, and the current encoder refuses the
 //! same source — so it must be edited, not rebuilt.
+//!
+//! The 1.0 annotation-key-work fixture is
+//! `tests/fixtures/dialect-1_0-annotation-key-work.ainf`: a 914,816-byte image
+//! produced by the released 2.4.2 encoder (format 1.0, dialect
+//! `0x7782_d0ea_5e28_b75d`, content hash
+//! `9755123ec1f2ab6f6963a29f64686c61df150537868becf9608fc1a0d11956d9`),
+//! the key-work module (root `Int(0)`, one shared 900,000-byte `Str`, 200
+//! children each with a `Constraint { expr }` to it, two tied `Array`
+//! subjects annotated `Intent("same")`): 204 nodes, 202 annotations.
+//! It has no migration path — both decode modes and the current encoder
+//! refuse it with `infinity/limit`, kind `annotation key work` (limit
+//! 80 MiB) — so it must be edited, not rebuilt: consolidate or remove
+//! constraint annotations, or reduce the number of tied subjects.
+//!
+//! The 1.0 Shape B fixture is
+//! `tests/fixtures/dialect-1_0-shape-b-exact-4096.ainf`: a 164,088-byte image
+//! built with a promotion-disabled derivative of the released 2.4.2
+//! encoder (format 1.0, dialect `0x7782_d0ea_5e28_b75d`, content hash
+//! `093ef25341e4cf30767503b135c743ee1ac9f3901c976fbbd4e6049b7b733779`),
+//! the Shape B module (a depth-4096 chain ending in a `SecretRef` to a
+//! literal-only `Interpolate`): content depth exactly 4096. No released
+//! encoder emits this image (promotion exists since 1.1.0 and appends
+//! the Secret child that makes the encoded depth 4097), so it is
+//! foreign/hand-planted, as the follow-up-3 review's own proof image is.
+//! It has no migration path — the canonical proof's re-encode grows the
+//! promoted secret child, so both decode modes refuse it with
+//! `infinity/depth`, and the current encoder refuses the same source —
+//! so it must be edited, not rebuilt: move the secret locator out of the
+//! deepest node.
 
 use active_infinity::layout::{
     is_accepted_dialect, Header, DIALECT_CANONICAL_TEXT, DIALECT_HASH_GOLDEN,
@@ -89,7 +122,7 @@ use active_infinity::layout::{
 use active_infinity::stream::{encode_stream, FrameKind, StreamDecoder};
 use active_infinity::{
     decode_with, encode, hash_image, validate, validate_canonical, validate_with, AnnotationKind,
-    DecodeOpts, InfinityModule, Inode, UnOp, UnitTag,
+    DecodeOpts, Error, InfinityModule, Inode, InterpPart, UnOp, UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -678,5 +711,188 @@ fn a_format_1_0_image_with_a_combined_depth_over_the_ceiling_is_refused() {
     // migration exists: the source must be edited, not rebuilt.
     let error = encode(&combined_depth_module())
         .expect_err("the current encoder must refuse the over-ceiling source");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+}
+
+/// The 1.0 annotation-key-work fixture, produced by the released 2.4.2 encoder.
+const LEGACY_1_0_KEY_WORK_FIXTURE: &[u8] =
+    include_bytes!("fixtures/dialect-1_0-annotation-key-work.ainf");
+
+/// The F1 key-work module: root `Int(0)`, one shared 900,000-byte `Str`,
+/// 200 children each with a `Constraint { expr }` to it, two tied `Array`
+/// subjects (the same 200 children) annotated `Intent("same")`.
+/// Same construction as the fixture builder.
+fn key_work_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    let shared = module.push(Inode::Str("x".repeat(900_000)));
+    let mut children = Vec::with_capacity(200);
+    for i in 0..200 {
+        let child = module.push(Inode::Int(i));
+        module.annotate(
+            child,
+            AnnotationKind::Constraint {
+                source: "true".to_string(),
+                expr: shared,
+            },
+        );
+        children.push(child);
+    }
+    for _ in 0..2 {
+        let array = module.push(Inode::Array {
+            elements: children.clone(),
+        });
+        module.annotate(array, AnnotationKind::Intent("same".to_string()));
+    }
+    module.set_root(Some(root));
+    module
+}
+
+/// Assert `error` is the annotation-key-work refusal at the 80 MiB budget
+/// (`MAX_KEY_WORK_BYTES`, a fixed const, not a `Limits` field -- there is
+/// no operator escape).
+fn assert_key_work_refusal(error: &Error) {
+    assert_eq!(error.code(), "infinity/limit", "{error:?}");
+    match error {
+        Error::Limit { kind, limit } => {
+            assert_eq!(
+                *kind, "annotation key work",
+                "the refusal names the key-work budget"
+            );
+            assert_eq!(*limit, 80 << 20, "the refusal names the 80 MiB budget");
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_format_1_0_image_with_annotation_key_work_over_the_budget_is_refused() {
+    // R2-INF-CANON-01 dialect-bump follow-up 4 F1 (HIGH): a released
+    // 2.4.2 encoder could produce a canonical 1.0 image whose 200
+    // constraint expressions to one shared 900 KB string charge 200 x
+    // ~900 KB against the 80 MiB key-work budget. The budget is a fixed
+    // const, not a `Limits` field, so there is no operator escape -- and
+    // none of the four documented classes applied, so the operator had no
+    // edit to make. The lenient modes accept the image (it is
+    // structurally valid), but the default modes and the current encoder
+    // refuse it with `infinity/limit`, kind `annotation key work`.
+    let header = Header::parse(LEGACY_1_0_KEY_WORK_FIXTURE).expect("the 1.0 header parses");
+    assert_eq!(
+        (header.major, header.minor),
+        (1, 0),
+        "the fixture is format 1.0"
+    );
+    assert_eq!(
+        header.dialect_hash, DIALECT_HASH_GOLDEN_1_0,
+        "the fixture carries the legacy 1.0 dialect"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(LEGACY_1_0_KEY_WORK_FIXTURE).expect("hash the fixture")
+        ),
+        "9755123ec1f2ab6f6963a29f64686c61df150537868becf9608fc1a0d11956d9",
+        "the fixture bytes hash to the pinned 2.4.2 content hash"
+    );
+    validate_with(LEGACY_1_0_KEY_WORK_FIXTURE, lenient())
+        .expect("lenient validation must accept the structurally valid 1.0 image");
+    let decoded = decode_with(LEGACY_1_0_KEY_WORK_FIXTURE, lenient())
+        .expect("lenient decode must accept the structurally valid 1.0 image");
+    assert_eq!(
+        decoded.node_count(),
+        204,
+        "the fixture holds the 204-node key-work module"
+    );
+    let error = validate(LEGACY_1_0_KEY_WORK_FIXTURE)
+        .expect_err("plain validation must refuse the over-budget 1.0 image");
+    assert_key_work_refusal(&error);
+    let error = decode_with(LEGACY_1_0_KEY_WORK_FIXTURE, DecodeOpts::default())
+        .expect_err("default decode must refuse the over-budget 1.0 image");
+    assert_key_work_refusal(&error);
+    // And the current encoder refuses the same source, so no re-encode
+    // migration exists: the source must be edited, not rebuilt.
+    let error = encode(&key_work_module())
+        .expect_err("the current encoder must refuse the over-budget source");
+    assert_key_work_refusal(&error);
+}
+
+/// The 1.0 Shape B fixture, built with a promotion-disabled derivative of
+/// the released 2.4.2 encoder (no released encoder emits this shape).
+const LEGACY_1_0_SHAPE_B_FIXTURE: &[u8] =
+    include_bytes!("fixtures/dialect-1_0-shape-b-exact-4096.ainf");
+
+/// The F2 Shape B module: a depth-4096 chain ending in a `SecretRef` to a
+/// literal-only `Interpolate` (SecretRef at depth 4095, Interpolate at
+/// depth 4096, 4094 Unary nodes above the SecretRef). Same construction as
+/// the fixture builder and the follow-up-3 module test.
+fn shape_b_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("hunter-2".to_string())],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let mut cur = secret_ref;
+    for _ in 0..4094 {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    module
+}
+
+#[test]
+fn a_format_1_0_shape_b_image_at_exactly_4096_is_refused_with_depth() {
+    // R2-INF-CANON-01 dialect-bump follow-up 4 F2 (MEDIUM): a
+    // structurally valid 1.0 image at exactly content depth 4096 whose
+    // deepest node is a SecretRef to a literal-only Interpolate. The
+    // canonical proof's re-encode grows a promoted secret child, making
+    // the encoded depth 4097 -- a ceiling, not a canonicality answer --
+    // so the default modes must report `infinity/depth`, not
+    // `infinity/not-canonical`. Before the fix they reported
+    // not-canonical, and class 4 as worded ("depth is over 4096") did
+    // not cover the image either.
+    let header = Header::parse(LEGACY_1_0_SHAPE_B_FIXTURE).expect("the 1.0 header parses");
+    assert_eq!(
+        (header.major, header.minor),
+        (1, 0),
+        "the fixture is format 1.0"
+    );
+    assert_eq!(
+        header.dialect_hash, DIALECT_HASH_GOLDEN_1_0,
+        "the fixture carries the legacy 1.0 dialect"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(LEGACY_1_0_SHAPE_B_FIXTURE).expect("hash the fixture")
+        ),
+        "093ef25341e4cf30767503b135c743ee1ac9f3901c976fbbd4e6049b7b733779",
+        "the fixture bytes hash to the pinned content hash"
+    );
+    validate_with(LEGACY_1_0_SHAPE_B_FIXTURE, lenient())
+        .expect("lenient validation must accept the structurally valid 1.0 image");
+    let decoded = decode_with(LEGACY_1_0_SHAPE_B_FIXTURE, lenient())
+        .expect("lenient decode must accept the structurally valid 1.0 image");
+    assert_eq!(
+        decoded.node_count(),
+        4096,
+        "the fixture holds the 4096-node Shape B module"
+    );
+    let error = validate(LEGACY_1_0_SHAPE_B_FIXTURE)
+        .expect_err("plain validation must refuse the exactly-4096 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    match &error {
+        Error::Depth { limit } => {
+            assert_eq!(*limit, 4096, "the refusal names the default depth ceiling")
+        }
+        other => panic!("expected Error::Depth, got {other:?}"),
+    }
+    let error = decode_with(LEGACY_1_0_SHAPE_B_FIXTURE, DecodeOpts::default())
+        .expect_err("default decode must refuse the exactly-4096 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    // And the current encoder refuses the same source, so no re-encode
+    // migration exists: the source must be edited, not rebuilt.
+    let error = encode(&shape_b_module())
+        .expect_err("the current encoder must refuse the promoted 4097-deep source");
     assert_eq!(error.code(), "infinity/depth", "{error:?}");
 }

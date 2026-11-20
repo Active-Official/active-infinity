@@ -182,6 +182,11 @@ impl<'a> Validated<'a> {
             .map_err(|error| match error {
                 // A ceiling is not a canonicality answer.
                 Error::Limit { .. } => error,
+                // R2-INF-CANON-01 dialect-bump follow-up 4 F2 (MEDIUM):
+                // the re-encode can hit the depth ceiling when promotion
+                // grows a child past 4096 (Shape B) -- that is a depth
+                // refusal, not a canonicality verdict.
+                Error::Depth { .. } => error,
                 _ => Error::NotCanonical,
             })?;
             if image != buf {

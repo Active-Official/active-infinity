@@ -111,6 +111,16 @@ have no migration path: the new validator refuses them
 Shorten the chain, move the annotation to a shallower subject, or move the
 secret locator out of the deepest node, and rebuild from the edited source
 — the new encoder refuses the same shape — instead of exporting them.
+An image at exactly 4096 whose re-encode grows a promoted secret child is in the
+same class: a SecretRef to a literal-only Interpolate at the deepest node gains a
+promoted Secret child, making the encoded depth 4097.
+
+Images whose annotation key work exceeds 80 MiB likewise have
+no migration path: the new validator refuses them
+(`infinity/limit`, kind `annotation key work`), and the store reports them as "absent or unreadable".
+Consolidate or remove constraint annotations, or reduce the number of tied
+subjects, then rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
 
 ## Rollback
 

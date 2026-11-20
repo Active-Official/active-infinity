@@ -18,8 +18,8 @@
 
 use active_infinity::{
     content_hash_hex, decode, decode_with, encode, validate, validate_canonical, AnnotationKind,
-    DecodeOpts, Error, InfinityModule, Inode, InterpPart, Limits, NodeId, SecretBytes, UnOp,
-    UnitTag,
+    DecodeOpts, Error, InfinityModule, Inode, InterpPart, Limits, NodeId, PatchOp, SecretBytes,
+    UnOp, UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -2097,9 +2097,12 @@ fn p24_interleaved_content_annotation_cycle_refuses_both_decodes() {
 /// pass on the pre-fix code identically. The observable gate for #7
 /// is the lib unit test
 /// `prepare_remap_moves_text_without_secrets_and_clones_it_with_secrets`
-/// (`src/canonical.rs`), which asserts the test-only clone-bytes
-/// counter on one `prepare` per branch: no-secrets clones nothing,
-/// secrets-present clones exactly the text.
+/// (`src/canonical.rs`), which asserts the test-only counters on one
+/// `prepare` per branch: no-secrets moves one annotation and clones
+/// nothing, secrets-present moves nothing and clones exactly the
+/// text (the moved counter is rework 12 finding F5, LOW: the
+/// rework-11 clone-bytes assertion on the no-secrets branch was
+/// vacuous, because the counter is never noted on that branch).
 #[test]
 fn p25_large_annotation_text_survives_prepare_verbatim_on_both_remap_branches() {
     let text = "t".repeat(8 << 20);
@@ -2247,6 +2250,358 @@ fn p26_indistinguishable_annotation_expression_nodes_have_one_address() {
         forward.structurally_eq(&reversed),
         "R2-INF-CANON-01 rework 11 #1: the two build orders must be structurally equal (post-fix)"
     );
+}
+
+/// Rework 12 finding F1 (HIGH): the incoming-annotation-reference
+/// digest identified a referrer by its NON-INJECTIVE primary key, so
+/// two referrers that differ only in secret placement (or in a
+/// field-name separator collision) shared digest inputs -- the
+/// R2-INF-CANON-01 bug reintroduced on the incoming side. The two
+/// `Int(7)` nodes below tie on every outgoing component; they are
+/// referenced by referrers whose primary keys are equal but whose
+/// framed keys differ. Pre-fix the digests are equal, the tie falls
+/// back to the arena id, and the two builds encode to two addresses.
+/// Post-fix the digest hashes the referrer's framed key, so the two
+/// builds converge to one address. Three referrer shapes, each its
+/// own sub-case: (a) a different secret at the same field, (b) the
+/// same two secrets in swapped positions, (c) a field-name/separator
+/// collision (`Patch(Rename)` writes `from` + `to` bare in the
+/// unframed render, so `("ab", "c")` and `("a", "bc")` render alike
+/// but frame differently).
+#[test]
+fn p27_incoming_digest_uses_the_referrer_framed_key() {
+    fn check(forward: &InfinityModule, reversed: &InfinityModule, what: &str) {
+        let a = assert_fixed_point(forward, &format!("p27 {what} forward"));
+        let b = assert_fixed_point(reversed, &format!("p27 {what} reversed"));
+        println!(
+            "p27 {what} forward hash : {}",
+            content_hash_hex(&a).unwrap()
+        );
+        println!(
+            "p27 {what} reversed hash: {}",
+            content_hash_hex(&b).unwrap()
+        );
+        println!("p27 {what} bytes equal: {}", a == b);
+        assert_eq!(
+            a, b,
+            "R2-INF-CANON-01 rework 12 F1: two build orders of one module encode to two addresses ({what})"
+        );
+        assert_eq!(
+            content_hash_hex(&a).unwrap(),
+            content_hash_hex(&b).unwrap(),
+            "R2-INF-CANON-01 rework 12 F1: the two build orders must share one content hash ({what})"
+        );
+        assert!(
+            forward.structurally_eq(reversed),
+            "R2-INF-CANON-01 rework 12 F1: the two build orders must be structurally equal (post-fix) ({what})"
+        );
+    }
+    // Shared skeleton: root Int(0); two Int(7) + Intent("E") referents
+    // whose roles swap between builds; two referrers, each one
+    // Constraint{"p"} to one referent.
+    fn referents(module: &mut InfinityModule) -> (NodeId, NodeId) {
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        (first, second)
+    }
+    fn link(module: &mut InfinityModule, r1: NodeId, r2: NodeId, first: NodeId, second: NodeId) {
+        module.annotate(
+            r1,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: first,
+            },
+        );
+        module.annotate(
+            r2,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: second,
+            },
+        );
+    }
+    // (a) A different secret at the same field: Table{a: Secret(X)}
+    // vs Table{a: Secret(Y)}. Primary keys are both
+    // "{1:a=SECRET,}" (every secret folds to the literal); framed
+    // keys carry each secret's Blake3 digest at its position.
+    fn secret_value_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let (first, second) = referents(&mut module);
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let build_table = |module: &mut InfinityModule, secret: &str| {
+            let s = module.push(Inode::Secret(SecretBytes::from(secret)));
+            module.push(Inode::Table {
+                fields: vec![("a".to_string(), s)],
+            })
+        };
+        let r_x = build_table(&mut module, "secret-X-value-001");
+        let r_y = build_table(&mut module, "secret-Y-value-001");
+        link(&mut module, r_x, r_y, first, second);
+        module
+    }
+    check(
+        &secret_value_module(false),
+        &secret_value_module(true),
+        "secret-value referrers",
+    );
+    // (b) The same two secrets in swapped positions:
+    // Array[Secret(X), Secret(Y)] vs Array[Secret(Y), Secret(X)].
+    // Primary keys are both "[SECRET,SECRET,]" (position-blind);
+    // framed keys carry the digests in order.
+    fn secret_position_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let (first, second) = referents(&mut module);
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let build_array = |module: &mut InfinityModule, a: &str, b: &str| {
+            let s1 = module.push(Inode::Secret(SecretBytes::from(a)));
+            let s2 = module.push(Inode::Secret(SecretBytes::from(b)));
+            module.push(Inode::Array {
+                elements: vec![s1, s2],
+            })
+        };
+        let r_xy = build_array(&mut module, "secret-X-value-001", "secret-Y-value-001");
+        let r_yx = build_array(&mut module, "secret-Y-value-001", "secret-X-value-001");
+        link(&mut module, r_xy, r_yx, first, second);
+        module
+    }
+    check(
+        &secret_position_module(false),
+        &secret_position_module(true),
+        "secret-position referrers",
+    );
+    // (c) A field-name/separator collision: Patch(Rename) writes
+    // `from` + `to` bare in the unframed render, so ("ab", "c") and
+    // ("a", "bc") both render "pnabc"; framed they are "pn2:ab1:c"
+    // vs "pn1:a2:bc".
+    fn rename_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let (first, second) = referents(&mut module);
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let r_ab_c = module.push(Inode::Patch(PatchOp::Rename {
+            from: "ab".to_string(),
+            to: "c".to_string(),
+        }));
+        let r_a_bc = module.push(Inode::Patch(PatchOp::Rename {
+            from: "a".to_string(),
+            to: "bc".to_string(),
+        }));
+        link(&mut module, r_ab_c, r_a_bc, first, second);
+        module
+    }
+    check(
+        &rename_module(false),
+        &rename_module(true),
+        "rename-path referrers",
+    );
+}
+
+/// Rework 12 finding F2 (HIGH): the rework-11 fix covered only
+/// asymmetric referrers; coupled symmetric ties still fell back to
+/// arena id. Two referrers `Array[root]` with one `Constraint{"p"}`
+/// each, pointing at two content-equal, annotation-equal referents:
+/// the referrers tie (equal primary AND framed keys) and the
+/// referents tie (equal incoming digests, since the referrers' keys
+/// are equal), so pre-fix the annotation table records the pairing
+/// in arena order and the two builds encode to different bytes --
+/// directly falsifying the spec sentence "Only subjects identical in
+/// ... AND incoming annotation references fall back to arena id, and
+/// those are interchangeable". Post-fix the annotation table is
+/// canonicalised over the symmetric group (the lexicographically
+/// smallest table over the tied groups' permutations), so both builds
+/// converge to one address.
+#[test]
+fn p28_coupled_symmetric_ties_have_one_address() {
+    fn symmetric_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let a = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: first,
+            },
+        );
+        let b = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            b,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: second,
+            },
+        );
+        module
+    }
+    let forward = symmetric_module(false);
+    let reversed = symmetric_module(true);
+    let a = assert_fixed_point(&forward, "p28 forward");
+    let b = assert_fixed_point(&reversed, "p28 reversed");
+    println!("p28 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p28 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p28 bytes equal: {}", a == b);
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 12 F2: two build orders of one module encode to two addresses (coupled symmetric ties)"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 12 F2: the two build orders must share one content hash (coupled symmetric ties)"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 12 F2: the two build orders must be structurally equal (post-fix) (coupled symmetric ties)"
+    );
+}
+
+/// Rework 12 finding F2 (HIGH), group-size-3 case: three symmetric
+/// referrers and three symmetric referents -- the search must cover
+/// 3! x 3! = 36 joint permutations, not just the size-2 swap. All
+/// three rotations of the pairing are one module in three arena
+/// orders and must encode to one address.
+#[test]
+fn p28b_three_way_symmetric_ties_have_one_address() {
+    fn symmetric_module(rotation: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let mut referents = Vec::new();
+        for _ in 0..3 {
+            let s = module.push(Inode::Int(7));
+            module.annotate(s, AnnotationKind::Intent("E".to_string()));
+            referents.push(s);
+        }
+        for i in 0..3 {
+            let r = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                r,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: referents[(i + rotation) % 3],
+                },
+            );
+        }
+        module
+    }
+    let modules: Vec<InfinityModule> = (0..3).map(symmetric_module).collect();
+    let images: Vec<Vec<u8>> = modules
+        .iter()
+        .enumerate()
+        .map(|(rotation, module)| assert_fixed_point(module, &format!("p28b rotation {rotation}")))
+        .collect();
+    println!(
+        "p28b hashes: {} / {} / {}",
+        content_hash_hex(&images[0]).unwrap(),
+        content_hash_hex(&images[1]).unwrap(),
+        content_hash_hex(&images[2]).unwrap()
+    );
+    assert_eq!(
+        images[0], images[1],
+        "R2-INF-CANON-01 rework 12 F2: rotations 0 and 1 of one module encode to two addresses (three-way symmetric ties)"
+    );
+    assert_eq!(
+        images[0], images[2],
+        "R2-INF-CANON-01 rework 12 F2: rotations 0 and 2 of one module encode to two addresses (three-way symmetric ties)"
+    );
+    assert!(
+        modules[0].structurally_eq(&modules[1]),
+        "R2-INF-CANON-01 rework 12 F2: rotations 0 and 1 must be structurally equal (post-fix) (three-way symmetric ties)"
+    );
+    assert!(
+        modules[0].structurally_eq(&modules[2]),
+        "R2-INF-CANON-01 rework 12 F2: rotations 0 and 2 must be structurally equal (post-fix) (three-way symmetric ties)"
+    );
+}
+
+/// Rework 12 finding F2 (HIGH), bound case (added by the rework-12
+/// takeover worker): the search bound must be enforced BEFORE the
+/// permutations are enumerated, not after. Ten symmetric referrers
+/// and ten symmetric referents are one 10! = 3,628,800-permutation
+/// search -- past the 4096 joint-permutation bound -- so the encode
+/// must fail closed with `infinity/encode` instead of materialising
+/// millions of permutations first. (The predecessor's loop called
+/// `all_permutations` and only then checked the joint product, so
+/// this shape spent hundreds of megabytes and seconds before the
+/// bound refused it; the factorial is now counted first.)
+#[test]
+fn p28c_ten_way_symmetric_ties_fail_closed_past_the_search_bound() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Int(0));
+    module.set_root(Some(root));
+    let mut referents = Vec::new();
+    for _ in 0..10 {
+        let s = module.push(Inode::Int(7));
+        module.annotate(s, AnnotationKind::Intent("E".to_string()));
+        referents.push(s);
+    }
+    for referent in &referents {
+        let r = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            r,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: *referent,
+            },
+        );
+    }
+    let start = std::time::Instant::now();
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "R2-INF-CANON-01 rework 12 F2: the over-bound tie search must fail closed with infinity/encode; got {error:?}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonicalisation search bound"),
+                "R2-INF-CANON-01 rework 12 F2: the refusal must name the search bound; got {error}"
+            );
+        }
+        Ok(_) => panic!(
+            "R2-INF-CANON-01 rework 12 F2: ten coupled symmetric ties (10! permutations) must fail closed past the search bound, not encode"
+        ),
+    }
+    println!("p28c over-bound search refused in {:?}", start.elapsed());
 }
 
 /// A unary chain of `depth` nodes: the leaf `Int` is depth `depth`, the

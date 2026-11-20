@@ -571,15 +571,16 @@ canonical image reproduces it byte for byte:
    finding #1), so two subjects differing only in an expression
    node's own annotations still order by the digest instead of
    falling back to arena id.
-   The sharing-structure digest is appended last (rework 6 finding
-   #2): a Blake3 hash of the subject's combined graph walked once
-   per occurrence, marking each node first-visit or repeat with the
+   The sharing-structure digest is appended before the
+   incoming-annotation-reference digest (rework 6 finding #2): a
+   Blake3 hash of the subject's combined graph walked once per
+   occurrence, marking each node first-visit or repeat with the
    position of its first visit, so two subjects that differ only in
    which node is shared -- `Array[W, W]` vs `Array[P, Q]` with W/P/Q
    equal -- still order by structure instead of falling back to arena
    id. The incoming-annotation-reference digest is appended after it
    (rework 11 finding #1): a Blake3 hash of the sorted (source,
-   referring-subject content key) pairs for every constraint
+   referring-subject framed key) pairs for every constraint
    annotation whose expression is the subject, skipping the subject's
    own annotations, so two subjects that differ only in which
    annotations point AT them -- two content-equal, annotation-equal
@@ -587,8 +588,14 @@ canonical image reproduces it byte for byte:
    referrers instead of falling back to arena id. Only subjects
    identical in framed render, own annotations, descendant
    annotations, annotation-expression annotations, sharing structure
-   AND incoming annotation references fall back to arena id, and
-   those are interchangeable. An annotation-expression
+   AND incoming annotation references are canonicalised over the
+   symmetric group instead of falling back to arena id (rework 12
+   finding F2): the annotation table is enumerated over the tied
+   subjects' permutations and the lexicographically smallest table
+   wins, bounded to 4096 joint permutations and 256 MiB of search
+   work; past the bound the encode fails closed with
+   `infinity/encode` instead of ordering by arena id. Subjects that
+   survive that canonicalisation are interchangeable. An annotation-expression
    cycle is refused with `infinity/cycle` at encode time. No path may
    carry more than 128 annotation edges
    (`MAX_ANNOTATION_SIGNATURE_DEPTH`); see §6.1 for the cap and its

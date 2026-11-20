@@ -9,7 +9,8 @@
   stale `+secret-digests` clause with the framed tie-break the fix actually
   implements: tied subjects order by the framed render plus the
   length-prefixed redacted annotation parts plus the subtree-annotation
-  digest plus the sharing-structure digest, with no path carrying more than
+  digest plus the sharing-structure digest plus the
+  incoming-annotation-reference digest, with no path carrying more than
   128 annotation edges. Two tied-secret modules that encoded differently
   before this bump now share one content hash. The 1.2 dialect is
   `0xd88b_ecc2_cd76_e657`; the 1.1 dialect (`0x23f9_4360_a471_a63e`) and the
@@ -43,6 +44,11 @@
   spec), so renaming a built-in spelling changes the dialect instead of
   shipping silently; the follow-up re-pin moved the golden from
   `0xe4a4_7eb6_8ae8_5acb` to `0xd88b_ecc2_cd76_e657`.
+  The descriptor text (`DIALECT_CANONICAL_TEXT`) still lists only the
+  four older components: adding the incoming-annotation-reference
+  digest (and the symmetric-group canonicalisation of surviving ties)
+  to the descriptor and moving the golden is a follow-up (rework 12
+  finding F3, MEDIUM), not part of this change.
 
 - **A named unit that spells a built-in name is refused (INF-UNIT-03 §4.7).**
   `Named("seconds")` and the built-in `Seconds` share a `name()` spelling,

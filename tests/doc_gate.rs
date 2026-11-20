@@ -232,6 +232,10 @@ fn layout_spec_documents_the_annotation_key_work_budget() {
         "layout spec must name the incoming-annotation-reference digest (rework 11 #1)"
     );
     assert!(
+        spec.contains("symmetric group"),
+        "layout spec must name the symmetric-group canonicalisation of surviving ties (rework 12 F2)"
+    );
+    assert!(
         spec.contains("MAX_PASS_DIGEST_MEMO_BYTES"),
         "layout spec must name the pass digest memo cap (rework 4 #3)"
     );

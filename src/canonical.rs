@@ -708,7 +708,13 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     let annotations: Vec<Annotation> = if secret_literals.is_empty() {
         deduped_annotations
             .into_iter()
-            .map(remap_annotation)
+            .map(|annotation| {
+                // Rework 12 finding F5 (LOW): the moved counter makes
+                // the no-secrets half of the remap gate fail-able.
+                #[cfg(test)]
+                note_remap_annotation_moved();
+                remap_annotation(annotation)
+            })
             .collect()
     } else {
         deduped_annotations
@@ -2136,6 +2142,16 @@ struct KeyWork {
     /// constraint's expression is always rendered framed -- so no mode
     /// is part of the key.
     subtree_annotation_digests: HashMap<NodeId, [u8; 32]>,
+    /// Framed content keys of referring nodes, memoised for the pass
+    /// (rework 12 finding F1, HIGH): the incoming-annotation-reference
+    /// digest identifies a referrer by its framed (injective) key, and
+    /// a referrer with a ~1 MiB key referenced a hundred times must be
+    /// rendered once, not a hundred times. Bounded like the retained
+    /// keys (`MAX_ANNOTATION_KEY_BYTES`): past the cap a key is
+    /// rendered fresh (and charged) on each use instead of stored.
+    framed_keys: HashMap<NodeId, String>,
+    /// Bytes held by `framed_keys`.
+    framed_keys_bytes: usize,
     /// Work charged so far in this pass, in bytes (see
     /// `MAX_KEY_WORK_BYTES`).
     spent: usize,
@@ -2147,6 +2163,8 @@ impl KeyWork {
             secret_digests: HashMap::new(),
             subtree_digests: HashMap::new(),
             subtree_annotation_digests: HashMap::new(),
+            framed_keys: HashMap::new(),
+            framed_keys_bytes: 0,
             spent: 0,
         }
     }
@@ -2162,6 +2180,31 @@ impl KeyWork {
             });
         }
         Ok(())
+    }
+
+    /// A node's framed (injective) content key, memoised for the pass
+    /// (rework 12 finding F1, HIGH).
+    ///
+    /// The render is real work: a successful exact render is uncharged
+    /// by the renderer itself (it is a kept key, counted by
+    /// `MAX_ANNOTATION_KEY_BYTES`), so its bytes are charged here,
+    /// once, when first computed. A subtree past the 1 MiB render
+    /// budget takes the digest path, whose walk the subtree digest
+    /// already charged; the 65-byte key charge beside it is
+    /// negligible. Past the memo cap the key is rendered fresh (and
+    /// charged) on each use instead of stored, so the memo stays
+    /// bounded and the budget still accounts for the work.
+    fn framed_key(&mut self, nodes: &[crate::ir::Inode], id: NodeId) -> Result<String> {
+        if let Some(key) = self.framed_keys.get(&id) {
+            return Ok(key.clone());
+        }
+        let key = content_key_framed(nodes, id, self)?;
+        self.charge(key.len())?;
+        if self.framed_keys_bytes.saturating_add(key.len()) <= MAX_ANNOTATION_KEY_BYTES {
+            self.framed_keys_bytes = self.framed_keys_bytes.saturating_add(key.len());
+            self.framed_keys.insert(id, key.clone());
+        }
+        Ok(key)
     }
 }
 
@@ -2538,10 +2581,14 @@ fn reset_subtree_digest_root_frame_hashed_bytes() {
 // moves each annotation text when no secret applies and clones it
 // when secrets are present (rework 10 finding #7, LOW). The counter
 // is noted once per annotation cloned on that branch, with the
-// annotation's text bytes (Intent text, or Constraint source). The
-// gate asserts 0 cloned bytes on the no-secrets branch and exactly
-// the text on the secrets-present branch (rework 11 finding #3,
-// LOW). The counter is compiled out entirely outside `cfg(test)`.
+// annotation's text bytes (Intent text, or Constraint source). It
+// gates only the secrets-present branch (cloned == exactly the text):
+// the old rework-11 gate asserted 0 cloned bytes on the no-secrets
+// branch too, but that half was vacuous -- the counter is never noted
+// on that branch, so it reads 0 whether the branch moves or clones
+// (rework 12 finding F5, LOW). The no-secrets half is gated by the
+// moved counter (`REMAP_ANNOTATION_MOVED`) instead. The counter is
+// compiled out entirely outside `cfg(test)`.
 // (A plain comment, not rustdoc: rustdoc does not document macro
 // invocations, and a /// here warns unused_doc_comments.)
 #[cfg(test)]
@@ -2570,6 +2617,82 @@ fn note_remap_annotation_cloned_bytes(bytes: usize) {
 #[cfg(test)]
 fn reset_remap_annotation_cloned_bytes() {
     REMAP_ANNOTATION_CLONED_BYTES.with(|total| total.set(0));
+}
+
+// Test-only count of annotations the remap MOVES (rework 12 finding
+// F5, LOW): the rework-11 gate's "no-secrets" half could not fail,
+// because `REMAP_ANNOTATION_CLONED_BYTES` is only noted on the
+// secrets-present branch. The moved counter is noted in the move arm,
+// so a plain module asserts moved == 1 and cloned == 0, and a
+// secreted module asserts moved == 0 and cloned == text.len().
+// Honest limitation (rework 11 record section 32.5): no counter can
+// catch a clone reintroduced INSIDE the move branch without a note
+// site -- the counter proves the move arm is taken, not what it does.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static REMAP_ANNOTATION_MOVED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `REMAP_ANNOTATION_MOVED`.
+#[cfg(test)]
+fn remap_annotation_moved() -> usize {
+    REMAP_ANNOTATION_MOVED.with(|total| total.get())
+}
+
+/// Test-only record of one annotation moved by the remap.
+#[cfg(test)]
+fn note_remap_annotation_moved() {
+    REMAP_ANNOTATION_MOVED.with(|total| total.set(total.get() + 1));
+}
+
+/// Test-only reset of `REMAP_ANNOTATION_MOVED`.
+/// A test that asserts on it must reset it first -- otherwise moves
+/// counted by an earlier test on the same thread leak into the reading
+/// (same reason as `reset_remap_annotation_cloned_bytes`).
+#[cfg(test)]
+fn reset_remap_annotation_moved() {
+    REMAP_ANNOTATION_MOVED.with(|total| total.set(0));
+}
+
+// Test-only total of the bytes actually fed to the Blake3 hasher by
+// `incoming_annotation_reference_digest`, per thread (same pattern as
+// `REMAP_ANNOTATION_CLONED_BYTES`): the digest must charge the pass
+// work budget BEFORE hashing each pair (rework 12 finding F4,
+// MEDIUM), so the hashed bytes can never exceed the budget by more
+// than one pair. The counter is noted once per pair hashed, with
+// that pair's bytes (source + key + 16). The counter is compiled out
+// entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static INCOMING_DIGEST_HASHED_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `INCOMING_DIGEST_HASHED_BYTES`.
+#[cfg(test)]
+fn incoming_digest_hashed_bytes() -> usize {
+    INCOMING_DIGEST_HASHED_BYTES.with(|total| total.get())
+}
+
+/// Test-only record of bytes hashed by the incoming digest: one call
+/// per (source, key) pair actually fed to the hasher.
+#[cfg(test)]
+fn note_incoming_digest_hashed_bytes(bytes: usize) {
+    INCOMING_DIGEST_HASHED_BYTES.with(|total| total.set(total.get() + bytes));
+}
+
+/// Test-only reset of `INCOMING_DIGEST_HASHED_BYTES`.
+/// A test that asserts on it must reset it first -- otherwise bytes
+/// hashed by an earlier test on the same thread leak into the reading
+/// (same reason as `reset_remap_annotation_cloned_bytes`).
+#[cfg(test)]
+fn reset_incoming_digest_hashed_bytes() {
+    INCOMING_DIGEST_HASHED_BYTES.with(|total| total.set(0));
 }
 
 /// Test-only text bytes of one annotation: the bytes the remap clones
@@ -3677,15 +3800,25 @@ fn content_key_framed(
 /// renderer uses), so ordering tied subjects by arena id would let construction
 /// order leak into the canonical bytes. The framed render is injective; the id
 /// then only orders subtrees that render identically, which are interchangeable.
+///
+/// The return value is the surviving ties: the maximal subgroups of
+/// one primary-key run whose full framed keys are equal, so no content
+/// component distinguishes them (rework 12 finding F2, HIGH). The
+/// caller (`canonical_order`) canonicalises the annotation table over
+/// those groups instead of leaving the arena-id fallback in place.
+/// The return (rather than an extra parameter) keeps the function at
+/// six parameters, under clippy's seven-parameter limit. (Rework 12
+/// finding F1 removed the `key_index` parameter: the incoming digest
+/// renders the referrer's framed key directly, so the primary-key
+/// index is no longer needed here.)
 fn break_key_ties(
     nodes: &[crate::ir::Inode],
     keys: &[String],
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
-    key_index: &HashMap<NodeId, usize>,
     entries: &mut [(usize, NodeId)],
     total: &mut usize,
     work: &mut KeyWork,
-) -> Result<()> {
+) -> Result<Vec<Vec<NodeId>>> {
     // Rework 11 finding #1 (HIGH): the inverted annotation index
     // (expression -> the constraint annotations that reference it),
     // built lazily on the first tie group: with no ties there is no
@@ -3693,6 +3826,10 @@ fn break_key_ties(
     // the same `&Annotation` references the per-subject index holds,
     // so building it costs one scan of the annotation list per call.
     let mut incoming: Option<HashMap<NodeId, Vec<&Annotation>>> = None;
+    // Rework 12 finding F2 (HIGH): the subgroups that survive every
+    // content component (equal full framed keys), reported to the
+    // caller for the symmetric-group canonicalisation.
+    let mut surviving: Vec<Vec<NodeId>> = Vec::new();
     let mut start = 0;
     while start < entries.len() {
         let mut end = start + 1;
@@ -3700,6 +3837,17 @@ fn break_key_ties(
             end += 1;
         }
         if end - start > 1 {
+            // Rework 12 finding F4 (MEDIUM): the incoming-index build
+            // is work too -- one unit per annotation examined, charged
+            // to the pass budget when the build runs (the first tie
+            // group only; later groups reuse the built index, and the
+            // second `break_key_ties` call rebuilds it, charging
+            // again). The build is an uncharged O(annotations) scan
+            // otherwise.
+            if incoming.is_none() {
+                let examined: usize = annotation_index.values().map(|anns| anns.len()).sum();
+                work.charge(examined)?;
+            }
             let incoming = incoming.get_or_insert_with(|| {
                 let mut map: HashMap<NodeId, Vec<&Annotation>> = HashMap::new();
                 for anns in annotation_index.values() {
@@ -3808,25 +3956,31 @@ fn break_key_ties(
                 // two canonical, fixed-point addresses for one content
                 // (the review's p26 shape: `Int(7)` + `Intent("E")`
                 // referenced by `p` + `r` vs `q`). The digest hashes
-                // the sorted (source, referring-subject content key)
+                // the sorted (source, referring-subject framed key)
                 // pairs for every constraint annotation whose
                 // expression is the subject, skipping the subject's own
                 // annotations (already in the signature) and skipping
-                // self-references. The referring key is the content
-                // key, never an arena id, so the digest is the same for
-                // both arena orders of one module; the pairs are
+                // self-references. The referring key is the framed
+                // (injective) key, never an arena id and never the
+                // non-injective primary key (rework 12 finding F1,
+                // HIGH: the primary key folds every secret to
+                // `SECRET`, so two referrers differing only in secret
+                // placement shared the digest); the digest is the same
+                // for both arena orders of one module. The pairs are
                 // sorted, so the review's "rank" is subsumed by the
                 // multiset -- each entry is one distinct referring
                 // annotation, and no separate rank field is needed.
                 // It is computed fresh per tied subject and charged to
-                // the pass work budget; it changes tie-break bytes for
-                // tied subjects whose incoming references differ, so it
+                // the pass work budget; each referrer's framed key is
+                // memoised per pass in `KeyWork` and charged when first
+                // rendered. It changes tie-break bytes for tied
+                // subjects whose incoming references differ, so it
                 // ships under dialect 2 (see the record, section 32).
                 // Incoming CONTENT edges are NOT covered yet (the
                 // review's "generalize later"); a subject referenced
                 // only by content edges can still tie to the arena id.
                 let incoming_digest =
-                    incoming_annotation_reference_digest(incoming, keys, key_index, entry.1, work)?;
+                    incoming_annotation_reference_digest(incoming, nodes, entry.1, work)?;
                 key.push('#');
                 key.push_str(&crate::ir::hash_hex(&incoming_digest));
                 *total = total.saturating_add(key.len());
@@ -3841,11 +3995,34 @@ fn break_key_ties(
             if framed.len() > 1 {
                 entries[start..end]
                     .sort_by(|a, b| framed[&a.1].cmp(&framed[&b.1]).then_with(|| a.1.cmp(&b.1)));
+                // Record the maximal subgroups with equal framed keys:
+                // after the sort they are consecutive runs. Duplicates
+                // (one node, many annotations) collapse to one member.
+                // A subgroup of one distinct node is not a tie.
+                let mut run_start = start;
+                while run_start < end {
+                    let mut run_end = run_start + 1;
+                    while run_end < end
+                        && framed[&entries[run_end].1] == framed[&entries[run_start].1]
+                    {
+                        run_end += 1;
+                    }
+                    let mut members: Vec<NodeId> = entries[run_start..run_end]
+                        .iter()
+                        .map(|entry| entry.1)
+                        .collect();
+                    members.sort();
+                    members.dedup();
+                    if members.len() > 1 {
+                        surviving.push(members);
+                    }
+                    run_start = run_end;
+                }
             }
         }
         start = end;
     }
-    Ok(())
+    Ok(surviving)
 }
 
 /// The redacted annotations attached to one root, in a fixed order,
@@ -4667,7 +4844,7 @@ fn subtree_annotation_digest(
 }
 
 /// The incoming-annotation-reference digest of a subject (rework 11
-/// finding #1, HIGH).
+/// finding #1, HIGH; rework 12 finding F1, HIGH).
 ///
 /// The framed render, the annotation signature, the subtree-annotation
 /// digest and the sharing-structure digest all expand a subject's
@@ -4676,24 +4853,30 @@ fn subtree_annotation_digest(
 /// that agree on all of those can still differ in which annotations
 /// point AT them, and the tie then fell back to the arena id. This
 /// digest closes that last gap for annotation references: a Blake3
-/// hash of the sorted (source, referring-subject content key) pairs
+/// hash of the sorted (source, referring-subject FRAMED key) pairs
 /// for every constraint annotation whose expression is the subject.
-/// The referring key is the content key, never an arena id, so the
-/// digest is arena-independent; the pairs are sorted, so the digest
-/// is over the multiset of referring annotations. A subject's own
-/// outgoing annotations are skipped (they are already in its
-/// signature) and a self-reference is skipped with them. The hashed
-/// bytes are charged to the pass work budget, failing closed past
-/// `MAX_KEY_WORK_BYTES`; a referring node with no content key is an
-/// internal error, reported as `Error::Encode`, never a panic.
+/// The referring key is the framed (injective) key, never an arena id
+/// and never the non-injective primary key: the primary key folds
+/// every secret to the literal `SECRET`, so two referrers differing
+/// only in secret placement -- or in a field name that contains a
+/// render separator -- shared digest inputs, reintroducing the
+/// R2-INF-CANON-01 bug on the incoming side (rework 12 finding F1).
+/// The framed key is memoised per pass in `KeyWork` (`framed_key`)
+/// and its render charged to the pass work budget when first
+/// computed, so a ~1 MiB referrer referenced a hundred times is
+/// rendered once. The pairs are sorted, so the digest is over the
+/// multiset of referring annotations. A subject's own outgoing
+/// annotations are skipped (they are already in its signature) and a
+/// self-reference is skipped with them. The hashed bytes are charged
+/// to the pass work budget, failing closed past
+/// `MAX_KEY_WORK_BYTES`.
 fn incoming_annotation_reference_digest(
     incoming: &HashMap<NodeId, Vec<&Annotation>>,
-    keys: &[String],
-    key_index: &HashMap<NodeId, usize>,
+    nodes: &[crate::ir::Inode],
     subject: NodeId,
     work: &mut KeyWork,
 ) -> Result<[u8; 32]> {
-    let mut refs: Vec<(&str, &str)> = Vec::new();
+    let mut refs: Vec<(&str, String)> = Vec::new();
     if let Some(annotations) = incoming.get(&subject) {
         for annotation in annotations {
             // Skip the subject's own outgoing annotations: they are
@@ -4705,17 +4888,13 @@ fn incoming_annotation_reference_digest(
             let AnnotationKind::Constraint { source, .. } = &annotation.kind else {
                 unreachable!("the incoming index holds constraint annotations only");
             };
-            let Some(position) = key_index.get(&annotation.node).copied() else {
-                return Err(Error::Encode(
-                    "incoming annotation reference has no content key",
-                ));
-            };
-            let Some(key) = keys.get(position) else {
-                return Err(Error::Encode(
-                    "incoming annotation reference has no content key",
-                ));
-            };
-            refs.push((source.as_str(), key.as_str()));
+            // Rework 12 finding F1 (HIGH): the referrer's FRAMED key,
+            // never its primary key. The primary key is non-injective
+            // (every secret folds to `SECRET`; a field name can contain
+            // the separators), so two referrers differing only in secret
+            // placement shared this digest's inputs.
+            let framed = work.framed_key(nodes, annotation.node)?;
+            refs.push((source.as_str(), framed));
         }
     }
     // Sort by (source, referring key): the digest is over the multiset
@@ -4724,18 +4903,26 @@ fn incoming_annotation_reference_digest(
     // annotation list is deduped), so no separate rank field is needed.
     refs.sort();
     let mut hasher = blake3::Hasher::new();
-    let mut fed = 0usize;
     for (source, key) in &refs {
         // Length-prefixed framing, the same convention as the signature
         // parts: an unframed join would let two different (source, key)
         // pairs collide (pass 2, #2).
+        // Rework 12 finding F4 (MEDIUM): charge BEFORE hashing each
+        // pair. The old code hashed every pair and charged once at the
+        // end, so one node with 100,000 distinct-source constraints at
+        // a 1 MiB key hashed ~100 GB of Blake3 before the single charge
+        // failed. The charge is the pair's bytes (source + key + 16);
+        // the pair that would exceed the budget is never hashed, so the
+        // hashed bytes stay within the budget plus one pair.
+        let pair = source.len().saturating_add(key.len()).saturating_add(16);
+        work.charge(pair)?;
         hasher.update(&source.len().to_le_bytes());
         hasher.update(source.as_bytes());
         hasher.update(&key.len().to_le_bytes());
         hasher.update(key.as_bytes());
-        fed = fed.saturating_add(source.len() + key.len() + 16);
+        #[cfg(test)]
+        note_incoming_digest_hashed_bytes(pair);
     }
-    work.charge(fed)?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -4839,6 +5026,356 @@ fn sharing_structure_digest(
 /// contract used to live only in `prepare`, so any other caller handing
 /// in duplicates changed tie-break signatures and the selected order for
 /// the same content.
+/// Maximum joint permutations the symmetric-group canonicalisation
+/// enumerates (rework 12 finding F2, HIGH): the product of the
+/// factorials of the surviving tie groups. Past it the encode fails
+/// closed with `infinity/encode` rather than ordering by arena id.
+/// 4096 covers twelve independent pairs (2^12) or one group of 7
+/// (7! = 5040 is past it, so a single group of 7 fails closed -- the
+/// bound is on the JOINT product, and a 7-group is 5040 on its own).
+const MAX_TIE_CANONICALISATION_PERMUTATIONS: usize = 4096;
+
+/// Maximum candidate search work, in (nodes + annotations) per
+/// candidate, before the canonicalisation fails closed. The walk is
+/// O(nodes) and the table build O(annotations log annotations) per
+/// candidate; this bound keeps a pathological module from spending
+/// minutes in the search.
+const MAX_TIE_CANONICALISATION_WORK: usize = 256 << 20;
+
+/// All permutations of a tie group's members, in lexicographic order
+/// (members must already be sorted). Used to enumerate the symmetric
+/// group of one tied group.
+fn all_permutations(members: &[NodeId]) -> Vec<Vec<NodeId>> {
+    fn next_permutation(values: &mut [NodeId]) -> bool {
+        if values.len() < 2 {
+            return false;
+        }
+        let mut i = values.len() - 2;
+        loop {
+            if values[i] < values[i + 1] {
+                break;
+            }
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+        }
+        let mut j = values.len() - 1;
+        while values[j] <= values[i] {
+            j -= 1;
+        }
+        values.swap(i, j);
+        values[i + 1..].reverse();
+        true
+    }
+    let mut result = Vec::new();
+    let mut current: Vec<NodeId> = members.to_vec();
+    loop {
+        result.push(current.clone());
+        if !next_permutation(&mut current) {
+            break;
+        }
+    }
+    result
+}
+
+/// Merge surviving-tie groups that share a member into the true
+/// symmetric groups (rework 12 finding F2, HIGH): a node can be tied
+/// in the subjects call and in the expressions call with different
+/// member sets, but the permutation must be one assignment for the
+/// node, so overlapping groups are one group. Singletons are not
+/// ties. The result is sorted by first member, so the enumeration
+/// order is deterministic.
+fn merge_tie_groups(mut groups: Vec<Vec<NodeId>>) -> Vec<Vec<NodeId>> {
+    let mut norm: Vec<Vec<NodeId>> = Vec::new();
+    for mut group in groups.drain(..) {
+        group.sort();
+        group.dedup();
+        if group.len() > 1 {
+            norm.push(group);
+        }
+    }
+    let mut merged: Vec<Vec<NodeId>> = Vec::new();
+    for group in norm {
+        let mut acc = group;
+        let mut rest: Vec<Vec<NodeId>> = Vec::new();
+        for other in merged.drain(..) {
+            if other.iter().any(|node| acc.contains(node)) {
+                acc.extend(other);
+            } else {
+                rest.push(other);
+            }
+        }
+        acc.sort();
+        acc.dedup();
+        rest.push(acc);
+        merged = rest;
+    }
+    merged.sort_by(|a, b| a[0].cmp(&b[0]));
+    merged
+}
+
+/// Iterative pre-order walk from the roots (moved out of
+/// `canonical_order` so the tie canonicalisation can re-walk each
+/// candidate): push children reversed so the first child is visited
+/// first; each node is visited once, at its first root.
+fn preorder_walk(nodes: &[Inode], roots: &[NodeId]) -> Result<Vec<NodeId>> {
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut seen = vec![false; nodes.len()];
+    for root in roots {
+        if root.index() >= nodes.len() {
+            return Err(Error::EncodeDangling(root.0));
+        }
+        let mut stack = vec![*root];
+        while let Some(id) = stack.pop() {
+            if seen[id.index()] {
+                continue;
+            }
+            seen[id.index()] = true;
+            order.push(id);
+            let children = nodes[id.index()].children();
+            for child in children.into_iter().rev() {
+                if child.index() >= nodes.len() {
+                    return Err(Error::EncodeDangling(child.0));
+                }
+                if !seen[child.index()] {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    Ok(order)
+}
+
+/// Distinct nodes per primary-key run, in current order, with each
+/// node's entry count. The entries list is sorted by (key, id), so a
+/// run is a maximal run of equal keys and entries for one node (one
+/// per annotation on it) are identical, consecutive pairs.
+fn distinct_runs(entries: &[(usize, NodeId)], keys: &[String]) -> Vec<Vec<(usize, NodeId, usize)>> {
+    let mut runs: Vec<Vec<(usize, NodeId, usize)>> = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        let mut j = i + 1;
+        while j < entries.len() && keys[entries[j].0] == keys[entries[i].0] {
+            j += 1;
+        }
+        let mut distinct: Vec<(usize, NodeId, usize)> = Vec::new();
+        for (key_idx, node) in &entries[i..j] {
+            if let Some(last) = distinct.last_mut() {
+                if last.1 == *node {
+                    last.2 += 1;
+                    continue;
+                }
+            }
+            distinct.push((*key_idx, *node, 1));
+        }
+        runs.push(distinct);
+        i = j;
+    }
+    runs
+}
+
+/// Reorder each run's distinct nodes by the groups' permutations:
+/// the members of one group keep their run slots, but which member
+/// sits in which slot follows that group's permutation. Groups are
+/// disjoint (merged), so applying them in turn cannot disturb an
+/// earlier group's assignment.
+fn apply_perms_to_runs(
+    runs: &mut [Vec<(usize, NodeId, usize)>],
+    group_perms: &[Vec<NodeId>],
+    groups: &[Vec<NodeId>],
+) {
+    for run in runs.iter_mut() {
+        for (group, perm) in groups.iter().zip(group_perms.iter()) {
+            let slots: Vec<usize> = run
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, node, _))| group.contains(node))
+                .map(|(index, _)| index)
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            let present: Vec<NodeId> = perm
+                .iter()
+                .copied()
+                .filter(|node| run.iter().any(|(_, n, _)| n == node))
+                .collect();
+            debug_assert_eq!(slots.len(), present.len());
+            for (slot, node) in slots.into_iter().zip(present) {
+                run[slot].1 = node;
+            }
+        }
+    }
+}
+
+/// Rebuild the (key_idx, node) entry list from distinct runs: each
+/// distinct node emits its identical entries, count times, in run
+/// order.
+fn rebuild_entries(runs: &[Vec<(usize, NodeId, usize)>]) -> Vec<(usize, NodeId)> {
+    let mut entries = Vec::new();
+    for run in runs {
+        for (key_idx, node, count) in run {
+            for _ in 0..*count {
+                entries.push((*key_idx, *node));
+            }
+        }
+    }
+    entries
+}
+
+/// The prepared annotation table as sorted rows in canonical
+/// coordinates, mirroring `sorted_annotations` exactly: (remapped
+/// subject node, kind rank, text, remapped expression). The rows are
+/// what the encoder stores, so the lexicographically smallest row
+/// list is the canonical table.
+fn annotation_table_rows<'a>(
+    annotations: &'a [Annotation],
+    position: &[u32],
+) -> Vec<(u32, u8, &'a str, u32)> {
+    let mut rows: Vec<(u32, u8, &str, u32)> = annotations
+        .iter()
+        .map(|annotation| {
+            let node_pos = position[annotation.node.index()];
+            let (rank, text, expr_pos) = match &annotation.kind {
+                AnnotationKind::Intent(text) => (0u8, text.as_str(), 0u32),
+                AnnotationKind::Constraint { source, expr } => {
+                    (1u8, source.as_str(), position[expr.index()])
+                }
+                AnnotationKind::AiImmutable(flag) => (2u8, "", u32::from(*flag)),
+            };
+            (node_pos, rank, text, expr_pos)
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// The canonical node order with surviving annotation ties resolved
+/// (rework 12 finding F2, HIGH).
+///
+/// `break_key_ties` leaves subjects that are identical in framed
+/// render, own annotations, descendant annotations,
+/// annotation-expression annotations, sharing structure AND incoming
+/// annotation references ordered by arena id. Those subjects are
+/// interchangeable as content, but the annotation table records
+/// which tied subject each annotation points at, so the arena order
+/// reached the bytes (the review's p28 shape: two `Array[root]`
+/// referrers and two `Int(7)` referents, both pairs tied, the two
+/// builds recording opposite pairings). This function canonicalises
+/// the table over the symmetric group instead: it enumerates the
+/// joint permutations of the surviving tie groups, re-walks the
+/// pre-order for each, builds the sorted annotation table, and keeps
+/// the lexicographically smallest one. The candidate set is
+/// arena-independent (the groups are content-defined, the slots are
+/// fixed), so both arena orders of one module pick the same table;
+/// when two candidates tie on the table their images are identical
+/// (the node table is invariant under permuting content-identical
+/// blocks), so the first minimum is unambiguous. The search runs
+/// only when a tie group is actually the expression of an annotation
+/// -- a surviving tie with no recorded pairing cannot move the table,
+/// so the plain walk is kept (the fast path, and the only path most
+/// modules take). Past the permutation or work bound the encode fails
+/// closed with `infinity/encode` rather than ordering by arena id.
+fn canonical_order_with_tie_canonicalisation(
+    nodes: &[Inode],
+    annotations: &[Annotation],
+    keys: &[String],
+    mut roots: Vec<NodeId>,
+    subjects: Vec<(usize, NodeId)>,
+    exprs: Vec<(usize, NodeId)>,
+    surviving: Vec<Vec<NodeId>>,
+) -> Result<Vec<NodeId>> {
+    let groups = merge_tie_groups(surviving);
+    let paired = if groups.is_empty() {
+        false
+    } else {
+        let tied: HashSet<NodeId> = groups.iter().flatten().copied().collect();
+        annotations.iter().any(|annotation| {
+            matches!(&annotation.kind, AnnotationKind::Constraint { expr, .. } if tied.contains(expr))
+        })
+    };
+    if !paired {
+        roots.extend(subjects.into_iter().map(|(_, id)| id));
+        roots.extend(exprs.into_iter().map(|(_, id)| id));
+        return preorder_walk(nodes, &roots);
+    }
+    // Count the joint permutations; fail closed past the bound (and
+    // on arithmetic overflow, which is the same condition at scale).
+    // The count is checked BEFORE any enumeration: a group of 10 has
+    // 10! = 3,628,800 permutations, and materialising them all before
+    // the bound check would spend hundreds of megabytes and seconds
+    // on a module the bound refuses anyway -- the same
+    // charge-before-work class as rework 12 finding F4. Count the
+    // factorial first, check the joint bound, and only then enumerate.
+    let bound =
+        || Error::Encode("surviving annotation tie exceeds the canonicalisation search bound");
+    let mut total_perms: usize = 1;
+    let mut per_group: Vec<Vec<Vec<NodeId>>> = Vec::new();
+    for group in &groups {
+        let mut factorial: usize = 1;
+        for n in 2..=group.len() {
+            factorial = factorial.checked_mul(n).ok_or_else(&bound)?;
+        }
+        total_perms = total_perms.checked_mul(factorial).ok_or_else(&bound)?;
+        if total_perms > MAX_TIE_CANONICALISATION_PERMUTATIONS {
+            return Err(bound());
+        }
+        per_group.push(all_permutations(group));
+    }
+    let work_units = total_perms.saturating_mul(nodes.len().saturating_add(annotations.len()));
+    if work_units > MAX_TIE_CANONICALISATION_WORK {
+        return Err(bound());
+    }
+    let subject_runs = distinct_runs(&subjects, keys);
+    let expr_runs = distinct_runs(&exprs, keys);
+    let mut best_rows: Option<Vec<(u32, u8, &str, u32)>> = None;
+    let mut best_order: Option<Vec<NodeId>> = None;
+    let mut odometer = vec![0usize; groups.len()];
+    loop {
+        let group_perms: Vec<Vec<NodeId>> = odometer
+            .iter()
+            .enumerate()
+            .map(|(group, &index)| per_group[group][index].clone())
+            .collect();
+        let mut s_runs = subject_runs.clone();
+        let mut e_runs = expr_runs.clone();
+        apply_perms_to_runs(&mut s_runs, &group_perms, &groups);
+        apply_perms_to_runs(&mut e_runs, &group_perms, &groups);
+        let mut candidate_roots = roots.clone();
+        candidate_roots.extend(rebuild_entries(&s_runs).into_iter().map(|(_, id)| id));
+        candidate_roots.extend(rebuild_entries(&e_runs).into_iter().map(|(_, id)| id));
+        let order = preorder_walk(nodes, &candidate_roots)?;
+        let mut position = vec![u32::MAX; nodes.len()];
+        for (index, id) in order.iter().enumerate() {
+            position[id.index()] = index as u32;
+        }
+        let rows = annotation_table_rows(annotations, &position);
+        let better = match &best_rows {
+            None => true,
+            Some(best) => rows < *best,
+        };
+        if better {
+            best_rows = Some(rows);
+            best_order = Some(order);
+        }
+        // Advance the odometer; stop when it wraps past the last group.
+        let mut carry = 0;
+        while carry < groups.len() {
+            odometer[carry] += 1;
+            if odometer[carry] < per_group[carry].len() {
+                break;
+            }
+            odometer[carry] = 0;
+            carry += 1;
+        }
+        if carry >= groups.len() {
+            break;
+        }
+    }
+    Ok(best_order.expect("the odometer visits at least one candidate"))
+}
+
 fn canonical_order(
     nodes: &[Inode],
     module: &InfinityModule,
@@ -4905,16 +5442,18 @@ fn canonical_order(
         .collect::<Result<Vec<_>>>()?;
     // Same order as sorting the `(key, id)` pairs: key bytes, then the id.
     subjects.sort_by(|a, b| keys[a.0].cmp(&keys[b.0]).then_with(|| a.1.cmp(&b.1)));
-    break_key_ties(
+    // Rework 12 finding F2 (HIGH): the surviving ties of both calls
+    // are canonicalised together below; the arena-id fallback inside
+    // `break_key_ties` only orders the entries within one call.
+    let mut surviving: Vec<Vec<NodeId>> = Vec::new();
+    surviving.extend(break_key_ties(
         nodes,
         &keys,
         &annotation_index,
-        &index,
         &mut subjects,
         &mut total,
         &mut work,
-    )?;
-    roots.extend(subjects.into_iter().map(|(_, id)| id));
+    )?);
     let mut exprs: Vec<(usize, NodeId)> = annotations
         .iter()
         .filter_map(|annotation| match &annotation.kind {
@@ -4940,43 +5479,27 @@ fn canonical_order(
     // pre-order walk below visits each node once either way, and the
     // first-visit order is unchanged.
     exprs.dedup();
-    break_key_ties(
+    surviving.extend(break_key_ties(
         nodes,
         &keys,
         &annotation_index,
-        &index,
         &mut exprs,
         &mut total,
         &mut work,
+    )?);
+    // Rework 12 finding F2 (HIGH): subjects that survive every content
+    // component are canonicalised over the symmetric group (or the
+    // encode fails closed past the search bound) instead of falling
+    // back to arena id -- see `canonical_order_with_tie_canonicalisation`.
+    let order = canonical_order_with_tie_canonicalisation(
+        nodes,
+        annotations,
+        &keys,
+        roots,
+        subjects,
+        exprs,
+        surviving,
     )?;
-    roots.extend(exprs.into_iter().map(|(_, id)| id));
-
-    let mut order = Vec::with_capacity(nodes.len());
-    let mut seen = vec![false; nodes.len()];
-    for root in roots {
-        if root.index() >= nodes.len() {
-            return Err(Error::EncodeDangling(root.0));
-        }
-        // Iterative pre-order: push children reversed so the first child is
-        // visited first.
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            if seen[id.index()] {
-                continue;
-            }
-            seen[id.index()] = true;
-            order.push(id);
-            let children = nodes[id.index()].children();
-            for child in children.into_iter().rev() {
-                if child.index() >= nodes.len() {
-                    return Err(Error::EncodeDangling(child.0));
-                }
-                if !seen[child.index()] {
-                    stack.push(child);
-                }
-            }
-        }
-    }
     Ok(order)
 }
 
@@ -5157,15 +5680,16 @@ mod framed_secret_digest_memo_tests {
     use super::{
         annotation_graph_sweeps, annotation_signature, annotation_signature_part_bytes_built,
         annotation_signature_scans, canonical_order, content_key, content_key_framed,
-        incoming_annotation_reference_digest, key_index, max_annotation_signature_parts_bytes,
-        note_annotation_signature_parts_bytes, prepare, remap_annotation_cloned_bytes,
-        render_key_exact, reset_annotation_graph_sweeps,
-        reset_annotation_signature_part_bytes_built, reset_max_annotation_signature_parts_bytes,
-        reset_remap_annotation_cloned_bytes, reset_subtree_digest_root_frame_hashed_bytes,
-        secret_digest_hash_calls, subtree_annotation_digest, subtree_digest,
-        subtree_digest_root_frame_hashed_bytes, Error, KeyWork, PendingConstraint,
-        MAX_ANNOTATION_KEY_BYTES, MAX_ANNOTATION_SIGNATURE_DEPTH, MAX_KEY_WORK_BYTES,
-        MAX_PASS_DIGEST_MEMO_ENTRIES,
+        incoming_annotation_reference_digest, incoming_digest_hashed_bytes,
+        max_annotation_signature_parts_bytes, note_annotation_signature_parts_bytes, prepare,
+        remap_annotation_cloned_bytes, remap_annotation_moved, render_key_exact,
+        reset_annotation_graph_sweeps, reset_annotation_signature_part_bytes_built,
+        reset_incoming_digest_hashed_bytes, reset_max_annotation_signature_parts_bytes,
+        reset_remap_annotation_cloned_bytes, reset_remap_annotation_moved,
+        reset_subtree_digest_root_frame_hashed_bytes, secret_digest_hash_calls,
+        subtree_annotation_digest, subtree_digest, subtree_digest_root_frame_hashed_bytes, Error,
+        KeyWork, PendingConstraint, MAX_ANNOTATION_KEY_BYTES, MAX_ANNOTATION_SIGNATURE_DEPTH,
+        MAX_KEY_WORK_BYTES, MAX_PASS_DIGEST_MEMO_ENTRIES,
     };
     use crate::ir::{
         Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
@@ -5483,6 +6007,80 @@ mod framed_secret_digest_memo_tests {
                 "R2-INF-CANON-01 rework 4 #3: 38 tied subjects sharing one 2 MiB string must be refused with infinity/limit (annotation key work); got {other:?}"
             ),
         }
+    }
+
+    /// Rework 12 finding F4 (MEDIUM): the work budget is charged
+    /// BEFORE the work, not after. One referrer with a ~900 KiB exact
+    /// framed key carries 100 distinct-source constraints to one tied
+    /// subject, so the single incoming digest is ~90 MiB -- past the
+    /// 80 MiB pass budget. Pre-fix the loop hashed every pair and
+    /// charged once at the end (the error was right -- the ~90 MiB of
+    /// Blake3 was already done); post-fix each pair is charged before
+    /// it is hashed, so the hashed-bytes counter stays within the
+    /// budget plus one pair. The counter is what distinguishes the
+    /// two: the error assertion passes on both.
+    #[test]
+    fn incoming_digest_charges_work_before_hashing() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        // The referrer: a ~900 KiB string, so its framed key is an
+        // exact render just under the 1 MiB budget.
+        let big = module.push(Inode::Str("x".repeat(900_000)));
+        // The tied subject and its twin: Int(7) + Intent("E").
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        // 100 distinct-source constraints from the one referrer to the
+        // first subject: one digest of ~100 x (4 + ~900k + 16) bytes.
+        for i in 0..100 {
+            module.annotate(
+                big,
+                AnnotationKind::Constraint {
+                    source: format!("s{i:03}"),
+                    expr: first,
+                },
+            );
+        }
+        // One pair's bytes, from the referrer's actual framed key.
+        let mut probe = KeyWork::new();
+        let key_len = content_key_framed(module.nodes(), big, &mut probe)
+            .expect("the referrer must key")
+            .len();
+        let one_pair = 4 + key_len + 16;
+        assert!(
+            key_len > 800_000,
+            "setup: the referrer's framed key must be a ~900 KiB exact render, got {key_len}"
+        );
+        assert!(
+            100 * one_pair > MAX_KEY_WORK_BYTES,
+            "setup: the single digest ({} bytes) must exceed the 80 MiB budget",
+            100 * one_pair
+        );
+        reset_incoming_digest_hashed_bytes();
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    MAX_KEY_WORK_BYTES as u64,
+                    "R2-INF-CANON-01 rework 12 F4: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+        let hashed = incoming_digest_hashed_bytes();
+        assert!(
+            hashed <= MAX_KEY_WORK_BYTES + one_pair,
+            "R2-INF-CANON-01 rework 12 F4: the digest hashed {hashed} bytes before the budget refused it; it must hash at most the budget plus one pair ({})",
+            MAX_KEY_WORK_BYTES + one_pair
+        );
     }
 
     /// Rework 3 finding #2 (HIGH): the same linearity bound at N=32k,
@@ -6463,8 +7061,9 @@ mod framed_secret_digest_memo_tests {
             module
         }
         // The digest of the node a constraint `source` points at, built
-        // the way `canonical_order` builds it: the per-subject index,
-        // the inverted incoming index, and the content keys.
+        // the way `canonical_order` builds it: the per-subject index
+        // and the inverted incoming index; the helper renders each
+        // referrer's framed key itself (rework 12 finding F1).
         fn digest_for(module: &InfinityModule, source: &str) -> [u8; 32] {
             let mut annotation_index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
                 std::collections::HashMap::new();
@@ -6483,22 +7082,7 @@ mod framed_secret_digest_memo_tests {
                     }
                 }
             }
-            let mut keys: Vec<String> = Vec::new();
-            let mut index: std::collections::HashMap<NodeId, usize> =
-                std::collections::HashMap::new();
-            let mut total = 0usize;
             let mut work = KeyWork::new();
-            for (position, _) in module.nodes().iter().enumerate() {
-                key_index(
-                    module.nodes(),
-                    NodeId(position as u32),
-                    &mut keys,
-                    &mut index,
-                    &mut total,
-                    &mut work,
-                )
-                .expect("every node must key");
-            }
             let target = module
                 .annotations()
                 .iter()
@@ -6507,7 +7091,7 @@ mod framed_secret_digest_memo_tests {
                     _ => None,
                 })
                 .expect("the source must point at a node");
-            incoming_annotation_reference_digest(&incoming, &keys, &index, target, &mut work)
+            incoming_annotation_reference_digest(&incoming, module.nodes(), target, &mut work)
                 .expect("the digest must compute")
         }
         let forward = build(false);
@@ -6560,6 +7144,151 @@ mod framed_secret_digest_memo_tests {
             order_of(&reversed),
             "R2-INF-CANON-01 rework 11 #1: canonical_order must return the same content order for both arena orders"
         );
+    }
+
+    /// Rework 12 finding F1 (HIGH), digest level: the incoming digest
+    /// must identify a referrer by its FRAMED key, never its primary
+    /// key. The encode-level test p27
+    /// (`tests/r2_inf_canon_01_tests.rs`) cannot discriminate the two:
+    /// with the primary key the two referents still tie, and the
+    /// rework-12 F2 symmetric-group canonicalisation then picks the
+    /// same annotation table for both builds, so p27 passes either
+    /// way. This test pins the digest itself: two referrers whose
+    /// primary keys are equal but whose framed keys differ must give
+    /// their two subjects DIFFERENT incoming digests. The negative
+    /// control (N-F1) restores the primary key in the digest, and this
+    /// test then fails at the `assert_ne!` below. Two referrer shapes:
+    /// (a) a different secret at the same field, (b) the same two
+    /// secrets in swapped positions.
+    #[test]
+    fn incoming_digest_uses_the_referrer_framed_key() {
+        // The digest of one subject, built the way `canonical_order`
+        // builds it: the per-subject index and the inverted incoming
+        // index; the helper renders each referrer's framed key itself.
+        fn digest_of(module: &InfinityModule, subject: NodeId) -> [u8; 32] {
+            let mut annotation_index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotation in module.annotations() {
+                annotation_index
+                    .entry(annotation.node)
+                    .or_default()
+                    .push(annotation);
+            }
+            let mut incoming: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotations in annotation_index.values() {
+                for annotation in annotations {
+                    if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                        incoming.entry(*expr).or_default().push(annotation);
+                    }
+                }
+            }
+            let mut work = KeyWork::new();
+            incoming_annotation_reference_digest(&incoming, module.nodes(), subject, &mut work)
+                .expect("the digest must compute")
+        }
+        fn check(
+            module: &InfinityModule,
+            first: NodeId,
+            second: NodeId,
+            r1: NodeId,
+            r2: NodeId,
+            what: &str,
+        ) {
+            assert_eq!(
+                content_key(module.nodes(), r1, &mut KeyWork::new())
+                    .expect("the referrer must key"),
+                content_key(module.nodes(), r2, &mut KeyWork::new())
+                    .expect("the referrer must key"),
+                "setup: the two referrers must share one primary key ({what})"
+            );
+            assert_ne!(
+                content_key_framed(module.nodes(), r1, &mut KeyWork::new())
+                    .expect("the referrer must key framed"),
+                content_key_framed(module.nodes(), r2, &mut KeyWork::new())
+                    .expect("the referrer must key framed"),
+                "setup: the two referrers must have different framed keys ({what})"
+            );
+            assert_ne!(
+                digest_of(module, first),
+                digest_of(module, second),
+                "R2-INF-CANON-01 rework 12 F1: referrers differing only in secret placement must give different incoming digests ({what})"
+            );
+        }
+        // (a) A different secret at the same field.
+        {
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            let first = module.push(Inode::Int(7));
+            module.annotate(first, AnnotationKind::Intent("E".to_string()));
+            let second = module.push(Inode::Int(7));
+            module.annotate(second, AnnotationKind::Intent("E".to_string()));
+            let build_table = |module: &mut InfinityModule, secret: &str| {
+                let s = module.push(Inode::Secret(SecretBytes::from(secret)));
+                module.push(Inode::Table {
+                    fields: vec![("a".to_string(), s)],
+                })
+            };
+            let r_x = build_table(&mut module, "secret-X-value-001");
+            let r_y = build_table(&mut module, "secret-Y-value-001");
+            module.annotate(
+                r_x,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: first,
+                },
+            );
+            module.annotate(
+                r_y,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: second,
+                },
+            );
+            check(&module, first, second, r_x, r_y, "secret-value referrers");
+        }
+        // (b) The same two secrets in swapped positions.
+        {
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            let first = module.push(Inode::Int(7));
+            module.annotate(first, AnnotationKind::Intent("E".to_string()));
+            let second = module.push(Inode::Int(7));
+            module.annotate(second, AnnotationKind::Intent("E".to_string()));
+            let build_array = |module: &mut InfinityModule, a: &str, b: &str| {
+                let s1 = module.push(Inode::Secret(SecretBytes::from(a)));
+                let s2 = module.push(Inode::Secret(SecretBytes::from(b)));
+                module.push(Inode::Array {
+                    elements: vec![s1, s2],
+                })
+            };
+            let r_xy = build_array(&mut module, "secret-X-value-001", "secret-Y-value-001");
+            let r_yx = build_array(&mut module, "secret-Y-value-001", "secret-X-value-001");
+            module.annotate(
+                r_xy,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: first,
+                },
+            );
+            module.annotate(
+                r_yx,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: second,
+                },
+            );
+            check(
+                &module,
+                first,
+                second,
+                r_xy,
+                r_yx,
+                "secret-position referrers",
+            );
+        }
     }
 
     /// Rework 10 finding #2 (MEDIUM): `AnnotationDigestTask::new`
@@ -6709,11 +7438,15 @@ mod framed_secret_digest_memo_tests {
     /// branch. p25 (`tests/r2_inf_canon_01_tests.rs`) is a round-trip
     /// smoke test only: the move-vs-clone change is unobservable from
     /// the remapped list, so p25 would pass on the pre-fix code
-    /// identically. This test asserts the test-only clone-bytes counter
-    /// on one `prepare` per branch, with an 8 MiB Intent: no-secrets
-    /// clones nothing, and secrets-present clones exactly the text.
-    /// The counter is a thread total, so it is reset before each
-    /// measured `prepare`.
+    /// identically. This test asserts the test-only counters on one
+    /// `prepare` per branch, with an 8 MiB Intent: no-secrets moves
+    /// one annotation and clones nothing, and secrets-present moves
+    /// nothing and clones exactly the text. (Rework 12 finding F5,
+    /// LOW: the rework-11 clone-bytes assertion on the no-secrets
+    /// branch was vacuous -- the counter is never noted on that
+    /// branch, so it reads 0 whether the branch moves or clones.
+    /// The moved counter is what gates that half.) The counters are
+    /// thread totals, so they are reset before each measured `prepare`.
     #[test]
     fn prepare_remap_moves_text_without_secrets_and_clones_it_with_secrets() {
         let text = "t".repeat(8 << 20);
@@ -6726,7 +7459,13 @@ mod framed_secret_digest_memo_tests {
         });
         plain.annotate(subject, AnnotationKind::Intent(text.clone()));
         reset_remap_annotation_cloned_bytes();
+        reset_remap_annotation_moved();
         let _ = prepare(&plain).expect("the plain module must prepare");
+        assert_eq!(
+            remap_annotation_moved(),
+            1,
+            "R2-INF-CANON-01 rework 12 F5: the no-secrets remap must move the one annotation"
+        );
         assert_eq!(
             remap_annotation_cloned_bytes(),
             0,
@@ -6747,7 +7486,13 @@ mod framed_secret_digest_memo_tests {
         });
         secreted.annotate(subject, AnnotationKind::Intent(text.clone()));
         reset_remap_annotation_cloned_bytes();
+        reset_remap_annotation_moved();
         let _ = prepare(&secreted).expect("the secreted module must prepare");
+        assert_eq!(
+            remap_annotation_moved(),
+            0,
+            "R2-INF-CANON-01 rework 12 F5: the secrets-present remap must move nothing"
+        );
         assert_eq!(
             remap_annotation_cloned_bytes(),
             text.len(),

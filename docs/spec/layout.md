@@ -577,10 +577,18 @@ canonical image reproduces it byte for byte:
    position of its first visit, so two subjects that differ only in
    which node is shared -- `Array[W, W]` vs `Array[P, Q]` with W/P/Q
    equal -- still order by structure instead of falling back to arena
-   id. Only subjects identical in framed render, own annotations,
-   descendant annotations, annotation-expression annotations AND
-   sharing structure fall back to arena id, and those are
-   interchangeable. An annotation-expression
+   id. The incoming-annotation-reference digest is appended after it
+   (rework 11 finding #1): a Blake3 hash of the sorted (source,
+   referring-subject content key) pairs for every constraint
+   annotation whose expression is the subject, skipping the subject's
+   own annotations, so two subjects that differ only in which
+   annotations point AT them -- two content-equal, annotation-equal
+   expression nodes referenced asymmetrically -- still order by their
+   referrers instead of falling back to arena id. Only subjects
+   identical in framed render, own annotations, descendant
+   annotations, annotation-expression annotations, sharing structure
+   AND incoming annotation references fall back to arena id, and
+   those are interchangeable. An annotation-expression
    cycle is refused with `infinity/cycle` at encode time. No path may
    carry more than 128 annotation edges
    (`MAX_ANNOTATION_SIGNATURE_DEPTH`); see §6.1 for the cap and its

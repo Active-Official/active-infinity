@@ -713,7 +713,11 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     } else {
         deduped_annotations
             .iter()
-            .map(|annotation| remap_annotation(annotation.clone()))
+            .map(|annotation| {
+                #[cfg(test)]
+                note_remap_annotation_cloned_bytes(remap_annotation_text_bytes(annotation));
+                remap_annotation(annotation.clone())
+            })
             .collect()
     };
 
@@ -2528,6 +2532,57 @@ fn reset_subtree_digest_root_frame_hashed_bytes() {
     SUBTREE_DIGEST_ROOT_FRAME_HASHED_BYTES.with(|total| total.set(0));
 }
 
+// Test-only total of the annotation-text bytes CLONED by `prepare`'s
+// remap on the secrets-present (clone) branch, per thread (same
+// pattern as `ANNOTATION_SIGNATURE_PART_BYTES_BUILT`): the remap
+// moves each annotation text when no secret applies and clones it
+// when secrets are present (rework 10 finding #7, LOW). The counter
+// is noted once per annotation cloned on that branch, with the
+// annotation's text bytes (Intent text, or Constraint source). The
+// gate asserts 0 cloned bytes on the no-secrets branch and exactly
+// the text on the secrets-present branch (rework 11 finding #3,
+// LOW). The counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static REMAP_ANNOTATION_CLONED_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `REMAP_ANNOTATION_CLONED_BYTES`.
+#[cfg(test)]
+fn remap_annotation_cloned_bytes() -> usize {
+    REMAP_ANNOTATION_CLONED_BYTES.with(|total| total.get())
+}
+
+/// Test-only record of annotation-text bytes cloned by the remap:
+/// one call per annotation cloned on the secrets-present branch.
+#[cfg(test)]
+fn note_remap_annotation_cloned_bytes(bytes: usize) {
+    REMAP_ANNOTATION_CLONED_BYTES.with(|total| total.set(total.get() + bytes));
+}
+
+/// Test-only reset of `REMAP_ANNOTATION_CLONED_BYTES`.
+/// A test that asserts on it must reset it first -- otherwise a
+// clone by an earlier test on the same thread leaks into the
+// reading (same reason as `reset_max_annotation_signature_parts_bytes`).
+#[cfg(test)]
+fn reset_remap_annotation_cloned_bytes() {
+    REMAP_ANNOTATION_CLONED_BYTES.with(|total| total.set(0));
+}
+
+/// Test-only text bytes of one annotation: the bytes the remap clones
+/// for it. An `AiImmutable` annotation carries no text.
+#[cfg(test)]
+fn remap_annotation_text_bytes(annotation: &Annotation) -> usize {
+    match &annotation.kind {
+        AnnotationKind::Intent(text) => text.len(),
+        AnnotationKind::Constraint { source, .. } => source.len(),
+        AnnotationKind::AiImmutable(_) => 0,
+    }
+}
+
 // Test-only count of the annotation-graph sweeps
 // `check_annotation_graph` actually runs, per thread (same pattern
 // as `ANNOTATION_SIGNATURE_SCANS`): the encoder sweep must not run
@@ -3626,10 +3681,18 @@ fn break_key_ties(
     nodes: &[crate::ir::Inode],
     keys: &[String],
     annotation_index: &HashMap<NodeId, Vec<&Annotation>>,
+    key_index: &HashMap<NodeId, usize>,
     entries: &mut [(usize, NodeId)],
     total: &mut usize,
     work: &mut KeyWork,
 ) -> Result<()> {
+    // Rework 11 finding #1 (HIGH): the inverted annotation index
+    // (expression -> the constraint annotations that reference it),
+    // built lazily on the first tie group: with no ties there is no
+    // incoming digest to compute and no work to spend. The values are
+    // the same `&Annotation` references the per-subject index holds,
+    // so building it costs one scan of the annotation list per call.
+    let mut incoming: Option<HashMap<NodeId, Vec<&Annotation>>> = None;
     let mut start = 0;
     while start < entries.len() {
         let mut end = start + 1;
@@ -3637,6 +3700,17 @@ fn break_key_ties(
             end += 1;
         }
         if end - start > 1 {
+            let incoming = incoming.get_or_insert_with(|| {
+                let mut map: HashMap<NodeId, Vec<&Annotation>> = HashMap::new();
+                for anns in annotation_index.values() {
+                    for ann in anns {
+                        if let AnnotationKind::Constraint { expr, .. } = &ann.kind {
+                            map.entry(*expr).or_default().push(*ann);
+                        }
+                    }
+                }
+                map
+            });
             // One render per *distinct* subject, not per annotation: a subject
             // annotated a million times is one tie, not a million renders.
             let mut seen = std::collections::HashSet::new();
@@ -3724,6 +3798,37 @@ fn break_key_ties(
                     sharing_structure_digest(nodes, annotation_index, entry.1, work)?;
                 key.push('#');
                 key.push_str(&crate::ir::hash_hex(&sharing_digest));
+                // Rework 11 finding #1 (HIGH): the incoming-annotation-
+                // reference digest closes the key over which annotations
+                // point AT the subject. The render, the signature, the
+                // subtree digest and the sharing digest above all cover
+                // only *outgoing* structure, so two content-equal,
+                // annotation-equal nodes referenced asymmetrically by
+                // other annotations tied all the way to the arena id:
+                // two canonical, fixed-point addresses for one content
+                // (the review's p26 shape: `Int(7)` + `Intent("E")`
+                // referenced by `p` + `r` vs `q`). The digest hashes
+                // the sorted (source, referring-subject content key)
+                // pairs for every constraint annotation whose
+                // expression is the subject, skipping the subject's own
+                // annotations (already in the signature) and skipping
+                // self-references. The referring key is the content
+                // key, never an arena id, so the digest is the same for
+                // both arena orders of one module; the pairs are
+                // sorted, so the review's "rank" is subsumed by the
+                // multiset -- each entry is one distinct referring
+                // annotation, and no separate rank field is needed.
+                // It is computed fresh per tied subject and charged to
+                // the pass work budget; it changes tie-break bytes for
+                // tied subjects whose incoming references differ, so it
+                // ships under dialect 2 (see the record, section 32).
+                // Incoming CONTENT edges are NOT covered yet (the
+                // review's "generalize later"); a subject referenced
+                // only by content edges can still tie to the arena id.
+                let incoming_digest =
+                    incoming_annotation_reference_digest(incoming, keys, key_index, entry.1, work)?;
+                key.push('#');
+                key.push_str(&crate::ir::hash_hex(&incoming_digest));
                 *total = total.saturating_add(key.len());
                 if *total > MAX_ANNOTATION_KEY_BYTES {
                     return Err(Error::Limit {
@@ -4172,8 +4277,24 @@ fn step_sig_frame(
                 // guard is unaffected. The first evaluation proved
                 // the depth/cap for ITS starting depth; a later
                 // evaluation from deeper would have refused on depth
-                // if rebuilt (see the record section 25.2 residual
-                // -- a corner at the 128 cap, accepted).
+                // if rebuilt -- but that divergence is defence in
+                // depth, unreachable from `prepare`: `prepare` runs
+                // `check_annotation_graph` sweep 2 (a global weighted
+                // longest-path over the combined graph, cap 128)
+                // before `canonical_order`, so no public encode /
+                // stream / merge path can present a module whose
+                // longest annotation path exceeds the cap (stream and
+                // merge re-encode through `encode_with` -> `prepare`;
+                // the only production caller of `canonical_order` is
+                // `prepare`). The memo-hit depth behaviour of
+                // `canonical_order` itself is pinned directly by the
+                // rework-11 unit test
+                // `memoised_subtree_accepts_a_deeper_second_reference`.
+                // (The old "record section 25.2 residual -- accepted"
+                // phrasing is retired: section 25.2 exists in the
+                // audit record, not in the repo, and it describes the
+                // divergence as accepted without this unreachability
+                // proof -- see the record, section 32.)
                 if let Some(digest) = work.subtree_annotation_digests.get(expr).copied() {
                     let part = format!(
                         "c:{}:{}:{}:{}:{}",
@@ -4545,6 +4666,79 @@ fn subtree_annotation_digest(
     }
 }
 
+/// The incoming-annotation-reference digest of a subject (rework 11
+/// finding #1, HIGH).
+///
+/// The framed render, the annotation signature, the subtree-annotation
+/// digest and the sharing-structure digest all expand a subject's
+/// *outgoing* structure -- its content, its own annotations, its
+/// descendants' annotations, and how it shares its nodes. Two nodes
+/// that agree on all of those can still differ in which annotations
+/// point AT them, and the tie then fell back to the arena id. This
+/// digest closes that last gap for annotation references: a Blake3
+/// hash of the sorted (source, referring-subject content key) pairs
+/// for every constraint annotation whose expression is the subject.
+/// The referring key is the content key, never an arena id, so the
+/// digest is arena-independent; the pairs are sorted, so the digest
+/// is over the multiset of referring annotations. A subject's own
+/// outgoing annotations are skipped (they are already in its
+/// signature) and a self-reference is skipped with them. The hashed
+/// bytes are charged to the pass work budget, failing closed past
+/// `MAX_KEY_WORK_BYTES`; a referring node with no content key is an
+/// internal error, reported as `Error::Encode`, never a panic.
+fn incoming_annotation_reference_digest(
+    incoming: &HashMap<NodeId, Vec<&Annotation>>,
+    keys: &[String],
+    key_index: &HashMap<NodeId, usize>,
+    subject: NodeId,
+    work: &mut KeyWork,
+) -> Result<[u8; 32]> {
+    let mut refs: Vec<(&str, &str)> = Vec::new();
+    if let Some(annotations) = incoming.get(&subject) {
+        for annotation in annotations {
+            // Skip the subject's own outgoing annotations: they are
+            // already in its signature, and a self-reference (`node ==
+            // expr == subject`) is both self and own-outgoing.
+            if annotation.node == subject {
+                continue;
+            }
+            let AnnotationKind::Constraint { source, .. } = &annotation.kind else {
+                unreachable!("the incoming index holds constraint annotations only");
+            };
+            let Some(position) = key_index.get(&annotation.node).copied() else {
+                return Err(Error::Encode(
+                    "incoming annotation reference has no content key",
+                ));
+            };
+            let Some(key) = keys.get(position) else {
+                return Err(Error::Encode(
+                    "incoming annotation reference has no content key",
+                ));
+            };
+            refs.push((source.as_str(), key.as_str()));
+        }
+    }
+    // Sort by (source, referring key): the digest is over the multiset
+    // of referring annotations, so it is the same for both arena orders
+    // of one module. The pairs are unique within one subject (the
+    // annotation list is deduped), so no separate rank field is needed.
+    refs.sort();
+    let mut hasher = blake3::Hasher::new();
+    let mut fed = 0usize;
+    for (source, key) in &refs {
+        // Length-prefixed framing, the same convention as the signature
+        // parts: an unframed join would let two different (source, key)
+        // pairs collide (pass 2, #2).
+        hasher.update(&source.len().to_le_bytes());
+        hasher.update(source.as_bytes());
+        hasher.update(&key.len().to_le_bytes());
+        hasher.update(key.as_bytes());
+        fed = fed.saturating_add(source.len() + key.len() + 16);
+    }
+    work.charge(fed)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// The sharing-structure digest of a subject's combined graph
 /// (rework 6 finding #2, HIGH).
 ///
@@ -4715,6 +4909,7 @@ fn canonical_order(
         nodes,
         &keys,
         &annotation_index,
+        &index,
         &mut subjects,
         &mut total,
         &mut work,
@@ -4749,6 +4944,7 @@ fn canonical_order(
         nodes,
         &keys,
         &annotation_index,
+        &index,
         &mut exprs,
         &mut total,
         &mut work,
@@ -4961,12 +5157,14 @@ mod framed_secret_digest_memo_tests {
     use super::{
         annotation_graph_sweeps, annotation_signature, annotation_signature_part_bytes_built,
         annotation_signature_scans, canonical_order, content_key, content_key_framed,
-        max_annotation_signature_parts_bytes, note_annotation_signature_parts_bytes, prepare,
+        incoming_annotation_reference_digest, key_index, max_annotation_signature_parts_bytes,
+        note_annotation_signature_parts_bytes, prepare, remap_annotation_cloned_bytes,
         render_key_exact, reset_annotation_graph_sweeps,
         reset_annotation_signature_part_bytes_built, reset_max_annotation_signature_parts_bytes,
-        reset_subtree_digest_root_frame_hashed_bytes, secret_digest_hash_calls,
-        subtree_annotation_digest, subtree_digest, subtree_digest_root_frame_hashed_bytes, Error,
-        KeyWork, PendingConstraint, MAX_ANNOTATION_KEY_BYTES, MAX_KEY_WORK_BYTES,
+        reset_remap_annotation_cloned_bytes, reset_subtree_digest_root_frame_hashed_bytes,
+        secret_digest_hash_calls, subtree_annotation_digest, subtree_digest,
+        subtree_digest_root_frame_hashed_bytes, Error, KeyWork, PendingConstraint,
+        MAX_ANNOTATION_KEY_BYTES, MAX_ANNOTATION_SIGNATURE_DEPTH, MAX_KEY_WORK_BYTES,
         MAX_PASS_DIGEST_MEMO_ENTRIES,
     };
     use crate::ir::{
@@ -6164,6 +6362,12 @@ mod framed_secret_digest_memo_tests {
     /// The counter is the pass total noted in `SigFrame::retain`
     /// (every part built flows through it), asserted against
     /// `MAX_KEY_WORK_BYTES` -- the same bound the budget enforces.
+    /// Rework 11 finding #2 (LOW): the upper bound alone is vacuous --
+    /// if a regression stops the three subjects tying (or stops the
+    /// expression signature being evaluated), `built == 0` and the
+    /// assertion passes. The lower bound below pins that the pass
+    /// really built one 63 MiB part: the test is load-bearing only
+    /// while the tie group exists.
     #[test]
     fn shared_large_part_expression_is_built_once_per_pass() {
         reset_annotation_signature_part_bytes_built();
@@ -6191,6 +6395,170 @@ mod framed_secret_digest_memo_tests {
         assert!(
             built <= MAX_KEY_WORK_BYTES,
             "R2-INF-CANON-01 rework 10 #1: the pass built {built} signature-part bytes, over the {MAX_KEY_WORK_BYTES}-byte key-work budget (three tied subjects sharing one 63 MiB expression rebuilt it once each, plus once more as an exprs root)"
+        );
+        assert!(
+            built >= (63 << 20),
+            "R2-INF-CANON-01 rework 11 #2: the pass built only {built} signature-part bytes, under one 63 MiB part -- the three-subject tie group must have disappeared and the upper bound passes vacuously"
+        );
+    }
+
+    /// Rework 11 finding #1 (HIGH): the incoming-annotation-reference
+    /// digest distinguishes two content-equal, annotation-equal nodes
+    /// referenced asymmetrically by other annotations. The two `Int(7)`
+    /// nodes below tie on every outgoing component (render, own and
+    /// descendant annotations, sharing), so pre-fix their tie-break keys
+    /// were identical up to the arena-id fallback. This test pins the
+    /// key material directly: the node referenced by `p` + `r` and the
+    /// node referenced by `q` have different incoming digests, and each
+    /// node's digest is the same in both arena orders (the digest is
+    /// content-derived, never arena-derived). It also pins the
+    /// end-to-end order: `canonical_order` returns the same content
+    /// order for both builds, with each node identified by the sources
+    /// of the constraints that point at it. The negative control (N1)
+    /// removes the digest from the framed key, and this test then fails
+    /// at the order assertion (the digest-differ assertions still pass
+    /// -- the helper is intact; only its use in the key is removed).
+    #[test]
+    fn incoming_annotation_reference_digest_distinguishes_asymmetric_referrers() {
+        fn build(swapped: bool) -> InfinityModule {
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            let first = module.push(Inode::Int(7));
+            module.annotate(first, AnnotationKind::Intent("E".to_string()));
+            let second = module.push(Inode::Int(7));
+            module.annotate(second, AnnotationKind::Intent("E".to_string()));
+            let (first, second) = if swapped {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            let a = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                a,
+                AnnotationKind::Constraint {
+                    source: "p".to_string(),
+                    expr: first,
+                },
+            );
+            let b = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                b,
+                AnnotationKind::Constraint {
+                    source: "q".to_string(),
+                    expr: second,
+                },
+            );
+            module.annotate(
+                b,
+                AnnotationKind::Constraint {
+                    source: "r".to_string(),
+                    expr: first,
+                },
+            );
+            module
+        }
+        // The digest of the node a constraint `source` points at, built
+        // the way `canonical_order` builds it: the per-subject index,
+        // the inverted incoming index, and the content keys.
+        fn digest_for(module: &InfinityModule, source: &str) -> [u8; 32] {
+            let mut annotation_index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotation in module.annotations() {
+                annotation_index
+                    .entry(annotation.node)
+                    .or_default()
+                    .push(annotation);
+            }
+            let mut incoming: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotations in annotation_index.values() {
+                for annotation in annotations {
+                    if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                        incoming.entry(*expr).or_default().push(annotation);
+                    }
+                }
+            }
+            let mut keys: Vec<String> = Vec::new();
+            let mut index: std::collections::HashMap<NodeId, usize> =
+                std::collections::HashMap::new();
+            let mut total = 0usize;
+            let mut work = KeyWork::new();
+            for (position, _) in module.nodes().iter().enumerate() {
+                key_index(
+                    module.nodes(),
+                    NodeId(position as u32),
+                    &mut keys,
+                    &mut index,
+                    &mut total,
+                    &mut work,
+                )
+                .expect("every node must key");
+            }
+            let target = module
+                .annotations()
+                .iter()
+                .find_map(|annotation| match &annotation.kind {
+                    AnnotationKind::Constraint { source: s, expr } if s == source => Some(*expr),
+                    _ => None,
+                })
+                .expect("the source must point at a node");
+            incoming_annotation_reference_digest(&incoming, &keys, &index, target, &mut work)
+                .expect("the digest must compute")
+        }
+        let forward = build(false);
+        let reversed = build(true);
+        let forward_pr = digest_for(&forward, "p");
+        let forward_q = digest_for(&forward, "q");
+        let reversed_pr = digest_for(&reversed, "p");
+        let reversed_q = digest_for(&reversed, "q");
+        assert_ne!(
+            forward_pr, forward_q,
+            "R2-INF-CANON-01 rework 11 #1: the node referenced by `p` + `r` and the node referenced by `q` must have different incoming digests"
+        );
+        assert_ne!(
+            reversed_pr, reversed_q,
+            "R2-INF-CANON-01 rework 11 #1: the node referenced by `p` + `r` and the node referenced by `q` must have different incoming digests (swapped build)"
+        );
+        assert_eq!(
+            forward_pr, reversed_pr,
+            "R2-INF-CANON-01 rework 11 #1: one logical node's incoming digest must be the same in both arena orders"
+        );
+        assert_eq!(
+            forward_q, reversed_q,
+            "R2-INF-CANON-01 rework 11 #1: one logical node's incoming digest must be the same in both arena orders"
+        );
+        // End-to-end at unit level: the canonical order agrees by
+        // content, each node identified by the sources of the
+        // constraints that point at it.
+        let order_of = |module: &InfinityModule| -> Vec<String> {
+            canonical_order(module.nodes(), module, module.annotations())
+                .expect("the malleability module must order")
+                .iter()
+                .map(|id| {
+                    let mut sources: Vec<&str> = module
+                        .annotations()
+                        .iter()
+                        .filter_map(|annotation| match &annotation.kind {
+                            AnnotationKind::Constraint { source, expr } if *expr == *id => {
+                                Some(source.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    sources.sort();
+                    format!("{:?}|{}", module.nodes()[id.index()], sources.join(","))
+                })
+                .collect()
+        };
+        assert_eq!(
+            order_of(&forward),
+            order_of(&reversed),
+            "R2-INF-CANON-01 rework 11 #1: canonical_order must return the same content order for both arena orders"
         );
     }
 
@@ -6333,5 +6701,158 @@ mod framed_secret_digest_memo_tests {
             1,
             "R2-INF-CANON-01 rework 9 #4: the constrained encode must still run the encoder sweep (the counter itself must work)"
         );
+    }
+
+    /// Rework 11 finding #3 (LOW): the observable gate for rework 10
+    /// finding #7 -- `prepare`'s remap must MOVE each annotation text
+    /// on the no-secrets branch and CLONE it on the secrets-present
+    /// branch. p25 (`tests/r2_inf_canon_01_tests.rs`) is a round-trip
+    /// smoke test only: the move-vs-clone change is unobservable from
+    /// the remapped list, so p25 would pass on the pre-fix code
+    /// identically. This test asserts the test-only clone-bytes counter
+    /// on one `prepare` per branch, with an 8 MiB Intent: no-secrets
+    /// clones nothing, and secrets-present clones exactly the text.
+    /// The counter is a thread total, so it is reset before each
+    /// measured `prepare`.
+    #[test]
+    fn prepare_remap_moves_text_without_secrets_and_clones_it_with_secrets() {
+        let text = "t".repeat(8 << 20);
+        // No-secrets branch (the move branch).
+        let mut plain = InfinityModule::new();
+        let root = plain.push(Inode::Int(0));
+        plain.set_root(Some(root));
+        let subject = plain.push(Inode::Array {
+            elements: vec![root],
+        });
+        plain.annotate(subject, AnnotationKind::Intent(text.clone()));
+        reset_remap_annotation_cloned_bytes();
+        let _ = prepare(&plain).expect("the plain module must prepare");
+        assert_eq!(
+            remap_annotation_cloned_bytes(),
+            0,
+            "R2-INF-CANON-01 rework 11 #3: the no-secrets remap must clone nothing"
+        );
+        // Secrets-present branch (the clone branch): the secret literal
+        // does not occur in the text, so redaction must leave it alone.
+        // The secret node is a content child of the subject, so the
+        // module stays reachable.
+        let mut secreted = InfinityModule::new();
+        let root = secreted.push(Inode::Int(0));
+        secreted.set_root(Some(root));
+        let secret = secreted.push(Inode::Secret(SecretBytes::from(
+            "does-not-occur-in-the-text",
+        )));
+        let subject = secreted.push(Inode::Array {
+            elements: vec![root, secret],
+        });
+        secreted.annotate(subject, AnnotationKind::Intent(text.clone()));
+        reset_remap_annotation_cloned_bytes();
+        let _ = prepare(&secreted).expect("the secreted module must prepare");
+        assert_eq!(
+            remap_annotation_cloned_bytes(),
+            text.len(),
+            "R2-INF-CANON-01 rework 11 #3: the secrets-present remap must clone exactly the annotation text"
+        );
+    }
+
+    /// Rework 11 finding #4 (LOW): the memo-hit depth behaviour of
+    /// `canonical_order` itself. The rework-10 comment described an
+    /// accepted accept/refuse divergence for the memoised-depth
+    /// short-circuit, but `prepare` runs `check_annotation_graph`
+    /// sweep 2 (a global weighted longest-path, cap 128) before
+    /// `canonical_order`, so the divergence is defence in depth,
+    /// unreachable from `prepare`. This test pins the behaviour
+    /// directly: a shared expression whose subtree is 128 annotation
+    /// edges deep, reached at depth 1 by one tied subject and at depth
+    /// 2 (through one extra subject) by a second tied subject. A fresh
+    /// evaluation from the second subject would push a frame at depth
+    /// 129 and refuse; the memo hit accepts, so `canonical_order`
+    /// orders the module. `prepare` on the same module refuses with
+    /// `infinity/limit` (`annotation depth`), proving the shape never
+    /// reaches `canonical_order` through any public path.
+    #[test]
+    fn memoised_subtree_accepts_a_deeper_second_reference() {
+        fn deep_reference_module() -> InfinityModule {
+            let mut module = InfinityModule::new();
+            let root = module.push(Inode::Int(0));
+            module.set_root(Some(root));
+            // The shared expression: e[0] of a 128-level interleaved
+            // chain (127 annotation edges below it).
+            let mut c = Vec::with_capacity(128);
+            let mut e = Vec::with_capacity(128);
+            for i in 0..128 {
+                c.push(module.push(Inode::Int(i as i64)));
+                e.push(module.push(Inode::Array {
+                    elements: vec![c[i]],
+                }));
+            }
+            for i in 0..127 {
+                module.annotate(
+                    c[i],
+                    AnnotationKind::Constraint {
+                        source: String::new(),
+                        expr: e[i + 1],
+                    },
+                );
+            }
+            // First tied subject: references e[0] directly (depth 1).
+            let s1 = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                s1,
+                AnnotationKind::Constraint {
+                    source: "shallow".to_string(),
+                    expr: e[0],
+                },
+            );
+            // Second tied subject: references e[0] through one extra
+            // subject M (depth 2). M has different content, so it is
+            // a singleton tie group and is never evaluated itself --
+            // the memo hit happens in M's frame, not in S2's.
+            let other = module.push(Inode::Int(1));
+            let m = module.push(Inode::Array {
+                elements: vec![other],
+            });
+            module.annotate(
+                m,
+                AnnotationKind::Constraint {
+                    source: "mid".to_string(),
+                    expr: e[0],
+                },
+            );
+            let s2 = module.push(Inode::Array {
+                elements: vec![root],
+            });
+            module.annotate(
+                s2,
+                AnnotationKind::Constraint {
+                    source: "deep".to_string(),
+                    expr: m,
+                },
+            );
+            module
+        }
+        let module = deep_reference_module();
+        let _ = canonical_order(module.nodes(), &module, module.annotations())
+            .expect("the memo-hit order must succeed at the 128 cap");
+        match prepare(&module) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation depth",
+                    "R2-INF-CANON-01 rework 11 #4: prepare must refuse the 129-edge shape on the annotation-depth limit"
+                );
+                assert_eq!(
+                    limit, MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                    "R2-INF-CANON-01 rework 11 #4: prepare must refuse at the 128 cap"
+                );
+            }
+            Ok(_) => panic!(
+                "R2-INF-CANON-01 rework 11 #4: prepare must refuse the 129-edge shape with infinity/limit (annotation depth); got Ok"
+            ),
+            Err(other) => panic!(
+                "R2-INF-CANON-01 rework 11 #4: prepare must refuse the 129-edge shape with infinity/limit (annotation depth); got {other:?}"
+            ),
+        }
     }
 }

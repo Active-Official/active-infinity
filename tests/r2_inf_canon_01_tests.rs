@@ -2089,6 +2089,17 @@ fn p24_interleaved_content_annotation_cycle_refuses_both_decodes() {
 /// that moved the wrong value (or dropped the text) fails the
 /// verbatim assertion, not just the fixed point (a self-consistent
 /// corruption would still be a fixed point).
+///
+/// Rework 11 finding #3 (LOW): this test is a round-trip SMOKE test
+/// only, NOT a regression gate for finding #7. The move-vs-clone
+/// change is unobservable from the remapped list alone: the test
+/// encodes/decodes an 8 MiB annotation on both branches and would
+/// pass on the pre-fix code identically. The observable gate for #7
+/// is the lib unit test
+/// `prepare_remap_moves_text_without_secrets_and_clones_it_with_secrets`
+/// (`src/canonical.rs`), which asserts the test-only clone-bytes
+/// counter on one `prepare` per branch: no-secrets clones nothing,
+/// secrets-present clones exactly the text.
 #[test]
 fn p25_large_annotation_text_survives_prepare_verbatim_on_both_remap_branches() {
     let text = "t".repeat(8 << 20);
@@ -2131,6 +2142,110 @@ fn p25_large_annotation_text_survives_prepare_verbatim_on_both_remap_branches() 
             .iter()
             .any(|a| matches!(&a.kind, AnnotationKind::Intent(t) if t == &text)),
         "R2-INF-CANON-01 rework 10 #7: the 8 MiB Intent must survive the secrets-present encode/decode verbatim"
+    );
+}
+
+/// Rework 11 finding #1 (HIGH): canonical address malleability -- two
+/// distinct content-equal, annotation-equal expression nodes fell back
+/// to the arena id in the tie-break, so the same logical module built
+/// in two arena orders encoded to two different canonical addresses.
+/// The subject tie-break key covered only *outgoing* structure (render,
+/// own/descendant annotations, sharing); the two `Int(7)` nodes below
+/// are referenced asymmetrically by other annotations (`p` + `r` vs
+/// `q`), so they tied all the way to `NodeId`. After the fix the
+/// tie-break folds an incoming-annotation-reference digest into the key
+/// (the sorted (source, referring-subject content key) pairs for every
+/// constraint whose expression is the subject), so the two builds
+/// converge to one address. The two hashes below are the review's
+/// pre-fix repro values (build A `66f34257...`, build B `d864e067...`);
+/// they are printed, not pinned -- post-fix both builds share one hash.
+/// Pre-fix both images are 520-byte fixed points accepted by
+/// `decode`/`validate_canonical`; the decoded node tables are identical
+/// and only the annotation `expr` slots swap.
+#[test]
+fn p26_indistinguishable_annotation_expression_nodes_have_one_address() {
+    fn malleability_module(swapped: bool) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        // The two distinct, content-equal, annotation-equal nodes.
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        // Swap the roles: in the swapped build the node pushed second
+        // plays the first-pushed role in the annotation graph, so the
+        // two builds are the same module in a different arena order.
+        let (first, second) = if swapped {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let a = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: first,
+            },
+        );
+        let b = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            b,
+            AnnotationKind::Constraint {
+                source: "q".to_string(),
+                expr: second,
+            },
+        );
+        module.annotate(
+            b,
+            AnnotationKind::Constraint {
+                source: "r".to_string(),
+                expr: first,
+            },
+        );
+        module
+    }
+    let forward = malleability_module(false);
+    let reversed = malleability_module(true);
+    // NOTE: no equality assertion is possible at setup. `PartialEq` is
+    // arena-sensitive (the two builds differ in annotation `expr`
+    // NodeIds), and `structurally_eq` compares PREPARED modules
+    // (`try_structurally_eq` -> `prepared_eq`), so it is false pre-fix
+    // -- it is itself a symptom of the bug, not a setup property. The
+    // review pins it "(post-fix)", after the encode assertions below.
+    let a = assert_fixed_point(&forward, "p26 forward");
+    let b = assert_fixed_point(&reversed, "p26 reversed");
+    println!("p26 forward hash : {}", content_hash_hex(&a).unwrap());
+    println!("p26 reversed hash: {}", content_hash_hex(&b).unwrap());
+    println!("p26 bytes equal: {}", a == b);
+    println!("p26 image len: {} / {}", a.len(), b.len());
+    assert_eq!(
+        a.len(),
+        520,
+        "R2-INF-CANON-01 rework 11 #1: the malleability shape is a 520-byte image"
+    );
+    assert_eq!(
+        b.len(),
+        520,
+        "R2-INF-CANON-01 rework 11 #1: the malleability shape is a 520-byte image"
+    );
+    assert_eq!(
+        a, b,
+        "R2-INF-CANON-01 rework 11 #1: two build orders of one module encode to two addresses (address malleability)"
+    );
+    assert_eq!(
+        content_hash_hex(&a).unwrap(),
+        content_hash_hex(&b).unwrap(),
+        "R2-INF-CANON-01 rework 11 #1: the two build orders must share one content hash"
+    );
+    assert!(
+        forward.structurally_eq(&reversed),
+        "R2-INF-CANON-01 rework 11 #1: the two build orders must be structurally equal (post-fix)"
     );
 }
 

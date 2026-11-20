@@ -128,6 +128,10 @@ fn a_schema_field_slot_tag_breaks_a_key_tie() {
 
 /// Redaction can insert the marker, and a fragment inside the marker would slip
 /// past a pre-redaction check. The stored text is what must be inspected.
+/// R2-INF-CANON-03 (b) scope note: the annotation check carries no length
+/// floor -- a 1-byte marker substring still vetoes here. The floor applies
+/// to structural text only, because a fragment in redactable prose breaks
+/// the canonical fixed point on re-encode.
 #[test]
 fn a_fragment_created_by_redaction_is_refused() {
     let mut module = InfinityModule::new();

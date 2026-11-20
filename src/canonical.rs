@@ -532,11 +532,13 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
 
     // Secret material that must not survive inside free text metadata. Read it
     // *before* promotion, and take whole secrets only: an interpolated locator
-    // contributes fragments (`"S"`, `"hunter-"`), and rewriting every occurrence
-    // of such a fragment in prose would destroy the annotation. A fragment that
-    // is a substring of `***SECRET***` would refuse the module outright. The
-    // fragments stay in the export redaction set (`interop::secret_texts`), so
-    // no projection or text export publishes them.
+    // contributes fragments (`"hunter-"`), and rewriting every occurrence
+    // of such a fragment in prose would destroy the annotation. A fragment
+    // that is a substring of `***SECRET***` would refuse the module outright
+    // if it reached stored metadata prose (the fragment refusal, step 1b,
+    // still applies at any length there). The fragments stay in the
+    // export redaction set (`interop::secret_texts`), so no projection or
+    // text export publishes them.
     let secret_literals = storage_secret_texts(&canonical_nodes);
 
     // 1b. Promote secret locators out of the public string heap.
@@ -555,6 +557,20 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // therefore not occur in the metadata at all. If it did, the image would not
     // be a fixed point: a decoded fragment is an ordinary secret on the next
     // pass, so `encode(decode(image))` would differ (or refuse). Fail loud.
+    // Two bounds apply (R2-INF-CANON-03). First, the refusal covers only
+    // fragments the image actually stores -- `prepare` drops fragments from
+    // nodes canonical numbering drops. Second, the length floor
+    // (`MIN_FRAGMENT_LEN`, 4 bytes) applies only to surfaces that are
+    // never redacted (labels and other structural text): a shorter match
+    // there is not a copy of secret material. Stored metadata prose
+    // (annotations, provenance, deprecation notes) keeps the veto at ANY
+    // length -- a fragment there breaks the canonical fixed point on
+    // re-encode, when the promoted fragment is a whole secret and the
+    // prose is redacted (or the redaction refuses, when the fragment sits
+    // inside the marker). The audit's recommended floor for the
+    // annotation/provenance checks would admit images `decode` refuses
+    // as not canonical (proven by the T1 probe -- see the fix record);
+    // the floor's scope is therefore labels and structural text only.
     // The fragment check runs after the metadata redaction below, on the text
     // that is actually stored: inserting the marker can create a fragment at a
     // boundary, and a fragment inside the marker would otherwise slip through.
@@ -653,6 +669,24 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     )?;
     // 2. Pre-order numbering from the roots.
     let order = canonical_order(&canonical_nodes, module, &deduped_annotations)?;
+    // R2-INF-CANON-03 (a): `promote_secret_locators` collects fragments
+    // from every `SecretRef` in the arena, including ones canonical
+    // numbering drops (a stream delta or merge leaves a replaced subtree
+    // unreachable, and the encode drops it). The fixed-point rationale
+    // for the refusal covers only text the image actually stores, so
+    // keep only the fragments whose source interpolation survives in the
+    // canonical node set -- the `order` above is exactly that set. A
+    // fragment from a dropped node can no longer veto the encode; a
+    // fragment the image does store still vetoes below.
+    let mut in_canonical = vec![false; canonical_nodes.len()];
+    for id in &order {
+        in_canonical[id.index()] = true;
+    }
+    let fragments: Vec<String> = fragments
+        .into_iter()
+        .filter(|(source, _)| in_canonical.get(source.index()).copied().unwrap_or(false))
+        .map(|(_, text)| text)
+        .collect();
     let mut remap = vec![NodeId::NONE; canonical_nodes.len()];
     for (new_index, old) in order.iter().enumerate() {
         remap[old.index()] = NodeId(new_index as u32);
@@ -1461,8 +1495,50 @@ fn storage_secret_texts(nodes: &[Inode]) -> Vec<String> {
     out
 }
 
-/// Whether `text` contains any promoted locator fragment.
+/// Minimum fragment length (in bytes) the encode veto applies to on
+/// surfaces that are never redacted (R2-INF-CANON-03 (b)): a 1-byte
+/// (or 2/3-byte) substring match is not a copy of secret material in
+/// any meaningful sense -- an ordinary label such as `"data"` contains
+/// `"a"` -- so below-floor fragments cannot veto an encode there. The
+/// floor is on the check, not on the secret: below-floor fragments stay
+/// secret material for exports (`interop::secret_texts` collects every
+/// locator literal with no floor), and a genuinely stored fragment of at
+/// least this length still vetoes. Stored metadata prose (annotations,
+/// provenance, deprecation notes) does NOT carry the floor -- see
+/// [`contains_fragment_any`]: a fragment there breaks the canonical
+/// fixed point on re-encode.
+const MIN_FRAGMENT_LEN: usize = 4;
+
+/// Whether `text` contains any promoted locator fragment of at least
+/// [`MIN_FRAGMENT_LEN`] bytes.
+///
+/// Used for structural text (labels, bindings, identifiers, constraint
+/// strings, interpolation literals, expression subtrees) -- surfaces
+/// the encoder never redacts, so a below-floor match cannot change the
+/// image on re-encode. (An exact match against a stored secret is still
+/// refused, by the whole-secret heap check, on the first encode.)
 fn contains_fragment(text: &str, fragments: &[String]) -> bool {
+    fragments
+        .iter()
+        .any(|fragment| fragment.len() >= MIN_FRAGMENT_LEN && text.contains(fragment.as_str()))
+}
+
+/// Whether `text` contains any promoted locator fragment, of any length.
+///
+/// Used ONLY for stored metadata prose (annotations, provenance,
+/// deprecation notes): the veto there carries no length floor. A
+/// fragment in prose breaks the canonical fixed point on re-encode --
+/// the promoted fragment is a whole secret on the next pass, so the
+/// prose is redacted (or the redaction refuses with "a secret occurs
+/// inside the redaction marker", when the fragment sits inside the
+/// marker) and the re-encoded image differs from, or fails against,
+/// the stored one -- so `decode` refuses it as not canonical. That is
+/// what the T1 probe proved (`f2-r2infcanon03-t1-probe.log`): with the
+/// floor applied to annotations, the image encoded but decode refused
+/// it. The audit's recommended floor for the annotation/provenance
+/// checks is therefore NOT applied here; the floor's scope is
+/// structural text only.
+fn contains_fragment_any(text: &str, fragments: &[String]) -> bool {
     fragments
         .iter()
         .any(|fragment| !fragment.is_empty() && text.contains(fragment.as_str()))
@@ -1473,11 +1549,13 @@ fn contains_fragment(text: &str, fragments: &[String]) -> bool {
 /// Fragments are not stored-metadata redaction targets: rewriting a one-byte
 /// fragment would destroy the prose, and a decoded fragment is an ordinary
 /// secret on the next pass, so a stored copy breaks the canonical fixed point.
+/// No length floor here (R2-INF-CANON-03 (b) scope note -- see
+/// `contains_fragment_any`).
 fn reject_fragments_in_annotations(annotations: &[Annotation], fragments: &[String]) -> Result<()> {
     for annotation in annotations {
         let hit = match &annotation.kind {
-            AnnotationKind::Intent(text) => contains_fragment(text, fragments),
-            AnnotationKind::Constraint { source, .. } => contains_fragment(source, fragments),
+            AnnotationKind::Intent(text) => contains_fragment_any(text, fragments),
+            AnnotationKind::Constraint { source, .. } => contains_fragment_any(source, fragments),
             AnnotationKind::AiImmutable(_) => false,
         };
         if hit {
@@ -1502,13 +1580,13 @@ fn reject_fragments_in_provenance(
     .into_iter()
     .flatten()
     {
-        if contains_fragment(text, fragments) {
+        if contains_fragment_any(text, fragments) {
             return Err(Error::Encode("a secret fragment occurs in provenance"));
         }
     }
     for entry in &provenance.entries {
-        let hit = contains_fragment(&entry.key, fragments)
-            || matches!(&entry.value, ProvValue::Text(text) if contains_fragment(text, fragments));
+        let hit = contains_fragment_any(&entry.key, fragments)
+            || matches!(&entry.value, ProvValue::Text(text) if contains_fragment_any(text, fragments));
         if hit {
             return Err(Error::Encode("a secret fragment occurs in provenance"));
         }
@@ -1568,6 +1646,12 @@ fn reject_secrets_in_labels(strings: &[String], secret_set: &HashSet<&str>) -> R
 /// Runs on the *canonical* node set, so a label on a dropped node cannot refuse
 /// an encode. Covers every textual surface `Inode::strings` interns (and the
 /// strings of annotation expression subtrees, which are metadata here).
+/// The `fragments` it receives are already filtered to the canonical node
+/// set by `prepare` (R2-INF-CANON-03 (a)), and `contains_fragment`
+/// applies the `MIN_FRAGMENT_LEN` floor (R2-INF-CANON-03 (b)) -- except
+/// for a `SchemaField` deprecation note, which is stored metadata prose
+/// and is checked with `contains_fragment_any` (no floor), like the
+/// annotation and provenance checks.
 fn reject_fragments_in_labels(
     nodes: &[Inode],
     bindings: &[(String, NodeId)],
@@ -1615,7 +1699,7 @@ fn reject_fragments_in_labels(
                     || spec
                         .deprecated
                         .as_deref()
-                        .is_some_and(|text| contains_fragment(text, fragments))
+                        .is_some_and(|text| contains_fragment_any(text, fragments))
             }
             Inode::Interpolate { parts } => parts.iter().any(|part| match part {
                 InterpPart::Literal(text) => contains_fragment(text, fragments),
@@ -1672,12 +1756,16 @@ fn reject_fragments_in_labels(
 /// Move secret-only string literals into the secret heap (see step 1b above).
 ///
 /// Returns the rewritten nodes and the interpolation fragments that were
-/// promoted: those are secret material for exports, but they must not appear in
-/// stored metadata (see `reject_fragments_in_metadata`).
+/// promoted, each tagged with the node id of the `Interpolate` it came
+/// from: those are secret material for exports, but they must not appear in
+/// stored metadata (see `reject_fragments_in_metadata`). `prepare` keeps
+/// only the fragments whose source node survives canonical numbering
+/// (R2-INF-CANON-03 (a)): a fragment from a dropped interpolation is
+/// stored nowhere, so it cannot veto the encode.
 fn promote_secret_locators(
     mut nodes: Vec<Inode>,
     module: &InfinityModule,
-) -> (Vec<Inode>, Vec<String>) {
+) -> (Vec<Inode>, Vec<(NodeId, String)>) {
     if nodes.is_empty() {
         return (nodes, Vec::new());
     }
@@ -1771,11 +1859,11 @@ fn promote_secret_locators(
             }
         }
     }
-    let mut fragments = Vec::new();
+    let mut fragments: Vec<(NodeId, String)> = Vec::new();
     for (index, literals) in rewrites {
         for (part, text) in literals {
             let id = NodeId(nodes.len() as u32);
-            fragments.push(text.clone());
+            fragments.push((NodeId(index as u32), text.clone()));
             nodes.push(Inode::Secret(crate::ir::SecretBytes::from(text)));
             if let Inode::Interpolate { parts } = &mut nodes[index] {
                 parts[part] = InterpPart::Expr(id);

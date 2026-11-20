@@ -471,6 +471,11 @@ fn shared_locator_chains_resolve_once() {
 /// stored-metadata redaction targets: rewriting a one-byte fragment would
 /// destroy the prose. Metadata must therefore not contain one, and the refusal
 /// keeps `encode(decode(image))` equal to `image`.
+/// R2-INF-CANON-03 (b) scope note: the `MIN_FRAGMENT_LEN` floor applies to
+/// structural text (labels) only, NOT to metadata prose -- a 1-byte fragment
+/// in an annotation or provenance still vetoes, because on re-encode the
+/// promoted fragment is a whole secret and the prose is redacted (or the
+/// redaction refuses), so the image would not be a fixed point.
 #[cfg(feature = "json")]
 #[test]
 fn an_interpolated_one_byte_part_must_not_appear_in_metadata() {

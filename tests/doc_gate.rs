@@ -638,6 +638,14 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         "layout spec must name the classes with no migration path"
     );
     assert!(
+        flat.contains("four classes that have no migration path"),
+        "layout spec must count four no-migration classes, not three"
+    );
+    assert!(
+        flat.contains("All four classes require editing the source"),
+        "layout spec must state that all four classes require editing the source"
+    );
+    assert!(
         flat.contains("interleaved annotation chains over 128 edges"),
         "layout spec must name the >128-edge no-migration class"
     );
@@ -650,8 +658,16 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         "layout spec must name the combined content-and-annotation cycle no-migration class"
     );
     assert!(
-        flat.contains("edit the annotation and rebuild"),
+        flat.contains("remove or re-point the annotation"),
         "layout spec must give the edit-the-annotation guidance for the cycle class"
+    );
+    assert!(
+        flat.contains("combined content-plus-annotation depth is over 4096"),
+        "layout spec must name the combined-depth no-migration class"
+    );
+    assert!(
+        flat.contains("shorten the chain to 128 edges or fewer"),
+        "layout spec must give the shorten-the-chain guidance for the >128-edge class"
     );
 }
 
@@ -675,8 +691,16 @@ fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
         "compatibility must state plainly that no frozen v1 suite exists"
     );
     assert!(
-        flat.contains("AINF 1.1 is the latest released wire version"),
-        "compatibility must name the latest released wire version, not 1.0"
+        flat.contains("AINF 1.0 is the latest released wire version"),
+        "compatibility must name the latest released wire version, 1.0 -- 1.1 never shipped"
+    );
+    assert!(
+        flat.contains("1.1 and 1.2 are unreleased"),
+        "compatibility must state that 1.1 and 1.2 are unreleased development formats"
+    );
+    assert!(
+        flat.contains("combined content-plus-annotation depth is over 4096"),
+        "compatibility must name the combined-depth no-migration class"
     );
     assert!(
         flat.contains(
@@ -713,6 +737,18 @@ fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
     assert!(
         flat.contains("Edit the annotation and rebuild"),
         "the runbook must give the edit-the-annotation guidance for the cycle class"
+    );
+    assert!(
+        flat.contains("interleaved annotation chains over 128 edges"),
+        "the runbook must name the >128-edge no-migration class"
+    );
+    assert!(
+        flat.contains("Shorten the chain to 128 edges or fewer"),
+        "the runbook must give the shorten-the-chain guidance for the >128-edge class"
+    );
+    assert!(
+        flat.contains("combined content-plus-annotation depth is over 4096"),
+        "the runbook must name the combined-depth no-migration class"
     );
 }
 
@@ -797,5 +833,118 @@ fn layout_spec_unit_table_matches_the_dialect_preimage_names() {
         fragment,
         active_infinity::layout::DIALECT_UNIT_NAMES_TEXT,
         "the §5.2 table must rebuild the dialect preimage's unit-names fragment exactly"
+    );
+}
+
+#[test]
+fn layout_spec_documents_every_structural_refusal_a_legacy_image_can_produce() {
+    // R2-INF-CANON-01 dialect-bump follow-up 3 F2 (MEDIUM): the
+    // no-migration list in layout spec section 1.2 must cover every
+    // structural refusal a stored 1.0/1.1 image can produce -- a refusal
+    // with no documented class leaves an operator with a store full of
+    // unreadable images and no edit to make. The table below is the
+    // enumeration: each (code, class phrase) pair must appear in the
+    // section 1.2 no-migration paragraph. `infinity/not-canonical` is NOT
+    // in the table: it is the canonical proof, not a structural refusal,
+    // and it HAS a migration path (re-encode). When a new structural
+    // refusal is found, add its row here AND its class to section 1.2.
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let paragraph = spec
+        .split("\n\n")
+        .find(|p| p.contains("no migration path"))
+        .expect("layout spec must carry a no-migration paragraph");
+    let flat = paragraph.replace('\n', " ");
+    for (code, class) in [
+        (
+            "infinity/depth",
+            "combined content-plus-annotation depth is over 4096",
+        ),
+        (
+            "infinity/limit",
+            "interleaved annotation chains over 128 edges",
+        ),
+        (
+            "infinity/unit-ref",
+            "images with a named unit that spells a built-in name",
+        ),
+        (
+            "infinity/cycle",
+            "annotation `Constraint { expr }` closes a cycle with the content graph",
+        ),
+    ] {
+        assert!(
+            flat.contains(class),
+            "layout spec section 1.2 must document the {code} no-migration class ({class})"
+        );
+    }
+}
+
+#[test]
+fn compatibility_latest_released_wire_version_matches_the_release_record() {
+    // R2-INF-CANON-01 dialect-bump follow-up 3 F3 (MEDIUM): AINF 1.1
+    // never shipped -- v2.4.2, the latest release, carries FORMAT_MINOR
+    // = 0, and the 1.1/1.2 entries sit under `## Unreleased` in the
+    // changelog. The compatibility contract must say 1.0 is the latest
+    // released format, and the changelog's released sections must agree:
+    // the `## 2.4.2` section says the format "stayed 1.0", and no
+    // released section carries a "format is now 1.1/1.2" entry. The
+    // fixture docstring in `tests/dialect_version_tests.rs` agrees (the
+    // released 2.4.2 encoder produced a format 1.0 image).
+    let compatibility =
+        fs::read_to_string(repo_path("docs/hardening/COMPATIBILITY.md")).expect("compatibility");
+    let flat = compatibility.replace('\n', " ");
+    assert!(
+        flat.contains("AINF 1.0 is the latest released wire version"),
+        "compatibility must state that 1.0 is the latest released wire version, not 1.1"
+    );
+    assert!(
+        flat.contains("1.1 and 1.2 are unreleased"),
+        "compatibility must state that 1.1 and 1.2 are unreleased development formats"
+    );
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("changelog exists");
+    let unreleased = changelog
+        .split("## Unreleased")
+        .nth(1)
+        .expect("changelog must carry an Unreleased section");
+    let unreleased = unreleased
+        .split("## 2.4.0")
+        .next()
+        .expect("changelog must carry a 2.4.0 section after Unreleased");
+    assert!(
+        unreleased.contains("format is now 1.1"),
+        "the Unreleased changelog section must carry the 1.1 format entry"
+    );
+    assert!(
+        unreleased.contains("format is now 1.2"),
+        "the Unreleased changelog section must carry the 1.2 format entry"
+    );
+    let released = changelog
+        .split("## 2.4.2")
+        .nth(1)
+        .expect("changelog must carry a 2.4.2 release section");
+    assert!(
+        !released.contains("format is now 1.1"),
+        "no released changelog section may carry a 1.1 format entry"
+    );
+    assert!(
+        !released.contains("format is now 1.2"),
+        "no released changelog section may carry a 1.2 format entry"
+    );
+    let release_2_4_2 = released
+        .split("## CLI 0.3.1")
+        .next()
+        .expect("changelog must carry a CLI 0.3.1 section after 2.4.2");
+    // The phrase spans a line break, and the changelog is CRLF: flatten
+    // first, or the pinned phrase carries a stray '\r' and never matches.
+    let release_2_4_2 = release_2_4_2.replace("\r\n", " ").replace('\n', " ");
+    assert!(
+        release_2_4_2.contains("the format stayed 1.0"),
+        "the 2.4.2 release section must record that the format stayed 1.0"
+    );
+    let dialect_tests = fs::read_to_string(repo_path("tests/dialect_version_tests.rs"))
+        .expect("dialect tests exist");
+    assert!(
+        dialect_tests.contains("produced by the released 2.4.2 encoder (format 1.0,"),
+        "the dialect fixture docstring must agree the released 2.4.2 encoder produced format 1.0"
     );
 }

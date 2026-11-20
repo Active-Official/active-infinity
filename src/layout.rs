@@ -888,7 +888,7 @@ pub const DIALECT_HASH_GOLDEN: u64 = 0xd88b_ecc2_cd76_e657;
 /// 1.0 image carries this value. It stays accepted by [`is_accepted_dialect`]
 /// so a store full of 1.0 images keeps loading under a 1.2 decoder; a 1.0
 /// image is valid but not canonical under 1.2, and migrates by re-encoding,
-/// except the three no-migration classes documented on
+/// except the four no-migration classes documented on
 /// [`DIALECT_HASH_GOLDEN_1_1`], which apply to 1.0 images as well.
 /// Remove this acceptance only at a future major version, never silently.
 pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
@@ -900,18 +900,23 @@ pub const DIALECT_HASH_GOLDEN_1_0: u64 = 0x7782_d0ea_5e28_b75d;
 /// canonical-form text into the hash. It stays accepted by
 /// [`is_accepted_dialect`] so a store full of 1.1 images keeps loading
 /// under a 1.2 decoder; a 1.1 image is valid but not canonical under 1.2,
-/// and migrates by lenient decode followed by re-encoding -- except three
-/// classes that have no migration path: (1) interleaved annotation chains
+/// and migrates by lenient decode followed by re-encoding -- except four
+/// classes that have no migration path. All four classes require editing
+/// the source -- a plain rebuild fails, because the current encoder
+/// refuses each of these shapes too: (1) interleaved annotation chains
 /// over 128 edges, refused by both decode modes with `Error::Limit {
 /// kind: "annotation depth" }` (the depth sweep runs before the canonical
-/// proof, so legacy acceptance cannot resurrect them); (2) images with a
-/// named unit that spells a built-in name, refused by the wire validator
-/// as `infinity/unit-ref` (INF-UNIT-03 §4.7); (3) images whose annotation
+/// proof, so legacy acceptance cannot resurrect them; shorten the chain
+/// to 128 edges or fewer); (2) images with a named unit that spells a
+/// built-in name, refused by the wire validator as `infinity/unit-ref`
+/// (INF-UNIT-03 §4.7; rename the unit); (3) images whose annotation
 /// `Constraint { expr }` closes a cycle with the content graph, refused
-/// by both decode modes with `Error::Cycle` (`infinity/cycle`). The first
-/// two classes must be rebuilt from source; for the cycle class, edit the
-/// annotation and rebuild, because the new encoder refuses the same
-/// source. Legacy acceptance only passes the dialect gate;
+/// by both decode modes with `Error::Cycle` (`infinity/cycle`; remove or
+/// re-point the annotation); (4) images whose combined
+/// content-plus-annotation depth is over 4096, refused by both decode
+/// modes with `Error::Depth` (`infinity/depth`; shorten the chain, move
+/// the annotation to a shallower subject, or move the secret locator out
+/// of the deepest node). Legacy acceptance only passes the dialect gate;
 /// the decoder's own checks still apply. Remove this acceptance only at
 /// a future major version, never silently.
 pub const DIALECT_HASH_GOLDEN_1_1: u64 = 0x23f9_4360_a471_a63e;

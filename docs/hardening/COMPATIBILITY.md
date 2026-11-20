@@ -35,21 +35,27 @@ header-only); the vectors are not a frozen suite. `tests/vectors/invalid`
 holds one image per declared failure code, so a change that silently accepts
 a previously rejected class fails the suite.
 
-Legacy coverage is the three fixtures `tests/fixtures/dialect-1_0.ainf`,
-`tests/fixtures/dialect-1_1.ainf` and
-`tests/fixtures/dialect-1_0-annotation-cycle.ainf` plus the migration tests
+Legacy coverage is the four fixtures `tests/fixtures/dialect-1_0.ainf`,
+`tests/fixtures/dialect-1_1.ainf`,
+`tests/fixtures/dialect-1_0-annotation-cycle.ainf` and
+`tests/fixtures/dialect-1_0-combined-depth.ainf` plus the migration tests
 in `tests/dialect_version_tests.rs`: a stored 1.0 or 1.1 image still
 validates structurally under the lenient options and migrates to the
-current form by lenient decode → `encode` → store — except the three
-classes with no migration path (see `docs/spec/layout.md` §1.2):
-interleaved annotation chains over 128 edges, a named unit spelling a
-built-in name, and an annotation `Constraint { expr }` that closes a cycle
-with the content graph. Older corpus bytes live in git history (`git show
+current form by lenient decode → `encode` → store — except the four
+classes with no migration path (see `docs/spec/layout.md` §1.2). All four
+classes require editing the source — a plain rebuild fails, because the
+current encoder refuses each of these shapes too: interleaved annotation
+chains over 128 edges (shorten the chain to 128 edges or fewer), a named
+unit spelling a built-in name (rename the unit), an annotation
+`Constraint { expr }` that closes a cycle with the content graph (remove
+or re-point the annotation), and a combined content-plus-annotation depth
+over 4096 (shorten the chain, move the annotation to a shallower subject,
+or move the secret locator out of the deepest node). Older corpus bytes live in git history (`git show
 <pre-bump commit>:tests/vectors/...`); there is no frozen `v1` suite and
 the vectors were never moved to one.
 
-AINF 1.1 is the latest released wire version (shipped in Active Infinity
-2.4.2); 1.2 is the current development format. A store holding an image
+AINF 1.0 is the latest released wire version (shipped in Active Infinity
+2.4.2); 1.1 and 1.2 are unreleased development formats. A store holding an image
 whose named unit spells a built-in is reported by `Store::get` as "absent
 or unreadable" — the store collapses validation faults into that single
 error — not as "invalid but present"; such an image has no migration path
@@ -58,7 +64,15 @@ migration section in `docs/release-runbook.md`). A store holding an image
 whose annotation closes a cycle with the content graph is reported the
 same way; edit the annotation and rebuild from the edited source —
 remove or re-point the annotation that closes the cycle — since the new
-encoder refuses the same source.
+encoder refuses the same source. A store holding an image with interleaved annotation chains over 128
+edges is reported the same way;
+shorten the chain to 128 edges or fewer and rebuild from the edited source
+— the new encoder refuses the same shape (`infinity/limit`, kind
+`annotation depth`). A store holding an image whose combined
+content-plus-annotation depth is over 4096 is reported the same way;
+shorten the chain, move the annotation to a shallower subject, or move the
+secret locator out of the deepest node, and rebuild from the edited source
+— the new encoder refuses the same shape (`infinity/depth`).
 
 ## Active RPC (ARP1)
 

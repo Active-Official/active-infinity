@@ -17,8 +17,9 @@
 //! (R2-INF-CANON-02/03/04, CONF-1) and are NOT included here.
 
 use active_infinity::{
-    content_hash_hex, decode, decode_with, encode, validate_canonical, AnnotationKind, DecodeOpts,
-    Error, InfinityModule, Inode, Limits, SecretBytes, UnitTag,
+    content_hash_hex, decode, decode_with, encode, validate, validate_canonical, AnnotationKind,
+    DecodeOpts, Error, InfinityModule, Inode, InterpPart, Limits, NodeId, SecretBytes, UnOp,
+    UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -2130,5 +2131,128 @@ fn p25_large_annotation_text_survives_prepare_verbatim_on_both_remap_branches() 
             .iter()
             .any(|a| matches!(&a.kind, AnnotationKind::Intent(t) if t == &text)),
         "R2-INF-CANON-01 rework 10 #7: the 8 MiB Intent must survive the secrets-present encode/decode verbatim"
+    );
+}
+
+/// A unary chain of `depth` nodes: the leaf `Int` is depth `depth`, the
+/// root `Unary` depth 1. Returns the module, the leaf id, and the leaf's
+/// parent id. Same shape as `chain` in `tests/inf09_depth_tests.rs`.
+fn depth_chain(depth: u32) -> (InfinityModule, NodeId, NodeId) {
+    assert!(depth >= 2, "a chain needs a leaf and at least one wrap");
+    let mut module = InfinityModule::new();
+    let leaf = module.push(Inode::Int(1));
+    let mut cur = leaf;
+    let mut parent = None;
+    for _ in 1..depth {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+        if parent.is_none() {
+            parent = Some(cur);
+        }
+    }
+    module.set_root(Some(cur));
+    (
+        module,
+        leaf,
+        parent.expect("depth >= 2 pushes at least one wrap"),
+    )
+}
+
+/// Assert `error` is the depth refusal at the default ceiling.
+fn assert_depth_refusal(error: &Error) {
+    assert_eq!(error.code(), "infinity/depth", "{error}");
+    match error {
+        Error::Depth { limit } => assert_eq!(
+            *limit,
+            Limits::default().max_depth,
+            "the refusal names the default ceiling"
+        ),
+        other => panic!("expected Error::Depth, got {other:?}"),
+    }
+}
+
+/// Dialect-bump follow-up 3 F1 (HIGH), Shape A: a module at content depth
+/// 4096 whose deepest node carries a `Constraint { expr }` to an off-path
+/// node is depth 4097 in the combined graph. `validate_structure` checks
+/// content depth only, so before the fix `encode` returned Ok for a module
+/// the default decoder refused with `infinity/depth` -- a producer could
+/// return/sign a content address for bytes `validate`, `decode`,
+/// `Store::put` and `project_root` refuse. After the fix `encode`
+/// refuses first, with the same code and the default ceiling.
+#[test]
+fn followup3_shape_a_constraint_edge_past_the_depth_ceiling_is_refused_at_encode() {
+    let (mut module, leaf, _) = depth_chain(4096);
+    let off_path = module.push(Inode::Int(7));
+    module.annotate(
+        leaf,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: off_path,
+        },
+    );
+    let error = encode(&module).expect_err("encode must refuse the 4097-deep combined graph");
+    assert_depth_refusal(&error);
+}
+
+/// Dialect-bump follow-up 3 F1 (HIGH), Shape B: a depth-4096 chain ending
+/// in a `SecretRef` to a literal-only `Interpolate` gains a promoted
+/// `Secret` child, making the encoded content depth 4097. Before the fix
+/// `encode` returned Ok and `validate` refused with `infinity/depth`, and
+/// no limit setting could make the image canonical (the canonical proof's
+/// re-encode hit the same ceiling again). After the fix `encode` refuses
+/// first, with the same code and the default ceiling.
+#[test]
+fn followup3_shape_b_promoted_secret_locator_past_the_depth_ceiling_is_refused_at_encode() {
+    let mut module = InfinityModule::new();
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("hunter-2".to_string())],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    // SecretRef at depth 4095, Interpolate at depth 4096: 4094 Unary nodes
+    // above the SecretRef.
+    let mut cur = secret_ref;
+    for _ in 0..4094 {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    assert_eq!(
+        module.node_count(),
+        4096,
+        "setup: the module is 4096 nodes before promotion"
+    );
+    let error = encode(&module).expect_err("encode must refuse the promoted 4097-deep module");
+    assert_depth_refusal(&error);
+}
+
+/// Dialect-bump follow-up 3 F1 (HIGH), boundary property:
+/// `validate(encode(m))` holds for every module `encode` accepts at the
+/// depth ceiling. A depth-4096 chain whose deepest-but-one node carries a
+/// `Constraint` expr to the leaf stays at combined depth 4096 -- the edge
+/// adds one to a subject at depth 4095, and the leaf is already at 4096 --
+/// so it must still encode, validate, decode, and re-encode to identical
+/// bytes. The fix refuses only what is past the ceiling; it does not
+/// shrink the accepted set.
+#[test]
+fn followup3_combined_depth_boundary_still_round_trips() {
+    let (mut module, leaf, parent) = depth_chain(4096);
+    module.annotate(
+        parent,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: leaf,
+        },
+    );
+    let image = assert_fixed_point(&module, "follow-up 3 boundary: combined depth 4096");
+    validate(&image).expect("a combined-depth-4096 image validates");
+    let decoded = decode(&image).expect("a combined-depth-4096 image decodes");
+    assert_eq!(
+        decoded.node_count(),
+        4096,
+        "the boundary image holds the 4096-node chain"
     );
 }

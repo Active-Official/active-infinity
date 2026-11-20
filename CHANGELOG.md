@@ -16,15 +16,20 @@
   1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
   structurally valid but not canonical under 1.2: migrate by decoding
   leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
-  storing the 1.2 image, which has a new content hash — except three classes
-  that have no migration path: interleaved annotation chains over 128
-  edges (refused by both decode modes with `infinity/limit`, kind
-  `annotation depth`), images with a named unit that spells a built-in
-  name (refused as `infinity/unit-ref`, see below), and images whose
-  annotation `Constraint { expr }` closes a cycle with the content graph
-  (refused by both decode modes with `infinity/cycle`). The first two
-  classes must be rebuilt from source; for the cycle class, edit the
-  annotation and rebuild, because the new encoder refuses the same source.
+  storing the 1.2 image, which has a new content hash — except four classes
+  that have no migration path. All four classes require editing the source
+  — a plain rebuild fails, because the current encoder refuses each of
+  these shapes too: interleaved annotation chains over 128 edges (refused
+  by both decode modes with `infinity/limit`, kind `annotation depth`;
+  shorten the chain to 128 edges or fewer), images with a named unit that
+  spells a built-in name (refused as `infinity/unit-ref`, see below;
+  rename the unit), and images whose annotation `Constraint { expr }`
+  closes a cycle with the content graph (refused by both decode modes with
+  `infinity/cycle`; remove or re-point the annotation), and images whose
+  combined content-plus-annotation depth is over 4096 (refused by both
+  decode modes with `infinity/depth`; shorten the chain, move the
+  annotation to a shallower subject, or move the secret locator out of the
+  deepest node).
   A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
   the signature covers the 1.1 bytes, so re-encoding invalidates it --
   re-sign the 1.2 image instead. The 1.2 preimage also commits to the

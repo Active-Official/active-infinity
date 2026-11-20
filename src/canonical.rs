@@ -193,6 +193,155 @@ pub(crate) fn is_canonical_nan(value: f64) -> bool {
     value.to_bits() == crate::layout::CANONICAL_NAN_BITS
 }
 
+/// Annotation-expression targets per subject, as a compressed sparse row:
+/// `targets[offsets[n]..offsets[n + 1]]` are the constraint expressions of
+/// node `n`'s annotations (the validator's `annotation_expr_csr`, over the
+/// in-memory annotation list). Shared by `check_annotation_graph` and
+/// `check_combined_depth` so the two sweeps cannot disagree about which
+/// edges exist. Node references are already range-checked by
+/// `validate_structure`, so an out-of-range subject or expression here is
+/// unreachable in practice and is reported as `EncodeDangling` rather than
+/// panicking.
+fn annotation_expr_csr(
+    nodes: &[Inode],
+    annotations: &[Annotation],
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let count = nodes.len();
+    let mut offsets = vec![0u32; count + 1];
+    for annotation in annotations {
+        if let AnnotationKind::Constraint { .. } = &annotation.kind {
+            let slot = offsets
+                .get_mut(annotation.node.index())
+                .ok_or(Error::EncodeDangling(annotation.node.0))?;
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut running = 0u32;
+    for slot in offsets.iter_mut() {
+        let here = *slot;
+        *slot = running;
+        running = running.saturating_add(here);
+    }
+    let mut targets = vec![0u32; running as usize];
+    let mut cursor = offsets.clone();
+    for annotation in annotations {
+        if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+            let slot = cursor
+                .get_mut(annotation.node.index())
+                .ok_or(Error::EncodeDangling(annotation.node.0))?;
+            if expr.index() >= count {
+                return Err(Error::EncodeDangling(expr.0));
+            }
+            targets[*slot as usize] = expr.0;
+            *slot = slot.saturating_add(1);
+        }
+    }
+    Ok((offsets, targets))
+}
+
+/// Refuse, at encode, the combined content-plus-annotation depth shapes
+/// the wire validator refuses (R2-INF-CANON-01 dialect-bump follow-up 3
+/// F1, HIGH): `validate_structure` checks content depth only, and it runs
+/// BEFORE secret-locator promotion, so two shapes encoded to images the
+/// default decoder refused with `infinity/depth`:
+///
+/// * Shape A -- a module at content depth 4096 whose deepest node carries
+///   a `Constraint { expr }` to an off-path node is depth 4097 in the
+///   combined graph (the validator's `check_depth` counts content AND
+///   annotation-expression edges).
+/// * Shape B -- a depth-4096 chain ending in a `SecretRef` to a
+///   literal-only `Interpolate` gains a promoted `Secret` child, making
+///   the encoded content depth 4097. No limit setting can make such an
+///   image canonical, because the canonical proof's re-encode hits the
+///   same ceiling again.
+///
+/// This sweep mirrors the validator's `check_depth` (`validate.rs`) over
+/// the in-memory graph: a Kahn longest-path pass over content children
+/// plus annotation-expression edges, depth starting at 1 per root, the
+/// same `Error::Depth { limit }` when the next depth passes `max_depth`.
+/// It runs on the exact nodes and annotations the order is derived from,
+/// AFTER promotion and `check_annotation_graph` (which has already proved
+/// the combined graph acyclic, so a cycle here is defensive only), and
+/// BEFORE the order is derived. It runs even with no constraint
+/// annotation: Shape B has none, and the post-promotion content depth is
+/// exactly what the pre-promotion `validate_structure` gate cannot see.
+/// It does NOT weaken `check_depth` or the 128-edge annotation cap.
+fn check_combined_depth(nodes: &[Inode], annotations: &[Annotation], max_depth: u32) -> Result<()> {
+    let count = nodes.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let (offsets, targets) = annotation_expr_csr(nodes, annotations)?;
+    let mut incoming = vec![0u32; count];
+    for (index, node) in nodes.iter().enumerate() {
+        for child in node.children() {
+            if child.index() >= count {
+                return Err(Error::EncodeDangling(child.0));
+            }
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_add(1);
+        }
+        for target in &targets[offsets[index] as usize..offsets[index + 1] as usize] {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let mut depth = vec![1u32; count];
+    let mut queue: std::collections::VecDeque<u32> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node as u32)
+        .collect();
+    if queue.is_empty() {
+        // `check_annotation_graph` already proved acyclicity; stay total
+        // for a direct caller and report the same node the cycle check
+        // would.
+        let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+        return Err(Error::Cycle { node });
+    }
+    let mut processed = 0u32;
+    while let Some(node) = queue.pop_front() {
+        processed += 1;
+        // Saturating: `depth` is bounded by the node count, so this
+        // cannot wrap in practice (INF-L13 defence-in-depth); a wrap
+        // would have turned a too-deep chain into a shallow one.
+        let next = depth[node as usize].saturating_add(1);
+        for child in nodes[node as usize].children() {
+            if next > max_depth {
+                return Err(Error::Depth { limit: max_depth });
+            }
+            if next > depth[child.index()] {
+                depth[child.index()] = next;
+            }
+            let slot = &mut incoming[child.index()];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(child.0);
+            }
+        }
+        for target in &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+        {
+            if next > max_depth {
+                return Err(Error::Depth { limit: max_depth });
+            }
+            if next > depth[*target as usize] {
+                depth[*target as usize] = next;
+            }
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(*target);
+            }
+        }
+    }
+    if processed as usize != count {
+        let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+        return Err(Error::Cycle { node });
+    }
+    Ok(())
+}
+
 /// Refuse, at encode, the annotation-graph shapes the wire validator
 /// refuses (rework 8 finding #2, HIGH): a cycle in the combined
 /// content+annotation-expression graph, or a weighted annotation-edge
@@ -242,39 +391,10 @@ fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result
     if count == 0 {
         return Ok(());
     }
-    // Annotation-expression targets per subject, as a compressed sparse
-    // row: `targets[offsets[n]..offsets[n + 1]]` are the constraint
-    // expressions of node `n`'s annotations (the validator's
-    // `annotation_expr_csr`, over the in-memory annotation list).
-    let mut offsets = vec![0u32; count + 1];
-    for annotation in annotations {
-        if let AnnotationKind::Constraint { .. } = &annotation.kind {
-            let slot = offsets
-                .get_mut(annotation.node.index())
-                .ok_or(Error::EncodeDangling(annotation.node.0))?;
-            *slot = slot.saturating_add(1);
-        }
-    }
-    let mut running = 0u32;
-    for slot in offsets.iter_mut() {
-        let here = *slot;
-        *slot = running;
-        running = running.saturating_add(here);
-    }
-    let mut targets = vec![0u32; running as usize];
-    let mut cursor = offsets.clone();
-    for annotation in annotations {
-        if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
-            let slot = cursor
-                .get_mut(annotation.node.index())
-                .ok_or(Error::EncodeDangling(annotation.node.0))?;
-            if expr.index() >= count {
-                return Err(Error::EncodeDangling(expr.0));
-            }
-            targets[*slot as usize] = expr.0;
-            *slot = slot.saturating_add(1);
-        }
-    }
+    // The annotation-expression CSR is shared with `check_combined_depth`
+    // (one construction, so the two sweeps cannot disagree about the
+    // edges).
+    let (offsets, targets) = annotation_expr_csr(nodes, annotations)?;
     // Sweep 1: acyclicity over the combined graph. Kahn's algorithm
     // peels nodes with no incoming edge (content children and
     // annotation-expression targets both count); whatever it cannot
@@ -516,6 +636,21 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // returns the same errors the wire validator returns
     // (`Error::Cycle`, `Error::Limit { kind: "annotation depth" }`).
     check_annotation_graph(&canonical_nodes, &deduped_annotations)?;
+    // Follow-up 3 F1 (HIGH): refuse at encode the combined-depth shapes
+    // the decoder refuses. `validate_structure` above checks content
+    // depth only, and it ran before promotion, so a 4096-deep module
+    // with a constraint edge to an off-path node (Shape A) and a
+    // 4096-deep chain whose deepest node gains a promoted `Secret`
+    // child (Shape B) both encoded to images the default decoder
+    // refused with `infinity/depth`. This sweep runs on the exact
+    // nodes and annotations the order is derived from, after promotion
+    // and the annotation-graph check, and returns `Error::Depth`
+    // before the order is derived.
+    check_combined_depth(
+        &canonical_nodes,
+        &deduped_annotations,
+        Limits::default().max_depth,
+    )?;
     // 2. Pre-order numbering from the roots.
     let order = canonical_order(&canonical_nodes, module, &deduped_annotations)?;
     let mut remap = vec![NodeId::NONE; canonical_nodes.len()];

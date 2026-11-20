@@ -34,11 +34,15 @@
 //! wire and encode boundaries. The 1.1 dialect
 //! (`0x23f9_4360_a471_a63e`, the old golden) stays accepted, so stored 1.1
 //! images migrate the same way — lenient decode → `encode` → store the 1.2
-//! image — except the three classes with no migration path: interleaved
+//! image — except the four classes with no migration path: interleaved
 //! annotation chains over 128 edges (refused by both decode modes),
 //! images with a named unit spelling a built-in (`infinity/unit-ref`),
-//! and images whose annotation `Constraint { expr }` closes a cycle with
-//! the content graph (refused by both decode modes with `infinity/cycle`).
+//! images whose annotation `Constraint { expr }` closes a cycle with the
+//! content graph (refused by both decode modes with `infinity/cycle`),
+//! and images whose combined content-plus-annotation depth is over 4096
+//! (refused by both decode modes with `infinity/depth`). All four classes
+//! require editing the source — a plain rebuild fails, because the
+//! current encoder refuses each of these shapes too.
 //!
 //! The 1.0 fixture is `tests/fixtures/dialect-1_0.ainf`: a 440-byte image
 //! produced by the pre-fix encoder (format 1.0, dialect
@@ -65,6 +69,17 @@
 //! a cycle with the content edge `T -> S`. It has no migration path —
 //! both decode modes refuse it with `infinity/cycle`, and the current
 //! encoder refuses the same source — so it must be edited, not rebuilt.
+//!
+//! The 1.0 combined-depth fixture is
+//! `tests/fixtures/dialect-1_0-combined-depth.ainf`: a 164,128-byte image
+//! produced by the released 2.4.2 encoder (format 1.0, dialect
+//! `0x7782_d0ea_5e28_b75d`, content hash
+//! `702da314c08b29bb5f8718cdb1f878a6624ae8775e0f15b17fe9b3a16eec879e`),
+//! the Shape A module (a depth-4096 chain whose deepest node carries a
+//! `Constraint { expr }` to an off-path node): content depth 4096,
+//! combined depth 4097. It has no migration path — both decode modes
+//! refuse it with `infinity/depth`, and the current encoder refuses the
+//! same source — so it must be edited, not rebuilt.
 
 use active_infinity::layout::{
     is_accepted_dialect, Header, DIALECT_CANONICAL_TEXT, DIALECT_HASH_GOLDEN,
@@ -74,7 +89,7 @@ use active_infinity::layout::{
 use active_infinity::stream::{encode_stream, FrameKind, StreamDecoder};
 use active_infinity::{
     decode_with, encode, hash_image, validate, validate_canonical, validate_with, AnnotationKind,
-    DecodeOpts, InfinityModule, Inode, UnitTag,
+    DecodeOpts, InfinityModule, Inode, UnOp, UnitTag,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -589,4 +604,79 @@ fn a_format_1_0_image_with_a_combined_content_and_annotation_cycle_is_refused() 
     let error = encode(&annotation_cycle_module())
         .expect_err("the current encoder must refuse the cyclic source");
     assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+}
+
+/// The 1.0 combined-depth fixture, produced by the released 2.4.2 encoder.
+const LEGACY_1_0_DEPTH_FIXTURE: &[u8] = include_bytes!("fixtures/dialect-1_0-combined-depth.ainf");
+
+/// The F1 Shape A module: a depth-4096 chain whose deepest node carries a
+/// `Constraint` expr to an off-path node (content depth 4096, combined
+/// depth 4097). Same construction as the fixture builder.
+fn combined_depth_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let leaf = module.push(Inode::Int(1));
+    let mut cur = leaf;
+    for _ in 1..4096 {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    let off_path = module.push(Inode::Int(7));
+    module.annotate(
+        leaf,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: off_path,
+        },
+    );
+    module
+}
+
+#[test]
+fn a_format_1_0_image_with_a_combined_depth_over_the_ceiling_is_refused() {
+    // R2-INF-CANON-01 dialect-bump follow-up 3 F1 (HIGH): a released
+    // 2.4.2 encoder could produce a canonical 1.0 image whose annotation
+    // `Constraint { expr }` pushes the combined depth one past the
+    // ceiling (content depth 4096, combined depth 4097). Both decode
+    // modes refuse it with `infinity/depth` -- the depth check runs
+    // before any migration can start -- and the current encoder refuses
+    // the same source, so the image must be EDITED (shorten the chain,
+    // move the annotation to a shallower subject, or move the secret
+    // locator out of the deepest node), not rebuilt from source.
+    let header = Header::parse(LEGACY_1_0_DEPTH_FIXTURE).expect("the 1.0 header parses");
+    assert_eq!(
+        (header.major, header.minor),
+        (1, 0),
+        "the fixture is format 1.0"
+    );
+    assert_eq!(
+        header.dialect_hash, DIALECT_HASH_GOLDEN_1_0,
+        "the fixture carries the legacy 1.0 dialect"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(LEGACY_1_0_DEPTH_FIXTURE).expect("hash the fixture")
+        ),
+        "702da314c08b29bb5f8718cdb1f878a6624ae8775e0f15b17fe9b3a16eec879e",
+        "the fixture bytes hash to the pinned 2.4.2 content hash"
+    );
+    let error = validate_with(LEGACY_1_0_DEPTH_FIXTURE, lenient())
+        .expect_err("lenient validation must refuse the over-ceiling 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    let error = validate(LEGACY_1_0_DEPTH_FIXTURE)
+        .expect_err("plain validation must refuse the over-ceiling 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    let error = decode_with(LEGACY_1_0_DEPTH_FIXTURE, lenient())
+        .expect_err("lenient decode must refuse the over-ceiling 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    let error = decode_with(LEGACY_1_0_DEPTH_FIXTURE, DecodeOpts::default())
+        .expect_err("default decode must refuse the over-ceiling 1.0 image");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
+    // And the current encoder refuses the same source, so no re-encode
+    // migration exists: the source must be edited, not rebuilt.
+    let error = encode(&combined_depth_module())
+        .expect_err("the current encoder must refuse the over-ceiling source");
+    assert_eq!(error.code(), "infinity/depth", "{error:?}");
 }

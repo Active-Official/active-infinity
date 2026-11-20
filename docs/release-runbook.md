@@ -66,7 +66,7 @@ Signing, attestation and the Sigstore spike: `docs/release-attestation.md`.
 A dialect bump re-addresses every stored image: the old bytes are not
 canonical under the new dialect, and a store holding them cannot migrate
 them on its own — `Store::get` proves canonical form, so after the upgrade
-it reports a stored 1.1 image as "absent or unreadable", and `Store::put`
+it reports a stored 1.0 image as "absent or unreadable", and `Store::put`
 refuses the old bytes for the same reason. Export before upgrading:
 
 1. List the objects: each is a `<hex>.ainf` file in the store root
@@ -98,6 +98,19 @@ them (`infinity/cycle`), and the store reports them as "absent or
 unreadable". Edit the annotation and rebuild from the edited source —
 remove or re-point the annotation that closes the cycle — instead of
 exporting them.
+
+Images with interleaved annotation chains over 128 edges likewise have
+no migration path: the new validator refuses them (`infinity/limit`, kind
+`annotation depth`), and the store reports them as "absent or unreadable".
+Shorten the chain to 128 edges or fewer and rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
+
+Images whose combined content-plus-annotation depth is over 4096 likewise
+have no migration path: the new validator refuses them
+(`infinity/depth`), and the store reports them as "absent or unreadable".
+Shorten the chain, move the annotation to a shallower subject, or move the
+secret locator out of the deepest node, and rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
 
 ## Rollback
 

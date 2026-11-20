@@ -81,9 +81,12 @@ fn a_type_name_does_not_echo_its_members() {
     });
     module.set_root(Some(root));
     module.annotate(root, AnnotationKind::Intent("schema".to_string()));
-    let bytes = encode(&module).expect("encode");
-    let printed = format!("{:?}", active_infinity::decode(&bytes).expect("decode"));
-    assert!(!printed.contains("hunter2-canary"), "{printed}");
+    // R2-INF-CANON-02, Option A: the enum member IS the whole secret, so
+    // the module no longer encodes; the diagnostics half of this test
+    // (above) is unchanged, and the refusal is the new contract.
+    let error = encode(&module).expect_err("a whole secret used as a label is refused");
+    assert_eq!(error.code(), "infinity/encode", "{error}");
+    assert!(error.to_string().contains("secret"), "{error}");
 }
 
 #[test]

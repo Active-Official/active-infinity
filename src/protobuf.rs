@@ -443,6 +443,12 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// so is a module whose opaque extension payload contains a copy of a secret
 /// literal: that copy would otherwise leave through the projection.
 ///
+/// The module is redacted in memory first (R2-INF-CANON-02, Option A), so
+/// the envelope hash and image length describe the REDACTED canonical image,
+/// not the caller's original module: a whole secret used as a structural
+/// label would make the original unencodable, and the projection is a view
+/// of the redacted image.
+///
 /// Loss table: this projection is lossy by design, and it differs from the
 /// JSON projection in its envelope -- it carries bindings, annotations,
 /// provenance and extensions where JSON carries the root value only. The
@@ -480,7 +486,18 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// image, and the image carries no version field of its own in this
 /// projection. Projection bytes grow by exactly two bytes per module.
 pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
-    let image = encode(module)?;
+    // Redact in memory first (R2-INF-CANON-02, Option A): the canonical
+    // encode refuses a whole secret used as a structural label, so the
+    // projection must redact before it encodes, not after. The envelope
+    // hash and image length below therefore describe the REDACTED image --
+    // the image this projection actually projects -- not the caller's
+    // original module. The redaction keeps secret nodes and their locator
+    // subtrees, so the projection still sees them for taint and the
+    // encode still promotes the locators; the re-encode of the canonical
+    // redacted module is the fixed point, so the envelope describes the
+    // same bytes `canonical_redacted` produced.
+    let redacted = crate::interop::canonical_redacted(module)?;
+    let image = encode(&redacted)?;
     let hash = hash_image(&image)?;
     let canonical = crate::decode::decode(&image)?;
     let module = &canonical;

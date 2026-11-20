@@ -385,8 +385,15 @@ fn a_complete_frame_with_a_wrong_payload_length_is_a_payload_fault() {
 /// their Debug output must be a summary.
 #[test]
 fn the_stream_debug_forms_do_not_print_payload_bytes() {
+    // R2-INF-CANON-02, Option A: a plain `Str` value equal to a secret is
+    // refused at encode like a label is (the same public-heap leak), so
+    // the streaming fixture keeps the secret bytes in the image with a
+    // value that is NOT the secret -- "probe" still starts with the same
+    // bytes, so a Debug form that printed payload bytes would still trip
+    // the assertion below. The old equal-value fixture is refused --
+    // pinned by `a_stream_value_equal_to_a_secret_is_refused` below.
     let mut module = InfinityModule::new();
-    let value = module.push(Inode::Str("prob".into()));
+    let value = module.push(Inode::Str("probe".into()));
     let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from("prob")));
     let root = module.push(Inode::Table {
         fields: vec![("v".into(), value), ("s".into(), secret)],
@@ -410,6 +417,24 @@ fn the_stream_debug_forms_do_not_print_payload_bytes() {
     let text = format!("{streamed:?}");
     assert!(!text.contains("112, 114, 111, 98"), "image leaked: {text}");
     assert!(text.contains("image_len"), "{text}");
+}
+
+/// A plain `Str` value equal to a secret is refused at encode, like a
+/// label is: the value would land verbatim in the public string heap.
+/// (R2-INF-CANON-02; the probe in the implementation record shows the
+/// heap check cannot scope to labels only without leaving this leak open.)
+#[test]
+fn a_stream_value_equal_to_a_secret_is_refused() {
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Str("prob".into()));
+    let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from("prob")));
+    let root = module.push(Inode::Table {
+        fields: vec![("v".into(), value), ("s".into(), secret)],
+    });
+    module.set_root(Some(root));
+    let error = encode_stream(&module, 64).expect_err("a Str value equal to a secret is refused");
+    assert_eq!(error.code(), "infinity/encode", "{error}");
+    assert!(error.to_string().contains("secret"), "{error}");
 }
 
 /// One caller-supplied chunk is bounded before it is copied into the frame

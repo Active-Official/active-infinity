@@ -8,7 +8,7 @@
 
 #[cfg(feature = "json")]
 use active_infinity::interop::to_redacted_json;
-use active_infinity::interop::{intents, resolve_path, SECRET_MARKER};
+use active_infinity::interop::{canonical_redacted, intents, resolve_path, SECRET_MARKER};
 #[cfg(feature = "json")]
 use active_infinity::ir::InterpPart;
 use active_infinity::ir::{hash_hex, AnnotationKind, ProvEntry, ProvValue, Provenance};
@@ -767,7 +767,10 @@ fn projection_round_trips_through_an_independent_reader() {
     let bytes = to_protobuf(&module).expect("project");
     let decoded = decode_module(&bytes);
 
-    let image = encode(&module).expect("encode");
+    // R2-INF-CANON-02, Option A: the envelope describes the REDACTED
+    // image -- the image the projection actually projects -- so the hash
+    // and size are the redacted image's, not the caller's original.
+    let image = encode(&canonical_redacted(&module).expect("redact")).expect("encode");
     assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
     assert_eq!(decoded.total_size, image.len() as u64);
     // INF-PROTOBUF-03: every projection carries format_version 1.
@@ -1082,7 +1085,10 @@ fn projection_renders_the_canonical_envelope() {
     module.annotate(stray, AnnotationKind::Intent("stray".into()));
     let bytes = to_protobuf(&module).expect("project");
     let decoded = decode_module(&bytes);
-    let image = encode(&module).expect("encode");
+    // R2-INF-CANON-02, Option A: the envelope describes the REDACTED
+    // image -- the image the projection actually projects. (The stray
+    // node is dropped by canonicalization either way, as before.)
+    let image = encode(&canonical_redacted(&module).expect("redact")).expect("encode");
     assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
 
     // Bindings project as a name -> value map, not as nodes.
@@ -1416,7 +1422,9 @@ fn projection_carries_format_version_one() {
         );
         // The version field lives only in the projection: the content hash
         // is the hash of the AINF image, so it is unchanged by the field.
-        let image = encode(&module).expect("encode");
+        // R2-INF-CANON-02, Option A: the envelope describes the REDACTED
+        // image -- the image the projection actually projects.
+        let image = encode(&canonical_redacted(&module).expect("redact")).expect("encode");
         assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
         assert_eq!(decoded.total_size, image.len() as u64);
     }
@@ -1503,7 +1511,9 @@ fn shipped_proto_agrees_with_the_documented_schema_and_the_encoder() {
     // the new version field -- the cross-check the finding was missing.
     let envelope =
         ProstModuleEnvelope::decode(fixture_bytes.as_slice()).expect("prost decodes the envelope");
-    let image = encode(&fixture()).expect("encode");
+    // R2-INF-CANON-02, Option A: the envelope describes the REDACTED
+    // image -- the image the projection actually projects.
+    let image = encode(&canonical_redacted(&fixture()).expect("redact")).expect("encode");
     assert_eq!(envelope.content_hash, hash_image(&image).expect("hash"));
     assert_eq!(envelope.total_size, image.len() as u64);
     assert_eq!(envelope.format_version, 1);

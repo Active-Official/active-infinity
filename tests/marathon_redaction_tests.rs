@@ -7,7 +7,7 @@
 //! as a binding name is still a copy, and a redacting consumer must not read it.
 
 use active_infinity::{
-    decode, encode, interop, validate_canonical, InfinityModule, Inode, InterpPart,
+    content_hash, decode, encode, interop, validate_canonical, InfinityModule, Inode, InterpPart,
 };
 
 const SECRET: &str = "hunter2-canary";
@@ -69,7 +69,12 @@ fn texts(image: &[u8]) -> Vec<String> {
 
 #[test]
 fn a_redacted_image_holds_no_text_that_contains_the_secret() {
-    let image = encode(&copied_everywhere()).expect("encode");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // labels copy the whole secret), so the image is produced from the
+    // redacted module; redact_image over it must still be a fixed point
+    // that holds no text containing the secret.
+    let image =
+        encode(&interop::redact_module(&copied_everywhere()).expect("redact")).expect("encode");
     let redacted = interop::redact_image(&image).expect("redact");
     let leaked: Vec<String> = texts(&redacted)
         .into_iter()
@@ -89,21 +94,31 @@ fn a_redacted_image_holds_no_text_that_contains_the_secret() {
 
 #[test]
 fn a_redacted_image_is_canonical_and_validates() {
-    let image = encode(&copied_everywhere()).expect("encode");
-    let redacted = interop::redact_image(&image).expect("redact");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // labels copy the whole secret), so the redacted image is produced
+    // from the redacted module; it must still validate, still be a fixed
+    // point, still hash, and redact_image must leave it unchanged.
+    let redacted =
+        encode(&interop::redact_module(&copied_everywhere()).expect("redact")).expect("encode");
     validate_canonical(&redacted, Default::default()).expect("canonical");
     assert_eq!(
         encode(&decode(&redacted).expect("decode")).expect("re-encode"),
         redacted
     );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
+    assert_eq!(content_hash(&redacted).expect("hash").len(), 32);
 }
 
 #[test]
 fn a_module_redacted_in_memory_matches_the_byte_form() {
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes, so the
+    // byte form is produced from the redacted module; the in-memory and
+    // byte paths must still agree, and the redacted image must be a fixed
+    // point of redact_image (it already carries no secret).
     let module = copied_everywhere();
     let in_memory = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
-    let image = encode(&module).expect("encode");
-    assert_eq!(interop::redact_image(&image).expect("redact"), in_memory);
+    let image = interop::redact_image(&in_memory).expect("redact");
+    assert_eq!(image, in_memory);
 }
 
 #[test]
@@ -247,7 +262,10 @@ fn a_copy_in_a_constraint_enum_or_patch_path_is_redacted() {
     });
     module.set_root(Some(root));
 
-    let redacted = interop::redact_image(&encode(&module).expect("encode")).expect("redact");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // constraint strings and patch path copy the whole secret), so the
+    // redacted image is produced from the redacted module.
+    let redacted = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
     // Every text surface the codec interns, not only the value plane.
     let module = decode(&redacted).expect("decode");
     for index in 0..module.node_count() {
@@ -305,7 +323,10 @@ fn a_unit_name_that_copies_a_secret_is_redacted() {
         ],
     });
     module.set_root(Some(root));
-    let image = interop::redact_image(&encode(&module).expect("encode")).expect("redact");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // unit name copies the whole secret), so the redacted image is
+    // produced from the redacted module.
+    let image = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
     let decoded = decode(&image).expect("decode");
     for index in 0..decoded.node_count() {
         if let Some(Inode::Quantity {

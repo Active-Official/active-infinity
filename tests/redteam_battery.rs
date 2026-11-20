@@ -379,7 +379,12 @@ fn h2_27_projection() -> Result<(), String> {
     {
         return Err("a projection lost the secret marker".into());
     }
-    let image = encode(&module).map_err(|e| e.to_string())?;
+    // R2-INF-CANON-02, Option A: the envelope advertises the REDACTED
+    // image's hash -- the image the projection actually projects -- not
+    // the caller's original (which the redaction has already changed).
+    let redacted =
+        active_infinity::interop::canonical_redacted(&module).map_err(|e| e.to_string())?;
+    let image = encode(&redacted).map_err(|e| e.to_string())?;
     let hash = hash_image(&image).map_err(|e| e.to_string())?;
     if !protobuf.windows(hash.len()).any(|window| window == hash) {
         return Err("the protobuf projection did not advertise the content hash".into());

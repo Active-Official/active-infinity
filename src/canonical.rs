@@ -771,6 +771,18 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     }
     strings.sort();
     strings.dedup();
+    // R2-INF-CANON-02: a whole secret used as a structural label would land
+    // verbatim in the public string heap. The heap is collected above from
+    // every surface `Inode::strings` interns (field names, binding names,
+    // Env names, unit names, media types, patch paths, constraint and enum
+    // strings) plus annotation prose and provenance -- prose is already
+    // redacted, so a surviving whole-secret entry can only be a label (or
+    // a plain `Str` value, which `Inode::strings` interns too). Refuse the
+    // encode: a label is a structural identifier, so redacting it would
+    // change the module's meaning. Checked here, on the exact set of
+    // strings that will land in the heap, against the exact secret set
+    // prose is redacted against (`storage_secret_texts`).
+    reject_secrets_in_labels(&strings, &secret_literals)?;
     let string_index: HashMap<String, u32> = strings
         .iter()
         .enumerate()
@@ -1464,6 +1476,51 @@ fn reject_fragments_in_provenance(
         if hit {
             return Err(Error::Encode("a secret fragment occurs in provenance"));
         }
+    }
+    Ok(())
+}
+
+/// Refuse a whole secret stored as a public string-heap entry.
+///
+/// Runs on the collected heap (`prepare`, after `sort`/`dedup`), so it
+/// covers every surface that lands in the heap -- labels, `Str` values,
+/// annotation prose and provenance -- without enumerating them a second
+/// time (an enumeration would rot: the next heap contributor would need a
+/// matching arm here, and `Inode::strings` is the one that decides).
+/// Annotation prose and provenance are already redacted above, so they
+/// cannot equal a whole secret; a hit is therefore a label or a `Str`
+/// value.
+///
+/// Whole-secret EQUALITY, not substring: the audit's recommended fix, and
+/// the only scope that does not reintroduce the R2-INF-CANON-03
+/// over-broadness class (a 1-byte whole secret would veto every label
+/// containing that byte). Interpolated-secret substrings stay covered by
+/// the fragment refusal (`reject_fragments_in_labels`); a label that
+/// merely contains a whole secret as a substring still encodes (pinned
+/// by `control_label_containing_a_secret_as_a_substring_encodes` in
+/// `tests/r2_inf_canon_02_tests.rs`).
+///
+/// Empty secrets are skipped: the empty string is a legal heap entry (an
+/// empty annotation, an empty field name) and must not veto the encode.
+/// The error names the surface class only -- never the secret or the
+/// label bytes (error messages must not become a leak channel).
+///
+/// Cost is one hash per heap string plus one per secret -- strictly
+/// cheaper than the redaction scan above, so no separate budget.
+fn reject_secrets_in_labels(strings: &[String], secrets: &[String]) -> Result<()> {
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let secret_set: HashSet<&str> = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .map(String::as_str)
+        .collect();
+    if strings
+        .iter()
+        .any(|text| secret_set.contains(text.as_str()))
+    {
+        return Err(Error::Encode("a whole secret is used as a stored label"));
     }
     Ok(())
 }

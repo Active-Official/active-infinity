@@ -107,6 +107,43 @@ fn secret_literals(module: &InfinityModule) -> Vec<Vec<u8>> {
     out
 }
 
+/// The nodes a `SecretRef` locator reaches, as a per-index set.
+///
+/// This is the same walk `secret_literals` uses, but it returns the node
+/// ids instead of the texts: a projection redacts in memory first, and
+/// these nodes are locator material, not public text. Redacting one would
+/// destroy the locator the canonical encode then promotes (a locator
+/// literal redacted to the marker would be promoted as a secret whose
+/// text IS the marker), and replacing a `SecretRef` would orphan it --
+/// the encode drops unreachable nodes, and the projection then trips
+/// over the renumbered arena. The projection redaction
+/// (`Redactor::redact_for_projection`) skips them, so the encode that
+/// follows still promotes them and the projection still sees the secret
+/// nodes for taint.
+fn locator_node_ids(module: &InfinityModule) -> Vec<bool> {
+    let count = module.node_count();
+    let mut kept = vec![false; count];
+    let mut visited = vec![false; count];
+    let mut stack: Vec<NodeId> = Vec::new();
+    for node in module.nodes() {
+        if let Inode::SecretRef { locator } = node {
+            stack.push(*locator);
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if id.index() >= count || visited[id.index()] {
+            continue;
+        }
+        visited[id.index()] = true;
+        kept[id.index()] = true;
+        let Some(node) = module.get(id) else {
+            continue;
+        };
+        stack.extend(node.children());
+    }
+    kept
+}
+
 /// Replace every occurrence of a secret in `text` with the marker.
 ///
 /// The rule is unconditional, including for one- and two-byte secrets: a short
@@ -1064,12 +1101,15 @@ impl Drop for Projected {
 /// secret table and the encoded image.
 #[cfg(feature = "json")]
 pub(crate) fn project_root(module: &InfinityModule) -> Result<Projected> {
-    // Project the *canonical* module, exactly as the protobuf path does. A
-    // locator literal is promoted to a secret entry only at canonicalization,
-    // so the secret table of a hand-built module would miss it and the
-    // projection would publish the literal.
-    let image = crate::encode(module)?;
-    let canonical = crate::decode(&image)?;
+    // Project the *canonical* module, exactly as the protobuf path does.
+    // The module is redacted in memory first (R2-INF-CANON-02, Option A):
+    // the canonical encode refuses a whole secret used as a structural
+    // label, so encoding the original module first -- the old order --
+    // can never succeed on one. The redaction keeps secret nodes and
+    // their locator subtrees (`canonical_redacted`): the projection needs
+    // the secret nodes for taint, and the encode needs the locators to
+    // promote them out of the public string heap.
+    let canonical = canonical_redacted(module)?;
     let module = &canonical;
     // Named, not literal: the same default ceiling `prepare()` enforces
     // (INF-09). The value is unchanged (4096).
@@ -1457,15 +1497,49 @@ impl Redactor {
     /// still names the same node. Returns [`Error::Encode`] when two field or
     /// binding names redact to the same key.
     pub fn redact(&self, module: &mut InfinityModule) -> Result<()> {
+        self.redact_with(module, false)
+    }
+
+    /// Redact `module` in place for a projection: like [`redact`], except
+    /// secret nodes and their locator subtrees are left untouched.
+    ///
+    /// A projection redacts in memory first (R2-INF-CANON-02, Option A) and
+    /// then encodes, and the encode is what promotes `SecretRef` locators
+    /// out of the public string heap -- so the locator material must still
+    /// be there when it runs, and the projection itself needs the secret
+    /// nodes: an interpolation that resolves to a secret collapses to the
+    /// marker only while the secret node is there to taint it. Every other
+    /// surface is redacted exactly as [`redact`] redacts it, so no
+    /// whole-secret heap string survives to the encode.
+    pub fn redact_for_projection(&self, module: &mut InfinityModule) -> Result<()> {
+        self.redact_with(module, true)
+    }
+
+    /// The shared redaction loop. With `keep_secrets` the secret nodes and
+    /// their locator subtrees are skipped (see [`redact_for_projection`]);
+    /// without it every secret node becomes the placeholder.
+    fn redact_with(&self, module: &mut InfinityModule, keep_secrets: bool) -> Result<()> {
         let mut budget = PROJECTION_REDACTION_BUDGET;
+        let locator_nodes = keep_secrets.then(|| locator_node_ids(module));
         for index in 0..module.node_count() {
+            if locator_nodes.as_ref().is_some_and(|kept| kept[index]) {
+                continue;
+            }
             let id = NodeId(index as u32);
             let Some(node) = module.get(id) else {
                 continue;
             };
             let replacement = match node {
                 Inode::Secret(_) | Inode::SecretRef { .. } => {
-                    Some(Inode::Str(self.placeholder.clone()))
+                    // A projection keeps the secret node: the encode that
+                    // follows promotes its locator, and the projection
+                    // needs the node itself for taint. The image path
+                    // replaces it with the placeholder instead.
+                    if keep_secrets {
+                        None
+                    } else {
+                        Some(Inode::Str(self.placeholder.clone()))
+                    }
                 }
                 Inode::Str(text) => {
                     let redacted = redacted_value_within(text, &self.secrets, &mut budget)?;
@@ -1787,25 +1861,59 @@ impl Redactor {
 
 /// A copy of `module` in which no text carries secret material.
 ///
-/// This is the projection rule applied to the image itself. The canonical encode
-/// runs first, while the secret nodes are still present: that is when the codec
-/// can refuse a free-text or binary copy and redact the metadata prose, and when
-/// a secret locator is promoted out of the public string heap.
+/// This is the projection rule applied to the image itself. The module is
+/// redacted IN MEMORY FIRST and only then encoded (R2-INF-CANON-02,
+/// Option A): the canonical encode refuses a whole secret used as a
+/// structural label, so encoding first -- the old order -- can never
+/// succeed on a module whose labels copy a secret. The redaction runs on
+/// a clone, so the caller's module is untouched; the redacted clone is
+/// then encoded (which still validates it and refuses a free-text or
+/// binary copy that survives redaction) and decoded, so the result is
+/// canonical. A module that carries no secret takes the same path with
+/// the redaction skipped, so it is still canonicalised.
+///
+/// `redact_image` keeps working on legacy images this way: a legacy image
+/// decodes to a module whose labels may copy a secret, and the in-memory
+/// redaction removes those copies before the re-encode.
 pub fn redact_module(module: &InfinityModule) -> Result<InfinityModule> {
-    let canonical = crate::encode(module)?;
-    let mut redacted = crate::decode(&canonical)?;
+    let mut redacted = module.clone();
     let redactor = Redactor::for_module(&redacted);
-    if !redacted.nodes().iter().any(|node| node.is_secret()) && redactor.is_empty() {
-        return Ok(redacted);
+    if redacted.nodes().iter().any(|node| node.is_secret()) || !redactor.is_empty() {
+        redactor.redact(&mut redacted)?;
     }
-    redactor.redact(&mut redacted)?;
-    Ok(redacted)
+    let canonical = crate::encode(&redacted)?;
+    crate::decode(&canonical)
 }
 
 /// [`redact_module`] over image bytes, returning image bytes.
 pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
     let module = crate::decode(bytes)?;
     crate::encode(&redact_module(&module)?)
+}
+
+/// The canonical redacted module a projection starts from.
+///
+/// Redact in memory first, keeping secret nodes and their locator
+/// subtrees (`Redactor::redact_for_projection`), then encode and decode:
+/// the encode refuses a whole secret used as a structural label, so the
+/// labels must be redacted before it runs -- but the projection needs
+/// the secret nodes themselves (an interpolation that resolves to a
+/// secret collapses to the marker only while the secret node is there
+/// to taint it), and the encode needs the locators to promote them out
+/// of the public string heap. The result is canonical, so a projection
+/// can use it directly with no second encode.
+///
+/// Public because the protobuf envelope advertises this module's image
+/// hash and length: a consumer -- and a test -- reproduces them by
+/// encoding the module returned here. (This is NOT the fully-redacted
+/// module `redact_module` returns: secret nodes are kept, so the image
+/// still carries them; only its labels are redacted.)
+pub fn canonical_redacted(module: &InfinityModule) -> Result<InfinityModule> {
+    let mut redacted = module.clone();
+    let redactor = Redactor::for_module(&redacted);
+    redactor.redact_for_projection(&mut redacted)?;
+    let image = crate::encode(&redacted)?;
+    crate::decode(&image)
 }
 
 /// Redact field names, refusing a collapse onto one key.

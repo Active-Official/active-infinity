@@ -794,12 +794,19 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // locator literal into a `Secret` node, so the stored set still
     // catches every genuine case: promoted locator literals, plain `Str`
     // copies, and labels equal to a `Secret`.
-    let stored_secrets: Vec<String> = nodes
+    // R2-INF-CANON-02 rework 3 F7: the set is borrowed `&str` slices, not
+    // lossy `String` copies -- a non-UTF-8 secret can never equal a
+    // `String` label, so `from_utf8(...).ok()` drops it instead of
+    // rendering it as U+FFFD and vetoing a legal label. No secret bytes
+    // are copied (INF-08); `secret_literals` above already holds the one
+    // copy the metadata redaction needs.
+    let stored_secrets: HashSet<&str> = nodes
         .iter()
         .filter_map(|node| match node {
-            Inode::Secret(secret) => Some(String::from_utf8_lossy(secret.expose()).into_owned()),
+            Inode::Secret(secret) => std::str::from_utf8(secret.expose()).ok(),
             _ => None,
         })
+        .filter(|secret| !secret.is_empty())
         .collect();
     reject_secrets_in_labels(&strings, &stored_secrets)?;
     let string_index: HashMap<String, u32> = strings
@@ -1519,22 +1526,23 @@ fn reject_fragments_in_provenance(
 /// by `control_label_containing_a_secret_as_a_substring_encodes` in
 /// `tests/r2_inf_canon_02_tests.rs`).
 ///
-/// Empty secrets are skipped: the empty string is a legal heap entry (an
-/// empty annotation, an empty field name) and must not veto the encode.
+/// Empty secrets are skipped by the caller when it builds the set: the
+/// empty string is a legal heap entry (an empty annotation, an empty
+/// field name) and must not veto the encode.
 /// The error names the surface class only -- never the secret or the
 /// label bytes (error messages must not become a leak channel).
 ///
-/// Cost is one hash per heap string plus one per secret -- strictly
-/// cheaper than the redaction scan above, so no separate budget.
-fn reject_secrets_in_labels(strings: &[String], secrets: &[String]) -> Result<()> {
-    if secrets.is_empty() {
+/// The secret set is built once by the caller from borrowed `&str`
+/// slices (`std::str::from_utf8(secret.expose()).ok()`): no secret bytes
+/// are copied (INF-08 -- the lossy `String` copy this replaced kept a
+/// second copy of every stored secret on the heap), and a non-UTF-8
+/// secret never matches a `String` label, because no `String` can hold
+/// its bytes. Cost is one hash per heap string against the prebuilt set,
+/// so no separate budget.
+fn reject_secrets_in_labels(strings: &[String], secret_set: &HashSet<&str>) -> Result<()> {
+    if secret_set.is_empty() {
         return Ok(());
     }
-    let secret_set: HashSet<&str> = secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .map(String::as_str)
-        .collect();
     if strings
         .iter()
         .any(|text| secret_set.contains(text.as_str()))

@@ -175,7 +175,7 @@ struct PModule {
     total_size: u64,
     // INF-PROTOBUF-03: the projection format version (field 8), present
     // exactly when the encoder wrote it; `decode_module` refuses a
-    // projection whose version is missing or is not 1.
+    // projection whose version is missing or is not 2.
     format_version: Option<u32>,
     root: Option<PValue>,
     bindings: Vec<PBinding>,
@@ -508,14 +508,14 @@ fn decode_module(bytes: &[u8]) -> PModule {
             }
         }
     }
-    // INF-PROTOBUF-03: the version contract, enforced by this strict v1
+    // INF-PROTOBUF-03: the version contract, enforced by this strict v2
     // reader -- a projection with no version predates the contract and a
     // projection with another version is a newer layout; both are refused
     // instead of silently accepted.
     match module.format_version {
         None => panic!("missing format_version: the projection predates versions"),
-        Some(1) => {}
-        Some(other) => panic!("unsupported format_version {other}: this reader takes 1 only"),
+        Some(2) => {}
+        Some(other) => panic!("unsupported format_version {other}: this reader takes 2 only"),
     }
     module
 }
@@ -773,8 +773,8 @@ fn projection_round_trips_through_an_independent_reader() {
     let image = encode(&canonical_redacted(&module).expect("redact")).expect("encode");
     assert_eq!(decoded.content_hash, hash_image(&image).expect("hash"));
     assert_eq!(decoded.total_size, image.len() as u64);
-    // INF-PROTOBUF-03: every projection carries format_version 1.
-    assert_eq!(decoded.format_version, Some(1));
+    // INF-PROTOBUF-03: every projection carries format_version 2.
+    assert_eq!(decoded.format_version, Some(2));
 
     let root = decoded.root.expect("root value");
     let PValue::Record(fields) = root else {
@@ -912,7 +912,7 @@ fn projection_reports_an_empty_module_without_a_root() {
     let bytes = to_protobuf(&InfinityModule::new()).expect("project");
     let decoded = decode_module(&bytes);
     // INF-PROTOBUF-03: even the empty module carries the version.
-    assert_eq!(decoded.format_version, Some(1));
+    assert_eq!(decoded.format_version, Some(2));
     assert!(decoded.root.is_none());
     assert!(decoded.bindings.is_empty());
     assert!(decoded.extensions.is_empty());
@@ -1409,16 +1409,16 @@ fn provenance_none_and_empty_string_project_differently() {
 /// emitted last, value 1 -- and it does not change `content_hash`, which
 /// covers the canonical AINF image, not the projection: the same module
 /// hashes identically with and without the field (the field adds exactly
-/// two bytes, tag 0x40 and value 0x01, to the projection).
+/// two bytes, tag 0x40 and value 0x02, to the projection).
 #[test]
-fn projection_carries_format_version_one() {
+fn projection_carries_format_version_two() {
     for module in [fixture(), InfinityModule::new()] {
         let bytes = to_protobuf(&module).expect("project");
         let decoded = decode_module(&bytes);
-        assert_eq!(decoded.format_version, Some(1));
+        assert_eq!(decoded.format_version, Some(2));
         assert!(
-            bytes.ends_with(&[0x40, 0x01]),
-            "field 8 (tag 0x40) with value 1 must be the last field"
+            bytes.ends_with(&[0x40, 0x02]),
+            "field 8 (tag 0x40) with value 2 must be the last field"
         );
         // The version field lives only in the projection: the content hash
         // is the hash of the AINF image, so it is unchanged by the field.
@@ -1430,18 +1430,58 @@ fn projection_carries_format_version_one() {
     }
 }
 
+/// R2-INF-CANON-02 rework 3 F3: a projection of a substring-label module
+/// carries version 2 and is distinguishable from a version-1 envelope:
+/// its `content_hash`/`total_size` describe the REDACTED image, whose
+/// bytes differ from the caller's original whenever a label contains a
+/// secret -- so the envelope hash differs from the original image's hash
+/// while matching the redacted image's. A consumer comparing against the
+/// original image sees version 2 and knows the envelope is not the
+/// original.
+#[test]
+fn projection_of_a_substring_label_module_carries_version_two_and_the_redacted_hash() {
+    let secret = "hunter2-secret";
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Secret(SecretBytes::from(secret)));
+    let value = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![(format!("field-{secret}"), value), ("pw".to_string(), pw)],
+    });
+    module.set_root(Some(root));
+    let original = encode(&module).expect("the substring-label module encodes");
+    let bytes = to_protobuf(&module).expect("project");
+    let decoded = decode_module(&bytes);
+    assert_eq!(decoded.format_version, Some(2));
+    assert!(
+        bytes.ends_with(&[0x40, 0x02]),
+        "field 8 (tag 0x40) with value 2 must be the last field"
+    );
+    let redacted = encode(&canonical_redacted(&module).expect("redact")).expect("encode");
+    assert_ne!(
+        redacted, original,
+        "the redacted image differs from the original"
+    );
+    assert_eq!(decoded.content_hash, hash_image(&redacted).expect("hash"));
+    assert_eq!(decoded.total_size, redacted.len() as u64);
+    assert_ne!(
+        decoded.content_hash,
+        hash_image(&original).expect("hash"),
+        "a version-2 envelope must not hash the original image"
+    );
+}
+
 /// INF-PROTOBUF-03: a newer layout is refused, not silently accepted --
-/// the strict v1 reader panics on a version it does not understand.
+/// the strict v2 reader panics on a version it does not understand.
 #[test]
 #[should_panic(expected = "unsupported format_version")]
 fn unknown_protobuf_format_version_is_refused() {
     let mut bytes = to_protobuf(&fixture()).expect("project");
     assert!(
-        bytes.ends_with(&[0x40, 0x01]),
-        "field 8 with value 1 must be the last field"
+        bytes.ends_with(&[0x40, 0x02]),
+        "field 8 with value 2 must be the last field"
     );
     let last = bytes.len() - 1;
-    bytes[last] = 0x02;
+    bytes[last] = 0x03;
     decode_module(&bytes);
 }
 
@@ -1452,8 +1492,8 @@ fn unknown_protobuf_format_version_is_refused() {
 fn projection_without_a_format_version_is_refused() {
     let mut bytes = to_protobuf(&fixture()).expect("project");
     assert!(
-        bytes.ends_with(&[0x40, 0x01]),
-        "field 8 with value 1 must be the last field"
+        bytes.ends_with(&[0x40, 0x02]),
+        "field 8 with value 2 must be the last field"
     );
     bytes.truncate(bytes.len() - 2);
     decode_module(&bytes);
@@ -1516,5 +1556,5 @@ fn shipped_proto_agrees_with_the_documented_schema_and_the_encoder() {
     let image = encode(&canonical_redacted(&fixture()).expect("redact")).expect("encode");
     assert_eq!(envelope.content_hash, hash_image(&image).expect("hash"));
     assert_eq!(envelope.total_size, image.len() as u64);
-    assert_eq!(envelope.format_version, 1);
+    assert_eq!(envelope.format_version, 2);
 }

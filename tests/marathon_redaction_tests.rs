@@ -7,7 +7,8 @@
 //! as a binding name is still a copy, and a redacting consumer must not read it.
 
 use active_infinity::{
-    content_hash, decode, encode, interop, validate_canonical, InfinityModule, Inode, InterpPart,
+    content_hash, decode, encode, encode_with, interop, validate_canonical, EncodeOpts,
+    InfinityModule, Inode, InterpPart,
 };
 
 const SECRET: &str = "hunter2-canary";
@@ -146,6 +147,68 @@ fn an_image_without_a_secret_is_returned_unchanged() {
 }
 
 #[test]
+fn redact_image_recovers_a_secret_ref_image_with_a_literal_locator() {
+    // R2-INF-CANON-02 rework 3 F1: a `secret("locator-literal-42")`
+    // module -- the SecretRef's locator subtree is reachable only
+    // through the ref -- used to fail `redact_image` with
+    // `infinity/node`: the redaction replaced the ref with the
+    // placeholder and orphaned the subtree, and the encode refuses
+    // unreachable nodes. The orphans are pruned before the encode.
+    let mut module = InfinityModule::new();
+    let literal = module.push(Inode::Str("locator-literal-42".to_string()));
+    let secret_ref = module.push(Inode::SecretRef { locator: literal });
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let redacted_module = interop::redact_module(&module).expect("redact in memory");
+    let image = encode(&module).expect("encode");
+    let redacted = interop::redact_image(&image).expect("redact");
+    assert_eq!(
+        encode(&redacted_module).expect("encode the redacted module"),
+        redacted,
+        "the in-memory and byte paths must agree"
+    );
+    validate_canonical(&redacted, Default::default()).expect("canonical");
+    assert!(
+        texts(&redacted)
+            .iter()
+            .all(|text| !text.contains("locator-literal-42")),
+        "the locator literal must not survive the redaction"
+    );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
+}
+
+#[test]
+fn redact_image_recovers_a_secret_ref_image_with_an_interpolated_locator() {
+    // R2-INF-CANON-02 rework 3 F1, interpolated shape: the locator is an
+    // interpolation, so the orphaned subtree is the interpolation and its
+    // literal parts, not a single string.
+    let mut module = InfinityModule::new();
+    let locator = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("locator-".to_string()),
+            InterpPart::Literal("literal-42".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator });
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode");
+    let redacted = interop::redact_image(&image).expect("redact");
+    validate_canonical(&redacted, Default::default()).expect("canonical");
+    assert!(
+        texts(&redacted)
+            .iter()
+            .all(|text| !text.contains("literal-42")),
+        "the interpolated locator literal must not survive the redaction"
+    );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
+}
+
+#[test]
 fn a_field_name_that_contains_a_secret_is_replaced_not_collapsed() {
     // A name is a label: the projection replaces the occurrence, so two names
     // that differ outside the secret stay distinct. The whole-value collapse
@@ -178,6 +241,28 @@ fn a_field_name_that_contains_a_secret_is_replaced_not_collapsed() {
         names.iter().all(|name| !name.contains("inner")),
         "{names:?}"
     );
+}
+
+#[test]
+fn a_streamed_image_without_a_secret_is_returned_unchanged() {
+    // R2-INF-CANON-02 rework 3 F4: `redact_image` used to re-encode with
+    // default `streamed: false`, dropping FLAG_STREAMED (flags 0x11 ->
+    // 0x1) and changing the hash even when nothing was redacted.
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(SECRET.to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![("value".to_string(), text)],
+    });
+    module.set_root(Some(root));
+    let image = encode_with(
+        &module,
+        EncodeOpts {
+            streamed: true,
+            ..Default::default()
+        },
+    )
+    .expect("encode streamed");
+    assert_eq!(interop::redact_image(&image).expect("redact"), image);
 }
 
 #[test]

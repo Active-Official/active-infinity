@@ -46,11 +46,14 @@ message Module {
   Provenance provenance = 5; // omitted when absent
   repeated Annotation annotations = 6;
   repeated Extension extensions = 7;
-  uint32 format_version = 8; // projection format version, currently 1
+  uint32 format_version = 8; // projection format version, currently 2
                              // (INF-PROTOBUF-03); always emitted, last.
                              // A reader MUST refuse a projection whose
-                             // format_version is missing or is not 1 --
+                             // format_version is missing or is not 2 --
                              // never silently accept a newer layout.
+                             // Version 2: content_hash/total_size describe
+                             // the REDACTED canonical AINF image
+                             // (R2-INF-CANON-02 rework 3 F3).
 }
 
 message Binding { string name = 1; Value value = 2; }

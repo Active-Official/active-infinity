@@ -656,6 +656,24 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
         flat.contains("recovery is `redact_image`"),
         "layout spec must give the redact_image recovery for the secret-label class"
     );
+    // R2-INF-CANON-02 rework 3 F6: the sixth class names BOTH recoveries
+    // (destructive `redact_image`, non-destructive `canonical_redacted`)
+    // and states that the lenient decode accepts the class -- the old
+    // "refused by both decode modes" wording was false for it.
+    assert!(
+        flat.contains("non-destructive `canonical_redacted`"),
+        "layout spec must name canonical_redacted alongside redact_image for the secret-label class"
+    );
+    assert!(
+        flat.contains("lenient decode accepts such an image"),
+        "layout spec must state the lenient decode accepts the secret-label class"
+    );
+    // R2-INF-CANON-02 rework 3 F5: a redaction collision disambiguates
+    // deterministically instead of refusing the recovery.
+    assert!(
+        flat.contains("deterministic `~N` suffix"),
+        "layout spec must state that a redaction collision disambiguates with a deterministic suffix"
+    );
     assert!(
         flat.contains("does NOT move the dialect"),
         "layout spec must state the secret-label rule does not move the dialect (non-bump decision)"

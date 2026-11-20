@@ -517,11 +517,182 @@ fn pre_fix_image_with_a_secret_label_is_recoverable_but_not_canonical() {
     let redacted = interop::redact_module(&lenient).expect("redact the lenient module");
     let image = encode(&redacted).expect("re-encode the redacted module");
     validate_canonical(&image, Limits::default()).expect("recovered image is canonical");
+
     assert!(
         !strings_section_contains(&image, label.as_bytes()),
         "the recovered image must carry no copy of the secret in its public string heap"
     );
     println!("F1: legacy image refused by all four default entry points, recovered via lenient decode + redact_module");
+}
+
+/// Table field names of a decoded module, in node order.
+fn table_field_names(module: &InfinityModule) -> Vec<String> {
+    let mut names = Vec::new();
+    for index in 0..module.node_count() {
+        if let Some(Inode::Table { fields }) = module.get(NodeId(index as u32)) {
+            names.extend(fields.iter().map(|(name, _)| name.clone()));
+        }
+    }
+    names
+}
+
+/// R2-INF-CANON-02 rework 3 F5: a pre-fix (<= 2.4.1) image whose public
+/// string heap holds an entry equal to a secret-table entry AND a literal
+/// `***SECRET***` field name -- so both names redact to the one key.
+/// Built like `legacy_image_with_secret_label`, with the extra literal
+/// marker field.
+fn legacy_image_with_redaction_collision() -> (Vec<u8>, String) {
+    let label = "B".repeat(16);
+    let secret = "A".repeat(16);
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Secret(SecretBytes::from(secret.as_str())));
+    let one = module.push(Inode::Int(1));
+    let two = module.push(Inode::Int(2));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            (label.clone(), one),
+            (interop::SECRET_MARKER.to_string(), two),
+            ("s".to_string(), pw),
+        ],
+    });
+    module.set_root(Some(root));
+    let mut image = encode(&module).expect("encode pre-patch module");
+    let positions: Vec<usize> = image
+        .windows(secret.len())
+        .enumerate()
+        .filter(|(_, window)| *window == secret.as_bytes())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the pre-patch secret must occur exactly once (the secrets section), found at {positions:?}"
+    );
+    image[positions[0]..positions[0] + secret.len()].copy_from_slice(label.as_bytes());
+    let hash = hash_image(&image).expect("re-hash patched image");
+    image[16..48].copy_from_slice(&hash);
+    (image, label)
+}
+
+/// R2-INF-CANON-02 rework 3 F5: the collision shape recovers -- the
+/// secret-equal label and the literal marker label disambiguate
+/// deterministically (`***SECRET***` then `***SECRET***~2`) instead of
+/// refusing with `infinity/encode`, and the recovery is a fixed point.
+#[test]
+fn pre_fix_image_with_a_redaction_collision_recovers_with_disambiguation() {
+    let (legacy, label) = legacy_image_with_redaction_collision();
+    let redacted = interop::redact_image(&legacy).expect("redact recovers the collision");
+    validate_canonical(&redacted, Limits::default()).expect("recovered image is canonical");
+    let decoded = decode(&redacted).expect("decode");
+    let names = table_field_names(&decoded);
+    assert!(
+        names.iter().any(|name| name == interop::SECRET_MARKER),
+        "the first redacted name keeps the marker, got {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name == &format!("{}~2", interop::SECRET_MARKER)),
+        "the second redacted name gains the ~2 suffix, got {names:?}"
+    );
+    assert!(
+        names.iter().all(|name| !name.contains(&label)),
+        "the secret label must not survive the redaction, got {names:?}"
+    );
+    assert_eq!(
+        interop::redact_image(&redacted).expect("redact"),
+        redacted,
+        "the recovery is a fixed point"
+    );
+    // `canonical_redacted` recovers the same shape (same disambiguation).
+    // Its image still carries the secret node (non-destructive), so it
+    // differs from the fully redacted image -- compare the field names,
+    // not the bytes.
+    let lenient = decode_with(
+        &legacy,
+        DecodeOpts {
+            verify_canonical: false,
+            ..Default::default()
+        },
+    )
+    .expect("lenient decode of the collision image");
+    let canon = interop::canonical_redacted(&lenient).expect("canonical_redacted recovers");
+    assert_eq!(
+        table_field_names(&canon),
+        table_field_names(&decoded),
+        "both recoveries must disambiguate the same way"
+    );
+}
+
+/// R2-INF-CANON-02 rework 3 F1: a pre-fix (<= 2.4.1) image whose public
+/// string heap holds an entry equal to a secret-table entry, combined
+/// with a `SecretRef` whose locator is reachable only through the ref.
+/// Built like `legacy_image_with_secret_label`, with the extra ref.
+fn legacy_image_with_secret_label_and_secret_ref() -> (Vec<u8>, String) {
+    let label = "B".repeat(16);
+    let secret = "A".repeat(16);
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Secret(SecretBytes::from(secret.as_str())));
+    let literal = module.push(Inode::Str("locator-literal-42".to_string()));
+    let secret_ref = module.push(Inode::SecretRef { locator: literal });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            (label.clone(), one),
+            ("s".to_string(), pw),
+            ("r".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    let mut image = encode(&module).expect("encode pre-patch module");
+    let positions: Vec<usize> = image
+        .windows(secret.len())
+        .enumerate()
+        .filter(|(_, window)| *window == secret.as_bytes())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the pre-patch secret must occur exactly once (the secrets section), found at {positions:?}"
+    );
+    image[positions[0]..positions[0] + secret.len()].copy_from_slice(label.as_bytes());
+    let hash = hash_image(&image).expect("re-hash patched image");
+    image[16..48].copy_from_slice(&hash);
+    (image, label)
+}
+
+/// R2-INF-CANON-02 rework 3 F1: the legacy combination recovers -- the
+/// secret label is redacted AND the `SecretRef` locator subtree is
+/// pruned, so neither the label nor the locator literal survives.
+#[test]
+fn pre_fix_image_with_a_secret_label_and_a_secret_ref_recovers() {
+    let (legacy, label) = legacy_image_with_secret_label_and_secret_ref();
+    let redacted = interop::redact_image(&legacy).expect("redact recovers the legacy ref image");
+    validate_canonical(&redacted, Limits::default()).expect("recovered image is canonical");
+    let decoded = decode(&redacted).expect("decode");
+    let names = table_field_names(&decoded);
+    assert!(
+        names.iter().all(|name| !name.contains(&label)),
+        "the secret label must not survive the redaction, got {names:?}"
+    );
+    let mut locator_survives = false;
+    for index in 0..decoded.node_count() {
+        if let Some(Inode::Str(text)) = decoded.get(NodeId(index as u32)) {
+            if text.contains("locator-literal-42") {
+                locator_survives = true;
+            }
+        }
+    }
+    assert!(
+        !locator_survives,
+        "the locator literal must not survive the redaction"
+    );
+    assert_eq!(
+        interop::redact_image(&redacted).expect("redact"),
+        redacted,
+        "the recovery is a fixed point"
+    );
 }
 
 /// R2-INF-CANON-02 rework 2 F2: `redact_image` recovers a hash-correct
@@ -644,4 +815,41 @@ fn root_published_locator_literal_encodes_and_projects_to_the_marker() {
         );
     }
     println!("F3(b): root-published locator literal encodes and projects to the marker");
+}
+
+/// R2-INF-CANON-02 rework 3 F7: a non-UTF-8 secret must not veto a label
+/// that merely contains its lossy rendering. The secret's bytes can
+/// never equal a `String` label, so the encode must succeed -- the old
+/// lossy `String` copy rendered the secret as U+FFFD and refused the
+/// module outright. The secret is a single invalid byte on purpose: its
+/// lossy rendering is exactly one U+FFFD, so it is the shape the old
+/// code refused (a longer invalid secret renders as several U+FFFDs and
+/// never equalled the label even before the fix).
+#[test]
+fn non_utf8_secret_does_not_veto_a_replacement_character_label() {
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Secret(SecretBytes::new(vec![0xFF])));
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("\u{FFFD}".to_string(), one), ("pw".to_string(), pw)],
+    });
+    module.set_root(Some(root));
+    let image = assert_fixed_point(&module, "non-UTF-8 secret with U+FFFD label");
+    // The label really is stored, not silently dropped.
+    let decoded = decode(&image).expect("decode");
+    assert!(
+        table_field_names(&decoded)
+            .iter()
+            .any(|name| name == "\u{FFFD}"),
+        "the U+FFFD label must survive the encode"
+    );
+    // Control: a UTF-8 secret equal to the label is still refused.
+    let mut control = InfinityModule::new();
+    let pw2 = control.push(Inode::Secret(SecretBytes::from("\u{FFFD}")));
+    let one2 = control.push(Inode::Int(1));
+    let root2 = control.push(Inode::Table {
+        fields: vec![("\u{FFFD}".to_string(), one2), ("pw".to_string(), pw2)],
+    });
+    control.set_root(Some(root2));
+    assert_secret_label_refused(&control, "\u{FFFD}", "U+FFFD secret as label control");
 }

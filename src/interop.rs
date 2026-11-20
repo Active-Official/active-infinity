@@ -115,9 +115,10 @@ fn secret_literals(module: &InfinityModule) -> Vec<Vec<u8>> {
 /// these nodes are locator material, not public text. Redacting one would
 /// destroy the locator the canonical encode then promotes (a locator
 /// literal redacted to the marker would be promoted as a secret whose
-/// text IS the marker), and replacing a `SecretRef` would orphan it --
-/// the encode drops unreachable nodes, and the projection then trips
-/// over the renumbered arena. The projection redaction
+/// text IS the marker), and replacing a `SecretRef` would orphan its
+/// locator subtree -- the encode refuses unreachable nodes
+/// (`infinity/node`), so the orphan must be pruned before it runs (see
+/// `redact_module`). The projection redaction
 /// (`Redactor::redact_for_projection`) skips them, so the encode that
 /// follows still promotes them and the projection still sees the secret
 /// nodes for taint.
@@ -1495,8 +1496,10 @@ impl Redactor {
     /// (metadata prose), the same rule the projections apply.
     ///
     /// The node set is untouched, so an id resolved against the source module
-    /// still names the same node. Returns [`Error::Encode`] when two field or
-    /// binding names redact to the same key.
+    /// still names the same node. Two field or binding names that redact to
+    /// the same key are disambiguated deterministically instead of refused
+    /// (see [`disambiguate_redacted_names`]): the documented recovery must
+    /// stay total over the sixth no-migration class.
     pub fn redact(&self, module: &mut InfinityModule) -> Result<()> {
         self.redact_with(module, false)
     }
@@ -1876,23 +1879,48 @@ impl Redactor {
 /// `redact_image` keeps working on legacy images this way: a legacy image
 /// decodes to a module whose labels may copy a secret, and the in-memory
 /// redaction removes those copies before the re-encode.
+///
+/// Replacing a `SecretRef` orphans its locator subtree, so the orphans
+/// are pruned before the encode (which refuses unreachable nodes with
+/// `infinity/node`): a `secret("literal")` module redacts instead of
+/// failing, and a root-shared locator stays reachable, so the prune is a
+/// no-op for it.
 pub fn redact_module(module: &InfinityModule) -> Result<InfinityModule> {
     let mut redacted = module.clone();
     let redactor = Redactor::for_module(&redacted);
     if redacted.nodes().iter().any(|node| node.is_secret()) || !redactor.is_empty() {
         redactor.redact(&mut redacted)?;
+        // R2-INF-CANON-02 rework 3 F1: the redaction replaces every
+        // `SecretRef` with the placeholder, which orphans its locator
+        // subtree -- and `encode` refuses unreachable nodes
+        // (`infinity/node`, `drop_unreachable` is false by default).
+        // Prune the orphans first: the subtree held locator material
+        // only. Pruning (not `encode_with` with `drop_unreachable: true`)
+        // keeps the encode's fail-closed check live for any other orphan.
+        redacted.prune_unreachable()?;
     }
     let canonical = crate::encode(&redacted)?;
     crate::decode(&canonical)
 }
 
 /// [`redact_module`] over image bytes, returning image bytes.
+///
+/// The source image's `streamed` flag is preserved (rework 3 F4): a
+/// secret-free streamed image is returned byte-identical, not re-encoded
+/// with the flag dropped.
 pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
     // R2-INF-CANON-02 rework 2 F2: decode leniently. A legacy image whose
     // labels copy a whole secret is non-canonical under 1.2, so the
     // canonical proof refuses it -- but the redaction below removes those
     // copies before the re-encode, which is the recovery path. The hash is
     // still verified (`verify_hash` stays on).
+    // R2-INF-CANON-02 rework 3 F4: read the source header's `streamed`
+    // bit first -- the re-encode below must carry it, or a secret-free
+    // streamed image comes back with different flags (and a different
+    // hash). `Header::parse` only reads the header; the lenient decode
+    // below still does the structural validation.
+    let header = crate::layout::Header::parse(bytes)?;
+    let streamed = header.flags & crate::layout::FLAG_STREAMED != 0;
     let module = crate::decode_with(
         bytes,
         DecodeOpts {
@@ -1900,7 +1928,13 @@ pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
             ..Default::default()
         },
     )?;
-    crate::encode(&redact_module(&module)?)
+    crate::encode_with(
+        &redact_module(&module)?,
+        crate::EncodeOpts {
+            streamed,
+            ..Default::default()
+        },
+    )
 }
 
 /// The canonical redacted module a projection starts from.
@@ -1928,7 +1962,42 @@ pub fn canonical_redacted(module: &InfinityModule) -> Result<InfinityModule> {
     crate::decode(&image)
 }
 
-/// Redact field names, refusing a collapse onto one key.
+/// Disambiguate redacted names deterministically: the first occurrence
+/// keeps its name; each later name that would collide with an earlier one
+/// gains a `~2`, `~3`, ... suffix, skipping suffixes that are themselves
+/// taken, so a literal `***SECRET***~2` field still lands somewhere
+/// distinct. The order is the module's own field/binding order, so the
+/// same module always redacts to the same names.
+///
+/// R2-INF-CANON-02 rework 3 F5: a legacy image can hold a secret-equal
+/// label next to a literal `***SECRET***` label -- exactly the sixth
+/// no-migration class -- and refusing the collision would make the
+/// documented `redact_image` recovery fail on it. Renaming the later
+/// occurrence keeps both fields and keeps the recovery total; the
+/// redaction already renames labels, so a suffix is the same kind of
+/// change, not a new one.
+fn disambiguate_redacted_names(names: Vec<String>) -> Vec<String> {
+    let mut used = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        if used.insert(name.clone()) {
+            out.push(name);
+            continue;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{name}~{suffix}");
+            if used.insert(candidate.clone()) {
+                out.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    out
+}
+
+/// Redact field names, disambiguating a collapse onto one key.
 fn redact_field_names(
     fields: &[(String, NodeId)],
     secrets: &[String],
@@ -1942,15 +2011,15 @@ fn redact_field_names(
         out.push((redacted, *id));
     }
     if changed {
-        let mut seen = std::collections::BTreeSet::new();
-        if out.iter().any(|(name, _)| !seen.insert(name.clone())) {
-            return Err(Error::Encode("two field names redact to the same key"));
+        let names = disambiguate_redacted_names(out.iter().map(|(name, _)| name.clone()).collect());
+        for (slot, name) in out.iter_mut().zip(names) {
+            slot.0 = name;
         }
     }
     Ok((out, changed))
 }
 
-/// Redact binding names, refusing a collapse onto one key.
+/// Redact binding names, disambiguating a collapse onto one key.
 fn redact_binding_names(
     module: &mut InfinityModule,
     secrets: &[String],
@@ -1966,12 +2035,9 @@ fn redact_binding_names(
     if !changed {
         return Ok(());
     }
-    let mut seen = std::collections::BTreeSet::new();
-    if out.iter().any(|(name, _)| !seen.insert(name.clone())) {
-        return Err(Error::Encode("two binding names redact to the same key"));
-    }
+    let names = disambiguate_redacted_names(out.iter().map(|(name, _)| name.clone()).collect());
     module.clear_bindings();
-    for (name, id) in out {
+    for ((_, id), name) in out.into_iter().zip(names) {
         module.bind(name, id);
     }
     Ok(())

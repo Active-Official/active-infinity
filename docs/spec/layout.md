@@ -117,12 +117,18 @@ Interpolate at the deepest node gains a promoted Secret child, making
 the encoded depth 4097), and images whose annotation key work exceeds 80
 MiB (refused by both decode modes with `infinity/limit`, kind
 `annotation key work`; consolidate or remove constraint annotations, or
-reduce the number of tied subjects, then rebuild), and images whose public
-string heap holds an entry equal to a secret-table entry (refused by both
-decode modes with `infinity/not-canonical`: the canonical proof re-encodes
-and the re-encode is refused, so the image is non-canonical under 1.2;
+reduce the number of tied subjects, then rebuild). The sixth class is
+different: images whose public string heap holds an entry equal to a
+secret-table entry are refused by the canonical decode with
+`infinity/not-canonical` (the canonical proof re-encodes and the
+re-encode is refused, so the image is non-canonical under 1.2), while
+the lenient decode accepts such an image — it verifies the hash only,
+and the redaction below removes the copies before the re-encode;
 recovery is `redact_image`, not re-encode and not a source edit —
-R2-INF-CANON-02).
+R2-INF-CANON-02 — or the non-destructive `canonical_redacted`, which
+keeps the secret nodes for a projection. When two field names redact to
+the same key, the later one gains a deterministic `~N` suffix (rework 3
+F5), so the recovery never refuses a collision.
 The dialect changes only when the meaning of an existing id changes, which
 the versioning rules forbid (§10), or when a canonical-form rule changes,
 which moves the dialect version instead. The one exception is the sixth
@@ -752,7 +758,7 @@ messages. Every code below is part of the contract.
 | `infinity/padding` | non-zero padding between sections |
 | `infinity/hash-mismatch` | content hash does not match |
 | `infinity/dialect` | dialect hash not implemented |
-| `infinity/not-canonical` | declared canonical but re-encoding differs |
+| `infinity/not-canonical` | declared canonical but the canonical proof fails: the re-encode is refused, or its bytes differ |
 | `infinity/string-ref` | dangling string id |
 | `infinity/node-ref` | dangling node id |
 | `infinity/node` | node record violates its kind contract |

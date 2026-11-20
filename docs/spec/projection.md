@@ -88,8 +88,13 @@ Redaction is structural, not textual:
   stored secret, so a label that merely CONTAINS a secret as a substring DOES
   survive in the image and is hidden only by the projections (a recorded
   residual risk, see `layout.md` §3.1). A copy that IS a whole secret cannot
-  survive in the image at all — the encode refuses it — so it is never hidden
-  only by the projections;
+  survive in an image encoded under the current dialect — the encode refuses
+  it — so it is never hidden only by the projections. Two shapes are the
+  exception, not the rule: a 1.1/2.4.1 image may still hold one (the sixth
+  no-migration class in `layout.md` §1.2, recovered by `redact_image` or
+  the non-destructive `canonical_redacted`), and a root-published locator
+  literal is deliberately public — the root publishes it, so its copy
+  survives in the image and is hidden only by the projections;
 - a replacement can create a new secret by joining the text around it, so the
   canonicalizer repeats the pass until the text is clean. When the marker itself
   contains a secret, no marker can hide it: the encoder refuses a *stored*

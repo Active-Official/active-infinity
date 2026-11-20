@@ -27,7 +27,10 @@ that would violate one stops and needs an ADR.
 ## 1. Assets
 
 1. **Secret material** in a module: values, secret locators, blob payloads
-   marked tainted, and the fact of whether two secrets are equal.
+   marked tainted, and the fact of whether two secrets are equal. The one
+   exception is a locator literal the module root also publishes: it is
+   deliberately public (`layout.md` §1.2, sixth class), and the
+   projections redact it to the marker.
 2. **The agent's process**: memory, CPU time, stack and disk.
 3. **Module integrity**: a module must not be accepted with altered content.
 4. **Graph integrity**: a module's dependency answers must reflect its nodes.

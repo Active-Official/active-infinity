@@ -30,10 +30,10 @@
 //!   Provenance provenance = 5; // omitted when absent
 //!   repeated Annotation annotations = 6;
 //!   repeated Extension extensions = 7;
-//!   uint32 format_version = 8; // projection format version, currently 1
+//!   uint32 format_version = 8; // projection format version, currently 2
 //!                              // (INF-PROTOBUF-03); always emitted, last.
 //!                              // A reader MUST refuse a projection whose
-//!                              // format_version is missing or is not 1 --
+//!                              // format_version is missing or is not 2 --
 //!                              // never silently accept a newer layout.
 //! }
 //!
@@ -121,9 +121,9 @@
 //! - scalar fields are emitted even when they equal the proto3 default, so the
 //!   encoding is injective for the projected tree;
 //! - the projection format version (`Module.format_version`, field 8) is
-//!   always emitted, last, with the current value 1 (INF-PROTOBUF-03);
+//!   always emitted, last, with the current value 2 (INF-PROTOBUF-03);
 //!   a reader MUST refuse a projection whose version is missing or is not
-//!   1, so a reader that understands only version 1 refuses newer bytes
+//!   2, so a reader that understands only version 2 refuses newer bytes
 //!   instead of misreading them;
 //! - absent optional messages (`root`, `provenance`), absent optional
 //!   provenance strings (`producer`, `model`, `tool`, INF-PROTOBUF-02) and
@@ -409,7 +409,16 @@ fn encode_value(value: &Projected, out: &mut Vec<u8>, work: &mut usize) -> Resul
 /// separate from the AINF image version -- it versions this projection
 /// only, and the `content_hash` (Blake3 of the redacted canonical AINF
 /// image) is unaffected by it.
-pub const PROTOBUF_FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 (R2-INF-CANON-02 rework 3 F3): version 1 described the
+/// caller's original image, but since Option A the envelope hash and
+/// size describe the REDACTED image (`canonical_redacted`), whose bytes
+/// differ whenever a label contains a secret -- a 2.4.1 and a 2.4.2
+/// projection of the same module carried different `content_hash` /
+/// `total_size` under the same version. Version 2 names the redacted
+/// envelope, so a consumer comparing against the original image can
+/// tell the two apart instead of silently failing verification.
+pub const PROTOBUF_FORMAT_VERSION: u32 = 2;
 
 /// Largest projection this function will build, in bytes.
 ///
@@ -475,15 +484,15 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// redacted like the projected record keys, so a path never leaks secret
 /// material a field name happens to contain.
 ///
-/// Format version: every projection carries `format_version = 1` as its
+/// Format version: every projection carries `format_version = 2` as its
 /// last field (`Module` field 8, INF-PROTOBUF-03). A reader MUST refuse a
 /// projection whose version is missing (bytes written before versions
-/// existed) or is not 1 -- never silently accept a newer layout. A reader
+/// existed) or is not 2 -- never silently accept a newer layout. A reader
 /// built from the pre-version schema skips field 8 as an unknown field,
 /// so old consumers keep parsing; only a reader that requires the
 /// contract refuses old bytes, which is deliberate. The version field
-/// does not change `content_hash`: the hash covers the canonical AINF
-/// image, and the image carries no version field of its own in this
+/// does not change `content_hash`: the hash covers the redacted canonical
+/// AINF image, and the image carries no version field of its own in this
 /// projection. Projection bytes grow by exactly two bytes per module.
 pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     // Redact in memory first (R2-INF-CANON-02, Option A): the canonical
@@ -619,7 +628,7 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
 
     // INF-PROTOBUF-03: the projection format version, always emitted and
     // last, so the fields stay in ascending order. Two bytes (tag 0x40,
-    // value 1). The content_hash above is unchanged by this field: it
+    // value 2). The content_hash above is unchanged by this field: it
     // covers the redacted canonical AINF image, not the projection.
     uint(&mut out, 8, u64::from(PROTOBUF_FORMAT_VERSION));
     check_size(&out)?;

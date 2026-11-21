@@ -585,6 +585,116 @@ fn the_manifest_gate_catches_a_missing_invalid_stream_case() {
     );
 }
 
+/// Review-4 F1 regression (rework 4): a same-count rename fixture.
+/// The omission fixtures only pin the gate against a case
+/// disappearing: under a count-only regression (`manifested,
+/// indexed` -> `manifested.len(), indexed.len()`) a manifest
+/// omission masked by a rename of another case keeps the count, so
+/// the gate stays green while a vector silently drops out of the
+/// manifest the polyglot lanes use as their oracle. A rename keeps
+/// the case count identical and only changes the name set, so it
+/// passes under the count-only mutation and fails on the
+/// set-equality assert. Each test also asserts the failure names
+/// the renamed case's ORIGINAL name, quoted: that name only
+/// appears on the index side of the comparison, so the assertion
+/// proves the gate compared against the true index for its own
+/// kind -- under cross-wired operands (`parse_index(kind)` ->
+/// `parse_index("valid")`) the failure names the wrong kind's
+/// names instead and the test fails. The count assertion pins the
+/// same-count property of the fixture itself. (The quotes matter:
+/// `bad_magic_renamed` contains `bad_magic` as a substring, so an
+/// unquoted check would pass vacuously under cross-wiring.)
+fn gate_failure_for_renamed_case(kind: &str, name: &str, renamed: &str) -> String {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
+    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+    let cases = manifest["cases"]
+        .as_array_mut()
+        .expect("the manifest must have a cases array");
+    let before = cases.len();
+    let mut renamed_count = 0;
+    for case in cases.iter_mut() {
+        if case["kind"].as_str() == Some(kind) && case["name"].as_str() == Some(name) {
+            case["name"] = serde_json::Value::String(renamed.to_string());
+            renamed_count += 1;
+        }
+    }
+    assert_eq!(
+        renamed_count, 1,
+        "the fixture must rename exactly one manifest case"
+    );
+    assert_eq!(
+        cases.len(),
+        before,
+        "the fixture must keep the manifest case count"
+    );
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_manifest_agrees_with_indexes(&manifest)
+    }));
+    match caught {
+        Ok(()) => panic!("the gate passed on a manifest renaming {kind}/{name}"),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("the gate failure must carry a panic message")
+            .to_string(),
+    }
+}
+
+#[test]
+fn the_manifest_gate_catches_a_renamed_valid_case() {
+    let message = gate_failure_for_renamed_case("valid", "simple", "simple_renamed");
+    assert!(
+        message.contains("disagree on valid cases"),
+        "the gate failed, but not on the valid set: {message}"
+    );
+    assert!(
+        message.contains("\"simple\""),
+        "the gate failure does not name the original case simple: {message}"
+    );
+    assert!(
+        message.contains("\"simple_renamed\""),
+        "the gate failure does not name the renamed case simple_renamed: {message}"
+    );
+}
+
+#[test]
+fn the_manifest_gate_catches_a_renamed_invalid_case() {
+    let message = gate_failure_for_renamed_case("invalid", "bad_magic", "bad_magic_renamed");
+    assert!(
+        message.contains("disagree on invalid cases"),
+        "the gate failed, but not on the invalid set: {message}"
+    );
+    assert!(
+        message.contains("\"bad_magic\""),
+        "the gate failure does not name the original case bad_magic: {message}"
+    );
+    assert!(
+        message.contains("\"bad_magic_renamed\""),
+        "the gate failure does not name the renamed case bad_magic_renamed: {message}"
+    );
+}
+
+#[test]
+fn the_manifest_gate_catches_a_renamed_invalid_stream_case() {
+    let message =
+        gate_failure_for_renamed_case("invalid_stream", "frame_magic", "frame_magic_renamed");
+    assert!(
+        message.contains("disagree on invalid_stream cases"),
+        "the gate failed, but not on the invalid_stream set: {message}"
+    );
+    assert!(
+        message.contains("\"frame_magic\""),
+        "the gate failure does not name the original case frame_magic: {message}"
+    );
+    assert!(
+        message.contains("\"frame_magic_renamed\""),
+        "the gate failure does not name the renamed case frame_magic_renamed: {message}"
+    );
+}
+
 /// Every code in the spec's error table needs a vector or a documented reason.
 #[test]
 fn every_declared_failure_code_has_a_vector() {

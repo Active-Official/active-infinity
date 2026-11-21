@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use active_infinity::stream::{encode_stream, Frame, FrameKind};
+use active_infinity::stream::{encode_stream, Frame, FrameKind, FRAME_HEADER_SIZE};
 use active_infinity::{
     encode, hash_image, validate, AnnotationKind, DecodeOpts, InfinityModule, Inode, ProvEntry,
     ProvValue, Provenance, SchemaFieldSpec, Section, TypeSpec, UnitTag,
@@ -734,6 +734,23 @@ fn main() {
     let end_payload = frames.last().expect("end frame").payload.clone();
     let state = vec![Frame::new(FrameKind::End, 0, end_payload.clone())];
     stream_vectors.push(("state", "infinity/stream-state", serialize_frames(&state)));
+
+    // A frame payload byte flipped *after* serialisation, so the stored
+    // frame checksum no longer matches the payload: `infinity/stream-checksum`.
+    // The twin of the `hash` vector below, which flips a byte *before*
+    // serialisation (`to_bytes` recomputes the frame checksum, so only the
+    // reassembled-module hash at `End` disagrees).
+    let mut frame_checksum = valid_stream.clone();
+    let mut offset = 0usize;
+    for frame in &frames {
+        let frame_len = frame.to_bytes().len();
+        if !frame.payload.is_empty() {
+            frame_checksum[offset + FRAME_HEADER_SIZE] ^= 0xff;
+            break;
+        }
+        offset += frame_len;
+    }
+    stream_vectors.push(("frame_checksum", "infinity/stream-checksum", frame_checksum));
 
     // The end frame's digest disagrees with the reassembled image.
     let mut bad_hash_frames = frames.clone();

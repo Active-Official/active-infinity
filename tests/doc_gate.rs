@@ -86,9 +86,107 @@ fn every_error_code_is_documented() {
         "infinity/limit",
         "infinity/stream-magic",
         "infinity/stream-hash",
+        "infinity/stream-checksum",
     ] {
         assert!(spec.contains(code), "layout spec must document code {code}");
     }
+}
+
+/// Every code `Error::code()` can return is documented in the spec's error
+/// table (§9), or carries an explicit waiver.
+///
+/// This is the reverse of `every_error_code_is_documented`: that test pins a
+/// hardcoded list of codes the spec must contain, while this one derives the
+/// codes from `src/error.rs` and fails if the implementation grows a code the
+/// spec never lists (R2-INF-CF-01: `infinity/stream-checksum` was returned,
+/// fatal-classified and unit-tested, yet absent from §9, and the suite stayed
+/// green because nothing enumerated the implementation side).
+#[test]
+fn every_returned_error_code_is_documented_in_section_9() {
+    // Codes `Error::code()` may return without a §9 row, with the reason.
+    // Empty today: every code the crate returns is in the table. A new entry
+    // here must name the code and say why it is not part of the wire contract.
+    const UNDOCUMENTED_OK: &[(&str, &str)] = &[];
+
+    let error_source = fs::read_to_string(repo_path("src/error.rs")).expect("error source exists");
+    let start = error_source
+        .find("pub const fn code(&self)")
+        .expect("Error::code must exist");
+    let rest = &error_source[start..];
+    let end = rest
+        .find("\n    pub const fn ")
+        .expect("Error::code is followed by another method");
+    let code_fn = &rest[..end];
+    let mut codes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut chars = code_fn.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut literal = String::new();
+        for next in chars.by_ref() {
+            if next == '"' {
+                break;
+            }
+            literal.push(next);
+        }
+        if literal.starts_with("infinity/") {
+            codes.insert(literal);
+        }
+    }
+    assert!(
+        !codes.is_empty(),
+        "the code parser must find the Error::code() strings"
+    );
+
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section_start = spec
+        .find("## 9. Error codes")
+        .expect("the spec must keep its error-code section");
+    let section = &spec[section_start..];
+    let section_end = section[1..]
+        .find("\n## ")
+        .map(|index| index + 1)
+        .unwrap_or(section.len());
+    let section = &section[..section_end];
+    let mut documented: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    for ch in section.chars() {
+        if ch == '`' {
+            if in_code && current.starts_with("infinity/") {
+                documented.insert(current.clone());
+            }
+            current.clear();
+            in_code = !in_code;
+        } else if in_code {
+            current.push(ch);
+        }
+    }
+
+    // Keep the waiver list honest: every entry must still be a real code,
+    // and must say why it has no row.
+    for (code, reason) in UNDOCUMENTED_OK {
+        assert!(
+            codes.contains(*code),
+            "{code} is waived but Error::code() no longer returns it"
+        );
+        assert!(!reason.is_empty(), "{code} needs a reason");
+    }
+
+    let missing: Vec<&String> = codes
+        .iter()
+        .filter(|code| {
+            !documented.contains(code.as_str())
+                && !UNDOCUMENTED_OK
+                    .iter()
+                    .any(|(waived, _)| *waived == code.as_str())
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "Error::code() returns codes with no §9 row: {missing:?}"
+    );
 }
 
 #[test]
@@ -485,15 +583,27 @@ fn proof_and_signature_are_distinct_in_the_specs() {
 }
 
 /// The streaming spec and the code must agree on the frame-checksum code.
+///
+/// The frame checksum and the reassembled-module hash are two different
+/// codes: a corrupt frame is `infinity/stream-checksum` (a framing fault
+/// the sender can retry), while a wrong hash at `End` is
+/// `infinity/stream-hash`. The old test asserted the wrong code here.
 #[test]
 fn the_streaming_spec_names_the_frame_checksum_code() {
     let spec = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/spec/streaming.md"),
     )
     .expect("streaming spec");
+    // The sentence wraps across lines; compare on flattened whitespace so
+    // the mapping, not the line break, is what the test pins.
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        spec.contains("infinity/stream-hash"),
-        "the streaming spec must name the frame checksum code"
+        flat.contains("A wrong *frame* checksum is `infinity/stream-checksum`"),
+        "the streaming spec must name infinity/stream-checksum for a frame checksum"
+    );
+    assert!(
+        flat.contains("a wrong reassembled-module hash at `End` is `infinity/stream-hash`"),
+        "the streaming spec must name infinity/stream-hash for the End hash"
     );
     assert!(
         !spec.contains("wrong checksum is `infinity/hash-mismatch`"),

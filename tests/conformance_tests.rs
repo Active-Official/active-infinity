@@ -343,11 +343,11 @@ fn invalid_vectors_are_rejected_with_their_declared_code() {
 #[test]
 fn stream_vectors_are_rejected_with_their_declared_code() {
     let entries = parse_index("invalid_stream");
-    // INF-POLY-03: pin the exact count -- the manifest lists 10
+    // INF-POLY-03: pin the exact count -- the manifest lists 11
     // invalid_stream vectors. A slack `>=` let a dropped vector pass silently.
     assert_eq!(
         entries.len(),
-        10,
+        11,
         "the stream set must cover every frame-layer class"
     );
     for entry in entries {

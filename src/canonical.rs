@@ -3067,6 +3067,44 @@ fn reset_incoming_digest_hashed_bytes() {
     INCOMING_DIGEST_HASHED_BYTES.with(|total| total.set(0));
 }
 
+// Test-only total of the bytes actually materialised into the `refs`
+// vector by `incoming_annotation_reference_digest`, per thread (same
+// pattern as `INCOMING_DIGEST_HASHED_BYTES`): the digest must charge
+// the pass work budget BEFORE materialising each pair
+// (CAND-CANON01-RW12-F1, CRITICAL), so the built bytes can never
+// exceed the budget by more than one pair. The counter is noted once
+// per pair pushed, with that pair's bytes (source + key + 16). The
+// counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static INCOMING_DIGEST_BUILT_BYTES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `INCOMING_DIGEST_BUILT_BYTES`.
+#[cfg(test)]
+fn incoming_digest_built_bytes() -> usize {
+    INCOMING_DIGEST_BUILT_BYTES.with(|total| total.get())
+}
+
+/// Test-only record of bytes materialised by the incoming digest: one
+/// call per (source, key) pair actually pushed into the `refs` vector.
+#[cfg(test)]
+fn note_incoming_digest_built_bytes(bytes: usize) {
+    INCOMING_DIGEST_BUILT_BYTES.with(|total| total.set(total.get() + bytes));
+}
+
+/// Test-only reset of `INCOMING_DIGEST_BUILT_BYTES`.
+/// A test that asserts on it must reset it first -- otherwise bytes
+/// built by an earlier test on the same thread leak into the reading
+/// (same reason as `reset_incoming_digest_hashed_bytes`).
+#[cfg(test)]
+fn reset_incoming_digest_built_bytes() {
+    INCOMING_DIGEST_BUILT_BYTES.with(|total| total.set(0));
+}
+
 /// Test-only text bytes of one annotation: the bytes the remap clones
 /// for it. An `AiImmutable` annotation carries no text.
 #[cfg(test)]
@@ -5239,9 +5277,10 @@ fn subtree_annotation_digest(
 /// rendered once. The pairs are sorted, so the digest is over the
 /// multiset of referring annotations. A subject's own outgoing
 /// annotations are skipped (they are already in its signature) and a
-/// self-reference is skipped with them. The hashed bytes are charged
-/// to the pass work budget, failing closed past
-/// `MAX_KEY_WORK_BYTES`.
+/// self-reference is skipped with them. Each pair is charged to the
+/// pass work budget in the build loop, before it is pushed, failing
+/// closed past `MAX_KEY_WORK_BYTES` -- so the built bytes, and
+/// therefore the hashed bytes, stay within the budget plus one pair.
 fn incoming_annotation_reference_digest(
     incoming: &HashMap<NodeId, Vec<&Annotation>>,
     nodes: &[crate::ir::Inode],
@@ -5266,6 +5305,20 @@ fn incoming_annotation_reference_digest(
             // the separators), so two referrers differing only in secret
             // placement shared this digest's inputs.
             let framed = work.framed_key(nodes, annotation.node)?;
+            // CAND-CANON01-RW12-F1 (CRITICAL): charge BEFORE pushing
+            // the pair. The F4 charge used to sit only in the hashing
+            // loop below, after `refs.sort()`, so the full vector was
+            // materialised -- one framed-key clone per pair -- before
+            // any charge fired: 10,000 constraints on a ~900 KiB
+            // referrer materialised ~9 GiB, and Rust aborts on
+            // allocation failure. The charge is the pair's bytes
+            // (source + key + 16); the pair that would exceed the
+            // budget is never pushed, so the built bytes stay within
+            // the budget plus one pair.
+            let pair = source.len().saturating_add(framed.len()).saturating_add(16);
+            work.charge(pair)?;
+            #[cfg(test)]
+            note_incoming_digest_built_bytes(pair);
             refs.push((source.as_str(), framed));
         }
     }
@@ -5279,21 +5332,22 @@ fn incoming_annotation_reference_digest(
         // Length-prefixed framing, the same convention as the signature
         // parts: an unframed join would let two different (source, key)
         // pairs collide (pass 2, #2).
-        // Rework 12 finding F4 (MEDIUM): charge BEFORE hashing each
-        // pair. The old code hashed every pair and charged once at the
-        // end, so one node with 100,000 distinct-source constraints at
-        // a 1 MiB key hashed ~100 GB of Blake3 before the single charge
-        // failed. The charge is the pair's bytes (source + key + 16);
-        // the pair that would exceed the budget is never hashed, so the
-        // hashed bytes stay within the budget plus one pair.
-        let pair = source.len().saturating_add(key.len()).saturating_add(16);
-        work.charge(pair)?;
+        // Rework 12 finding F4 (MEDIUM), as moved by CAND-CANON01-
+        // RW12-F1 (CRITICAL): the charge used to sit here, before
+        // hashing each pair -- but the vector was already fully
+        // materialised by then, so the charge bounded the hashing and
+        // not the build. The charge now fires in the build loop above,
+        // before each pair is pushed, so a pair is hashed only if it
+        // was already charged; the hashed bytes stay within the budget
+        // plus one pair.
         hasher.update(&source.len().to_le_bytes());
         hasher.update(source.as_bytes());
         hasher.update(&key.len().to_le_bytes());
         hasher.update(key.as_bytes());
         #[cfg(test)]
-        note_incoming_digest_hashed_bytes(pair);
+        note_incoming_digest_hashed_bytes(
+            source.len().saturating_add(key.len()).saturating_add(16),
+        );
     }
     Ok(*hasher.finalize().as_bytes())
 }
@@ -6052,16 +6106,17 @@ mod framed_secret_digest_memo_tests {
     use super::{
         annotation_graph_sweeps, annotation_signature, annotation_signature_part_bytes_built,
         annotation_signature_scans, canonical_order, content_key, content_key_framed,
-        incoming_annotation_reference_digest, incoming_digest_hashed_bytes,
-        max_annotation_signature_parts_bytes, note_annotation_signature_parts_bytes, prepare,
-        remap_annotation_cloned_bytes, remap_annotation_moved, render_key_exact,
-        reset_annotation_graph_sweeps, reset_annotation_signature_part_bytes_built,
+        incoming_annotation_reference_digest, incoming_digest_built_bytes,
+        incoming_digest_hashed_bytes, max_annotation_signature_parts_bytes,
+        note_annotation_signature_parts_bytes, prepare, remap_annotation_cloned_bytes,
+        remap_annotation_moved, render_key_exact, reset_annotation_graph_sweeps,
+        reset_annotation_signature_part_bytes_built, reset_incoming_digest_built_bytes,
         reset_incoming_digest_hashed_bytes, reset_max_annotation_signature_parts_bytes,
         reset_remap_annotation_cloned_bytes, reset_remap_annotation_moved,
-        reset_subtree_digest_root_frame_hashed_bytes, secret_digest_hash_calls,
+        reset_subtree_digest_root_frame_hashed_bytes, secret_digest_hash_calls, sorted_annotations,
         subtree_annotation_digest, subtree_digest, subtree_digest_root_frame_hashed_bytes, Error,
-        KeyWork, PendingConstraint, MAX_ANNOTATION_KEY_BYTES, MAX_ANNOTATION_SIGNATURE_DEPTH,
-        MAX_KEY_WORK_BYTES, MAX_PASS_DIGEST_MEMO_ENTRIES,
+        KeyWork, PendingConstraint, Prepared, MAX_ANNOTATION_KEY_BYTES,
+        MAX_ANNOTATION_SIGNATURE_DEPTH, MAX_KEY_WORK_BYTES, MAX_PASS_DIGEST_MEMO_ENTRIES,
     };
     use crate::ir::{
         Annotation, AnnotationKind, BinOp, InfinityModule, Inode, NodeId, SecretBytes,
@@ -6381,18 +6436,276 @@ mod framed_secret_digest_memo_tests {
         }
     }
 
-    /// Rework 12 finding F4 (MEDIUM): the work budget is charged
-    /// BEFORE the work, not after. One referrer with a ~900 KiB exact
-    /// framed key carries 100 distinct-source constraints to one tied
-    /// subject, so the single incoming digest is ~90 MiB -- past the
-    /// 80 MiB pass budget. Pre-fix the loop hashed every pair and
-    /// charged once at the end (the error was right -- the ~90 MiB of
-    /// Blake3 was already done); post-fix each pair is charged before
-    /// it is hashed, so the hashed-bytes counter stays within the
-    /// budget plus one pair. The counter is what distinguishes the
-    /// two: the error assertion passes on both.
+    /// Rework 12 finding F4 (MEDIUM), scaled by CAND-CANON01-RW12-F1
+    /// (CRITICAL): the work budget is charged BEFORE the work, not
+    /// after. One referrer with a ~900 KiB exact framed key carries
+    /// 10,000 distinct-source constraints to one tied subject, so the
+    /// single incoming digest is ~9 GiB -- past the 80 MiB pass budget
+    /// by two orders of magnitude. At 100 constraints the old shape
+    /// proved only the hashing charge; at 10,000 it proves the BUILD
+    /// charge too: without the build-loop charge the vector
+    /// materialises ~9 GiB before the first pair charge and Rust
+    /// aborts on allocation failure. Post-fix each pair is charged
+    /// before it is pushed, so the built-bytes counter stays within
+    /// the budget plus one pair, nothing is ever hashed, and every
+    /// public entry point -- `canonical_order`, `encode`, `validate`,
+    /// `validate_canonical` -- refuses with infinity/limit
+    /// (annotation key work) instead of allocating. The `validate` /
+    /// `validate_canonical` phases run on bytes emitted WITHOUT
+    /// canonicalisation: the attack module cannot be encoded (its
+    /// `prepare` fails), so the image is hand-built from a `Prepared`
+    /// in arena order -- the shape a foreign or legacy encoder would
+    /// emit -- with the canonical flag and content hash set, so the
+    /// only failure on the read path is the Limit from the re-encode
+    /// inside validation.
     #[test]
     fn incoming_digest_charges_work_before_hashing() {
+        // Both counters are per-phase: each phase runs the ordering
+        // pass once, on a fresh budget, so each phase's built and
+        // hashed bytes must stay within the budget plus one pair.
+        fn assert_built_and_hashed_within_budget(one_pair: usize) {
+            let built = incoming_digest_built_bytes();
+            assert!(
+                built <= MAX_KEY_WORK_BYTES + one_pair,
+                "CAND-CANON01-RW12-F1: the digest built {built} bytes before the budget refused it; it must build at most the budget plus one pair ({})",
+                MAX_KEY_WORK_BYTES + one_pair
+            );
+            let hashed = incoming_digest_hashed_bytes();
+            assert!(
+                hashed <= MAX_KEY_WORK_BYTES + one_pair,
+                "R2-INF-CANON-01 rework 12 F4: the digest hashed {hashed} bytes before the budget refused it; it must hash at most the budget plus one pair ({})",
+                MAX_KEY_WORK_BYTES + one_pair
+            );
+        }
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        // The referrer: a ~900 KiB string, so its framed key is an
+        // exact render just under the 1 MiB budget.
+        let big = module.push(Inode::Str("x".repeat(900_000)));
+        // The tied subject and its twin: Int(7) + Intent("E").
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        // 10,000 distinct-source constraints from the one referrer to
+        // the first subject: one digest of ~10,000 x (5 + ~900k + 16)
+        // bytes, ~9 GiB. The sources are five bytes (`s0000`..`s9999`).
+        for i in 0..10_000 {
+            module.annotate(
+                big,
+                AnnotationKind::Constraint {
+                    source: format!("s{i:04}"),
+                    expr: first,
+                },
+            );
+        }
+        // One pair's bytes, from the referrer's actual framed key.
+        let mut probe = KeyWork::new();
+        let key_len = content_key_framed(module.nodes(), big, &mut probe)
+            .expect("the referrer must key")
+            .len();
+        let one_pair = 5 + key_len + 16;
+        assert!(
+            key_len > 800_000,
+            "setup: the referrer's framed key must be a ~900 KiB exact render, got {key_len}"
+        );
+        assert!(
+            10_000 * one_pair > MAX_KEY_WORK_BYTES,
+            "setup: the single digest ({} bytes) must exceed the 80 MiB budget",
+            10_000 * one_pair
+        );
+        // Phase 1 -- `canonical_order`: the ordering pass itself.
+        reset_incoming_digest_built_bytes();
+        reset_incoming_digest_hashed_bytes();
+        match canonical_order(module.nodes(), &module, module.annotations()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    MAX_KEY_WORK_BYTES as u64,
+                    "R2-INF-CANON-01 rework 12 F4: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+        assert_built_and_hashed_within_budget(one_pair);
+        // Phase 2 -- `encode`: the public in-memory entry point.
+        reset_incoming_digest_built_bytes();
+        reset_incoming_digest_hashed_bytes();
+        match crate::encode::encode(&module) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "CAND-CANON01-RW12-F1: encode of the over-budget module must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    MAX_KEY_WORK_BYTES as u64,
+                    "CAND-CANON01-RW12-F1: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "CAND-CANON01-RW12-F1: encode of the over-budget module must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+        assert_built_and_hashed_within_budget(one_pair);
+        // Phase 3 -- the wire: bytes for the attack module, emitted
+        // WITHOUT canonicalisation. The module cannot be encoded --
+        // its `prepare` fails on the digest -- so the image is
+        // hand-built from a `Prepared` in arena order (identity
+        // remap), exactly the shape a foreign or legacy encoder would
+        // emit for the same content: nodes and annotations as stored,
+        // the string heap collected the way `prepare` collects it
+        // (node strings plus annotation prose, sorted and deduped),
+        // annotations sorted the way `prepare` sorts them, and the
+        // canonical flag plus content hash set, so the image is
+        // structurally valid and the only failure on the read path is
+        // the Limit from the re-encode inside validation.
+        let nodes: Vec<Inode> = module.nodes().to_vec();
+        let mut strings = Vec::new();
+        for node in &nodes {
+            node.strings(&mut strings);
+        }
+        for annotation in module.annotations() {
+            match &annotation.kind {
+                AnnotationKind::Intent(text) => strings.push(text.clone()),
+                AnnotationKind::Constraint { source, .. } => strings.push(source.clone()),
+                AnnotationKind::AiImmutable(_) => {}
+            }
+        }
+        strings.sort();
+        strings.dedup();
+        let string_index: std::collections::HashMap<String, u32> = strings
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (value.clone(), index as u32))
+            .collect();
+        let annotations = sorted_annotations(module.annotations().to_vec(), &string_index);
+        let prepared = Prepared {
+            nodes,
+            root: module.root(),
+            bindings: Vec::new(),
+            annotations,
+            provenance: None,
+            strings,
+            units: Vec::new(),
+            types: Vec::new(),
+            blobs: Vec::new(),
+            hashes: Vec::new(),
+            numbers: Vec::new(),
+            extensions: Vec::new(),
+            string_index,
+            unit_index: std::collections::HashMap::new(),
+            type_index: std::collections::HashMap::new(),
+            blob_index: std::collections::HashMap::new(),
+            hash_index: std::collections::HashMap::new(),
+            number_index: std::collections::HashMap::new(),
+        };
+        let mut image = Vec::new();
+        crate::encode::encode_prepared_into(
+            &prepared,
+            crate::layout::EncodeOpts::default(),
+            &mut image,
+        )
+        .expect("the hand-built image must emit");
+        // The image is small: the ~900 KiB string is stored once and
+        // each of the 10,000 constraints is one 16-byte record. The
+        // review's ~1-3 MiB shape is what makes the finding an
+        // amplification: a ~1 MiB image drives ~9 GiB of work.
+        assert!(
+            (1 << 20) < image.len() && image.len() < (3 << 20),
+            "CAND-CANON01-RW12-F1: the attack image must be ~1-3 MiB (one stored copy of the referrer plus 10,000 small records); got {} bytes",
+            image.len()
+        );
+        // The bytes decode, leniently: they are structurally valid and
+        // carry the attack module.
+        let decoded = crate::decode::decode_with(
+            &image,
+            crate::layout::DecodeOpts {
+                verify_canonical: false,
+                ..Default::default()
+            },
+        )
+        .expect("the hand-built image must decode with verify_canonical:false");
+        assert_eq!(
+            decoded.annotations().len(),
+            10_002,
+            "CAND-CANON01-RW12-F1: the decoded image must carry the 10,000 constraints plus the two Intents"
+        );
+        // Phase 4 -- `validate` and `validate_canonical`: the default
+        // untrusted-input path. Both re-encode inside validation, and
+        // the re-encode must refuse with the Limit -- not Ok, not a
+        // panic, not an abort, and not `infinity/not-canonical` (a
+        // ceiling is not a canonicality answer: the map in
+        // `validate.rs` passes `Error::Limit` through unchanged).
+        reset_incoming_digest_built_bytes();
+        reset_incoming_digest_hashed_bytes();
+        match crate::validate::validate(&image) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "CAND-CANON01-RW12-F1: validate of the attack image must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    MAX_KEY_WORK_BYTES as u64,
+                    "CAND-CANON01-RW12-F1: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "CAND-CANON01-RW12-F1: validate of the attack image must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+        assert_built_and_hashed_within_budget(one_pair);
+        reset_incoming_digest_built_bytes();
+        reset_incoming_digest_hashed_bytes();
+        match crate::validate::validate_canonical(&image, crate::layout::Limits::default()) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(
+                    kind, "annotation key work",
+                    "CAND-CANON01-RW12-F1: validate_canonical of the attack image must be refused by the work budget"
+                );
+                assert_eq!(
+                    limit,
+                    MAX_KEY_WORK_BYTES as u64,
+                    "CAND-CANON01-RW12-F1: the work budget must be 80 MiB"
+                );
+            }
+            other => panic!(
+                "CAND-CANON01-RW12-F1: validate_canonical of the attack image must be refused with infinity/limit (annotation key work); got {other:?}"
+            ),
+        }
+        assert_built_and_hashed_within_budget(one_pair);
+    }
+
+    /// CAND-CANON01-RW12-F1 (CRITICAL), digest level: the build loop of
+    /// `incoming_annotation_reference_digest` must charge the pass work
+    /// budget BEFORE materialising each pair. The F4 charge used to sit
+    /// only in the hashing loop, after `refs.sort()`, so the full vector
+    /// -- one framed-key clone per pair -- was built before any charge
+    /// fired. Shape: the same ~900 KiB referrer as
+    /// `incoming_digest_charges_work_before_hashing`, with 100
+    /// distinct-source constraints to one tied subject: 100 pairs is
+    /// ~90 MiB, past the 80 MiB budget, but small enough to run safely
+    /// against the unfixed code -- the pre-fix run of this test IS the
+    /// reproduction, and it must FAIL at the built-bytes assertion
+    /// below. The digest is called directly, with a fresh pass budget,
+    /// so no sibling fix can mask the charge placement (CANON-01
+    /// §34.7: an encode-level test can be masked by a sibling fix, so
+    /// the control targets the exact level the fix changes). Post-fix
+    /// the build refuses at the pair that would exceed the budget, so
+    /// the built bytes stay within the budget plus one pair and
+    /// nothing is ever hashed; pre-fix all 100 pairs are built
+    /// (~90 MiB) and the refusal comes only from the hashing loop,
+    /// after the ~90 MiB is already held.
+    #[test]
+    fn incoming_digest_build_loop_charges_before_materialising() {
         let mut module = InfinityModule::new();
         let root = module.push(Inode::Int(0));
         module.set_root(Some(root));
@@ -6430,27 +6743,49 @@ mod framed_secret_digest_memo_tests {
             "setup: the single digest ({} bytes) must exceed the 80 MiB budget",
             100 * one_pair
         );
+        // The incoming index, the way `canonical_order` builds it: the
+        // annotations whose constraint expression is the subject.
+        let mut incoming: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+            std::collections::HashMap::new();
+        for annotation in module.annotations() {
+            if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                incoming.entry(*expr).or_default().push(annotation);
+            }
+        }
+        reset_incoming_digest_built_bytes();
         reset_incoming_digest_hashed_bytes();
-        match canonical_order(module.nodes(), &module, module.annotations()) {
+        let mut work = KeyWork::new();
+        match incoming_annotation_reference_digest(
+            &incoming,
+            module.nodes(),
+            first,
+            &mut work,
+        ) {
             Err(Error::Limit { kind, limit }) => {
                 assert_eq!(
                     kind, "annotation key work",
-                    "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused by the work budget"
+                    "CAND-CANON01-RW12-F1: the over-budget digest must be refused by the work budget"
                 );
                 assert_eq!(
                     limit,
                     MAX_KEY_WORK_BYTES as u64,
-                    "R2-INF-CANON-01 rework 12 F4: the work budget must be 80 MiB"
+                    "CAND-CANON01-RW12-F1: the work budget must be 80 MiB"
                 );
             }
             other => panic!(
-                "R2-INF-CANON-01 rework 12 F4: the over-budget digest must be refused with infinity/limit (annotation key work); got {other:?}"
+                "CAND-CANON01-RW12-F1: the over-budget digest must be refused with infinity/limit (annotation key work); got {other:?}"
             ),
         }
+        let built = incoming_digest_built_bytes();
+        assert!(
+            built <= MAX_KEY_WORK_BYTES + one_pair,
+            "CAND-CANON01-RW12-F1: the digest built {built} bytes before the budget refused it; it must build at most the budget plus one pair ({})",
+            MAX_KEY_WORK_BYTES + one_pair
+        );
         let hashed = incoming_digest_hashed_bytes();
         assert!(
             hashed <= MAX_KEY_WORK_BYTES + one_pair,
-            "R2-INF-CANON-01 rework 12 F4: the digest hashed {hashed} bytes before the budget refused it; it must hash at most the budget plus one pair ({})",
+            "CAND-CANON01-RW12-F1: the digest hashed {hashed} bytes before the budget refused it; it must hash at most the budget plus one pair ({})",
             MAX_KEY_WORK_BYTES + one_pair
         );
     }

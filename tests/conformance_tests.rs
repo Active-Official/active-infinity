@@ -200,7 +200,19 @@ fn parse_index(kind: &str) -> Vec<Entry> {
             path.display()
         )
     });
-    text.lines()
+    parse_index_text(kind, &text)
+}
+
+/// Parse one index file's text into entries.
+///
+/// R2-INF-CF-01 rework 3 (review-3 F2): a duplicate name is rejected
+/// here, the one shared parse point for the manifest gate, the
+/// index/files test and every vector test. Set equality alone let a
+/// duplicated line silently drop the vector it replaced -- same line
+/// count, same name sets, same on-disk set.
+fn parse_index_text(kind: &str, text: &str) -> Vec<Entry> {
+    let entries: Vec<Entry> = text
+        .lines()
         .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
         .map(|line| {
             let mut parts = line.split_whitespace();
@@ -225,7 +237,16 @@ fn parse_index(kind: &str) -> Vec<Entry> {
                 options,
             }
         })
-        .collect()
+        .collect();
+    let mut seen = BTreeSet::new();
+    for entry in &entries {
+        assert!(
+            seen.insert(entry.name.clone()),
+            "{kind}: duplicate index entry {}",
+            entry.name
+        );
+    }
+    entries
 }
 
 fn read_vector(kind: &str, name: &str) -> Vec<u8> {
@@ -390,18 +411,19 @@ fn stream_vectors_are_rejected_with_their_declared_code() {
 /// green everywhere -- the same silent-oracle failure mode, for 41 of
 /// the 53 vectors. The gate now iterates all three kinds and pins the
 /// kind-appropriate field as well as the file hash and size.
-/// Check one manifest file against the vector indexes for all three
+/// Check one parsed manifest against the vector indexes for all three
 /// kinds (`valid`, `invalid`, `invalid_stream`): per kind the manifest
 /// and the index must list exactly the same names, and every entry
 /// must agree on the file hash and size plus the kind-appropriate
 /// field -- `content_hash` for `valid`, `expected_code` for the two
 /// invalid kinds. Split out of `the_manifest_and_the_stream_index_agree`
-/// so the fixture regression test below can run the same gate against
+/// so the fixture regression tests below can run the same gate against
 /// a manifest that omits a case.
-fn assert_manifest_agrees_with_indexes(manifest_path: &Path) {
-    let text = fs::read_to_string(manifest_path).expect("conformance manifest");
-    let manifest: serde_json::Value =
-        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+///
+/// R2-INF-CF-01 rework 3 (review-3 F1): the gate takes the parsed
+/// manifest value, so the fixture tests build the omitted-case manifest
+/// in memory -- no temp file, and the panic payload can be asserted.
+fn assert_manifest_agrees_with_indexes(manifest: &serde_json::Value) {
     let cases = manifest["cases"]
         .as_array()
         .expect("the manifest must have a cases array");
@@ -487,16 +509,25 @@ fn assert_manifest_agrees_with_indexes(manifest_path: &Path) {
 #[test]
 fn the_manifest_and_the_stream_index_agree() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
-    assert_manifest_agrees_with_indexes(&manifest_path);
+    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+    assert_manifest_agrees_with_indexes(&manifest);
 }
 
-/// Review-2 F1 regression: a fixture manifest omitting one `invalid`
-/// case must fail the bijection gate. On the rework-1 tree the gate
-/// only checked `invalid_stream`, so this fixture passed and the
-/// omission was silent everywhere the manifest is the oracle
-/// (`conformance run`, the shell lane, every polyglot lane).
-#[test]
-fn the_manifest_gate_catches_a_missing_invalid_case() {
+/// Review-2 F1 regression, extended by rework 3 (review-3 F1): a
+/// fixture manifest omitting one case must fail the bijection gate --
+/// one test per kind. On the rework-1 tree the gate only checked
+/// `invalid_stream`, so an omission was silent everywhere the manifest
+/// is the oracle (`conformance run`, the shell lane, every polyglot
+/// lane); the rework-2 fixture only pinned the `invalid` leg, so a
+/// `valid` or `invalid_stream` omission still had no regression
+/// control. The gate runs on the manifest value in memory (no temp
+/// file). Each test asserts the panic names its own kind -- the
+/// omission and the expectation are separate, so a fixture that drops
+/// the wrong case fails here instead of passing on another kind's
+/// rejection.
+fn gate_failure_for_missing_case(kind: &str, name: &str) -> String {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
     let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
     let mut manifest: serde_json::Value =
@@ -506,34 +537,52 @@ fn the_manifest_gate_catches_a_missing_invalid_case() {
         .expect("the manifest must have a cases array");
     let before = cases.len();
     cases.retain(|case| {
-        !(case["kind"].as_str() == Some("invalid") && case["name"].as_str() == Some("bad_magic"))
+        !(case["kind"].as_str() == Some(kind) && case["name"].as_str() == Some(name))
     });
     assert_eq!(
         cases.len(),
         before - 1,
         "the fixture must drop exactly one manifest case"
     );
-    let fixture_path = std::env::temp_dir().join("r2-inf-cf-01-rework2-fixture-manifest.json");
-    let _ = fs::remove_file(&fixture_path);
-    fs::write(
-        &fixture_path,
-        serde_json::to_string_pretty(&manifest).expect("the fixture must serialize"),
-    )
-    .expect("the fixture manifest must be writable");
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_manifest_agrees_with_indexes(&fixture_path)
+        assert_manifest_agrees_with_indexes(&manifest)
     }));
-    let _ = fs::remove_file(&fixture_path);
     match caught {
-        Ok(()) => panic!("the gate passed on a manifest omitting invalid/bad_magic"),
-        Err(payload) => {
-            if let Some(message) = payload.downcast_ref::<String>() {
-                eprintln!("gate failed as expected: {message}");
-            } else if let Some(message) = payload.downcast_ref::<&str>() {
-                eprintln!("gate failed as expected: {message}");
-            }
-        }
+        Ok(()) => panic!("the gate passed on a manifest omitting {kind}/{name}"),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("the gate failure must carry a panic message")
+            .to_string(),
     }
+}
+
+#[test]
+fn the_manifest_gate_catches_a_missing_valid_case() {
+    let message = gate_failure_for_missing_case("valid", "simple");
+    assert!(
+        message.contains("disagree on valid cases"),
+        "the gate failed, but not on the valid set: {message}"
+    );
+}
+
+#[test]
+fn the_manifest_gate_catches_a_missing_invalid_case() {
+    let message = gate_failure_for_missing_case("invalid", "bad_magic");
+    assert!(
+        message.contains("disagree on invalid cases"),
+        "the gate failed, but not on the invalid set: {message}"
+    );
+}
+
+#[test]
+fn the_manifest_gate_catches_a_missing_invalid_stream_case() {
+    let message = gate_failure_for_missing_case("invalid_stream", "frame_magic");
+    assert!(
+        message.contains("disagree on invalid_stream cases"),
+        "the gate failed, but not on the invalid_stream set: {message}"
+    );
 }
 
 /// Every code in the spec's error table needs a vector or a documented reason.
@@ -595,6 +644,32 @@ fn the_index_and_the_vector_files_agree() {
             listed, on_disk,
             "{kind}: index.txt and the checked-in images disagree"
         );
+    }
+}
+
+/// Review-3 F2 regression: a duplicated index line must fail. Set
+/// equality alone let a duplicated line silently drop the vector it
+/// replaced, so `parse_index` rejects duplicates at the shared parse
+/// point; this test pins the rejection (and its message) directly.
+#[test]
+fn duplicate_index_lines_are_rejected() {
+    let text = "count_bomb infinity/count\ncount_bomb infinity/count\n";
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse_index_text("invalid", text)
+    }));
+    match caught {
+        Ok(_) => panic!("parse_index accepted a duplicated index line"),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .expect("the duplicate rejection must carry a panic message");
+            assert!(
+                message.contains("duplicate index entry count_bomb"),
+                "unexpected duplicate-rejection message: {message}"
+            );
+        }
     }
 }
 

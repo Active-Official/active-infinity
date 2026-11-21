@@ -378,6 +378,189 @@ fn store_put_and_get_round_trip() {
     decode(&bytes).expect("decode");
 }
 
+/// R2-INF-CLI-03: `store get --output` naming a file inside the store root
+/// is refused (exit 2) instead of silently overwriting a signature
+/// envelope or another stored object, and the store stays intact.
+#[test]
+fn store_get_refuses_output_inside_the_store_root() {
+    let dir = sandbox("store-get-output");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(80);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path");
+    let seed = "01".repeat(32);
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+        "--sign",
+        &seed,
+        "--i-accept-argv-key-leak",
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let other_path = dir.join("other.ainf");
+    let other_bytes = image(81);
+    write(&other_path, &other_bytes);
+    let other = run(&[
+        "store",
+        "put",
+        other_path.to_str().expect("other path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(other.status.success(), "{}", stderr(&other));
+    let other_hash = stdout(&other).trim().to_string();
+
+    // --output naming the signature envelope is refused, not overwritten.
+    let envelope = store.join(format!("{hash}.sig"));
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        envelope.to_str().expect("envelope path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // --output naming another stored object is refused the same way.
+    let other_object = store.join(format!("{other_hash}.ainf"));
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        other_object.to_str().expect("other object path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // The store is intact: the envelope still verifies and the other
+    // object still reads back byte-identical.
+    let verified = run(&["store", "get", &hash, "--root", store_arg, "--verify"]);
+    assert!(verified.status.success(), "{}", stderr(&verified));
+    assert_eq!(verified.stdout.as_slice(), bytes.as_slice());
+    let out = dir.join("restored.ainf");
+    let get = run(&[
+        "store",
+        "get",
+        &other_hash,
+        "--root",
+        store_arg,
+        "--output",
+        out.to_str().expect("out path"),
+    ]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(&out).expect("restored"), other_bytes);
+}
+
+/// R2-INF-CLI-03: the containment check resolves paths, it does not match
+/// strings -- a sibling directory that only shares a name prefix with the
+/// root, and a `..` that escapes the root, are both outside it and still
+/// work, while a not-yet-existing subdirectory of the root is inside it
+/// and is refused. A refusal happens before `Store::open`, so it creates
+/// no store directory.
+#[test]
+fn store_get_output_path_resolution_edges() {
+    let dir = sandbox("store-get-output-edges");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(82);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    // A sibling directory that only shares a name prefix is outside.
+    let sibling = dir.join("store-backup");
+    fs::create_dir_all(&sibling).expect("sibling dir");
+    let out = sibling.join("restored.ainf");
+    let get = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        out.to_str().expect("out path"),
+    ]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(&out).expect("restored"), bytes);
+
+    // A `..` that escapes the root is outside it.
+    let escaped = store.join("..").join("escaped.ainf");
+    let get = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        escaped.to_str().expect("escaped path"),
+    ]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(dir.join("escaped.ainf")).expect("escaped"), bytes);
+
+    // A not-yet-existing subdirectory of the root is still inside it.
+    let nested = store.join("sub").join("nested.ainf");
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        nested.to_str().expect("nested path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // A refusal before `Store::open` creates no store directory.
+    let fresh_root = dir.join("never-created");
+    let refused = run(&[
+        "store",
+        "get",
+        &"00".repeat(32),
+        "--root",
+        fresh_root.to_str().expect("fresh root"),
+        "--output",
+        fresh_root.join("x.ainf").to_str().expect("fresh output"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        !fresh_root.exists(),
+        "a refused get must not create the store directory"
+    );
+}
+
 #[test]
 fn proof_issue_and_verify_round_trip() {
     let dir = sandbox("proof");

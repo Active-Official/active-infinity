@@ -272,8 +272,15 @@ fn store_command(args: &[String]) -> Result<(), String> {
             if trusted.is_some() && !verifying {
                 return Err("usage: --key needs --verify".to_string());
             }
-            let store = Store::open(store_root(&flags)?)
-                .map_err(|error| format!("{}: {}", error.code(), error))?;
+            // R2-INF-CLI-03: refuse an --output inside the store root before
+            // the store is even opened: `write_output`'s atomic rename would
+            // replace a stored object or signature envelope with the retrieved
+            // image, so a mistyped read would silently destroy store evidence.
+            // Checking here also means a refusal creates no store directory.
+            let root = store_root(&flags)?;
+            ensure_output_outside_store(&root, flags.get("--output").map(String::as_str))?;
+            let store =
+                Store::open(root).map_err(|error| format!("{}: {}", error.code(), error))?;
             let image = if verifying {
                 match trusted {
                     Some(public) => store
@@ -1160,6 +1167,69 @@ fn ensure_distinct(input: &str, output: Option<&str>) -> Result<(), String> {
         return Err("usage: --output must differ from the input file".to_string());
     }
     Ok(())
+}
+
+/// Refuse an output path that resolves inside a store root: `write_output`
+/// writes through a temp file plus an atomic rename, and that rename would
+/// replace a stored object or signature envelope with the retrieved image,
+/// so a read command would silently destroy store evidence (R2-INF-CLI-03).
+/// The check runs before `Store::open` and before any read or write, so a
+/// refusal leaves no partial state behind -- not even `write_output`'s temp
+/// file, and not even a store directory. A path that cannot be resolved
+/// fails closed: the read is refused rather than risking the store.
+fn ensure_output_outside_store(root: &str, output: Option<&str>) -> Result<(), String> {
+    let Some(output) = output else {
+        return Ok(());
+    };
+    let canonical_root = resolve_output_path(root).map_err(|error| error.to_string())?;
+    let resolved = resolve_output_path(output).map_err(|error| error.to_string())?;
+    if resolved.starts_with(&canonical_root) {
+        return Err(
+            "usage: --output must not be inside the store root (--root); it would overwrite a stored object or signature"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a path the way the filesystem will see it: absolutize against
+/// the working directory, canonicalize the longest existing ancestor (the
+/// file itself usually does not exist yet), then re-apply the remaining
+/// components lexically, so `..` cannot smuggle the path back under the
+/// store root and a symlink cannot hide where the write will land.
+fn resolve_output_path(path: &str) -> io::Result<PathBuf> {
+    let absolute = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest: Vec<Component<'_>> = Vec::new();
+    while fs::canonicalize(existing).is_err() {
+        match existing.parent() {
+            Some(parent) => {
+                rest.push(
+                    existing
+                        .components()
+                        .next_back()
+                        .expect("a path with a parent has a last component"),
+                );
+                existing = parent;
+            }
+            None => return fs::canonicalize(existing),
+        }
+    }
+    let mut resolved = fs::canonicalize(existing)?;
+    for component in rest.iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
 }
 
 fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, String> {

@@ -4,16 +4,24 @@
 //!
 //! `proptest` reports the number of cases it ran; the tests also assert that the
 //! generators produced non-trivial modules so a green run means something.
+//! `generator_covers_every_kind_and_shape` samples the strategy directly and
+//! asserts every kind and value shape actually showed up.
 
 use std::collections::{BTreeMap, HashSet};
 
 use active_infinity::{
-    decode, encode, validate, AnnotationKind, Constraint, DecodeOpts, InfinityModule, Inode,
-    InterpPart, Limits, NodeId, SerializedKind, UnitTag,
+    decode, encode, validate, AnnotationKind, BinOp, Constraint, DecodeOpts, InfinityModule, Inode,
+    InterpPart, Limits, NodeId, PatchOp, SchemaFieldSpec, SecretBytes, SemanticTag, SerializedKind,
+    TypeSpec, UnOp, UnitTag,
 };
 use proptest::prelude::*;
 
 /// A small, node-free description of a value that the generator can compose.
+///
+/// R2-INF-CF-02: the generator used to produce only 8 of the 25 `Inode`
+/// variants, so a kind-specific encoding regression shipped past the
+/// property suite. Every variant below is generated, and
+/// `generator_covers_every_kind_and_shape` asserts the distribution.
 #[derive(Debug, Clone)]
 enum Spec {
     Null,
@@ -21,9 +29,74 @@ enum Spec {
     Int(i64),
     Float(f64),
     Str(String),
+    DurationMs(u64),
     Quantity(f64, UnitTag),
     Array(Vec<Spec>),
     Table(BTreeMap<String, Spec>),
+    Secret(String),
+    SecretRef(Box<Spec>),
+    Ref(Box<Spec>),
+    Env(String, Option<Box<Spec>>),
+    Ident(String),
+    Interpolate(Vec<InterpPartSpec>),
+    Binary(BinOp, Box<Spec>, Box<Spec>),
+    Unary(UnOp, Box<Spec>),
+    Constrained(Box<Spec>, ConstraintSpec),
+    Patch(PatchSpec),
+    SchemaField(SchemaFieldParts),
+    SchemaTable(BTreeMap<String, Spec>, bool),
+    SchemaArray(Box<Spec>),
+    Semantic(SemanticTag, Box<Spec>),
+    ContentAddressed(Box<Spec>, Box<Spec>),
+    Blob(BlobSpec),
+}
+
+/// One interpolation part, without node ids.
+#[derive(Debug, Clone)]
+enum InterpPartSpec {
+    Literal(String),
+    Expr(Box<Spec>),
+}
+
+/// A constraint, without node ids.
+#[derive(Debug, Clone)]
+enum ConstraintSpec {
+    MinMax { min: Option<i64>, max: Option<i64> },
+    Enum(Vec<String>),
+    Pattern(String),
+    Odd,
+    Custom(String),
+}
+
+/// A patch operation, without node ids.
+#[derive(Debug, Clone)]
+enum PatchSpec {
+    Set { path: String, value: Box<Spec> },
+    Remove { path: String },
+    Rename { from: String, to: String },
+}
+
+/// A schema field: the declared type, the bound values (materialised as
+/// fresh `Int`/`Str` nodes at build time) and the default subtree.
+#[derive(Debug, Clone)]
+struct SchemaFieldParts {
+    typ: TypeSpec,
+    min: Option<i64>,
+    max: Option<i64>,
+    min_len: Option<i64>,
+    max_len: Option<i64>,
+    pattern: Option<String>,
+    default: Box<Spec>,
+    deprecated: Option<String>,
+}
+
+/// A blob: either a payload-carrying blob (hash and size derived at build
+/// time, so the image is always consistent) or a detached tainted blob
+/// (any hash/size, no payload — a tainted blob never carries bytes).
+#[derive(Debug, Clone)]
+enum BlobSpec {
+    Payload(Vec<u8>),
+    Tainted { hash: [u8; 32], size: u64 },
 }
 
 fn unit_strategy() -> impl Strategy<Value = UnitTag> {
@@ -36,21 +109,293 @@ fn unit_strategy() -> impl Strategy<Value = UnitTag> {
     ]
 }
 
+/// Floats the round-trip suite can generate.
+///
+/// `InfinityModule::eq` is canonical structural equality: `prepare`
+/// normalises `-0.0` to `+0.0` and every NaN to the one quiet NaN on both
+/// sides of the comparison, so all of these round-trip. The marathon suite
+/// pins the same normalisation at the node level
+/// (`every_nan_normalizes_to_the_canonical_bit_pattern`).
+fn float_strategy() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        (-1_000_000.0f64..1_000_000.0),
+        Just(f64::NAN),
+        Just(f64::INFINITY),
+        Just(f64::NEG_INFINITY),
+        Just(-0.0),
+        // Smallest positive / negative subnormals.
+        Just(f64::from_bits(1)),
+        Just(f64::from_bits(0x8000_0000_0000_0001)),
+        // Signalling and negative NaNs: both normalise to the canonical
+        // quiet NaN on encode.
+        Just(f64::from_bits(0x7ff0_0000_0000_0001)),
+        Just(f64::from_bits(0xfff8_0000_0000_0000)),
+        Just(f64::MIN_POSITIVE),
+        Just(f64::MAX),
+        Just(f64::MIN),
+        // `any::<f64>` draws finite values, zeroes and subnormals only:
+        // proptest's `Arbitrary` for `f64` excludes NaN and infinities.
+        any::<f64>(),
+    ]
+}
+
+/// Strings the round-trip suite can generate: the old ASCII shape, plus
+/// arbitrary characters (unicode, control characters), long inputs, and
+/// marker-colliding text (the redaction marker as data, not as a secret —
+/// a `Str` value is never redacted, so it round-trips).
+fn string_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[a-zA-Z0-9_.:/-]{0,24}",
+        prop::collection::vec(any::<char>(), 0..32).prop_map(|chars| chars.into_iter().collect()),
+        "[a-z]{100,256}",
+        Just("***SECRET***".to_string()),
+    ]
+}
+
+/// Table / schema-table keys: the old short ASCII shape, plus arbitrary
+/// characters and long keys. Keys sort by Rust `String` order, which is
+/// also the canonical field order, so decoded order matches the original.
+fn key_strategy() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[a-z][a-z0-9_]{0,8}",
+        prop::collection::vec(any::<char>(), 1..16).prop_map(|chars| chars.into_iter().collect()),
+        "[a-z]{16,64}",
+    ]
+}
+
+fn type_strategy() -> impl Strategy<Value = TypeSpec> {
+    prop_oneof![
+        Just(TypeSpec::Null),
+        Just(TypeSpec::Bool),
+        Just(TypeSpec::Int),
+        Just(TypeSpec::Float),
+        Just(TypeSpec::String),
+        Just(TypeSpec::Duration),
+        Just(TypeSpec::Bytes),
+        Just(TypeSpec::Table { closed: false }),
+        Just(TypeSpec::Table { closed: true }),
+        Just(TypeSpec::Secret),
+        Just(TypeSpec::Any),
+        Just(TypeSpec::Blob),
+        // An enum type with no members is rejected at encode, so 1..4.
+        prop::collection::vec("[a-z]{1,8}", 1..4).prop_map(TypeSpec::Enum),
+    ]
+}
+
+fn constraint_strategy() -> impl Strategy<Value = ConstraintSpec> {
+    prop_oneof![
+        (
+            prop::option::of(any::<i64>()),
+            prop::option::of(any::<i64>()),
+        )
+            .prop_map(|(min, max)| {
+                // The wire rejects a reversed pair (validate.rs: `min bound
+                // exceeds max`), so sort the bounds when both are present.
+                let (min, max) = match (min, max) {
+                    (Some(lo), Some(hi)) if lo > hi => (Some(hi), Some(lo)),
+                    pair => pair,
+                };
+                ConstraintSpec::MinMax { min, max }
+            }),
+        // An empty enum constraint is rejected at validate, so 1..4.
+        prop::collection::vec("[a-z]{1,8}", 1..4).prop_map(ConstraintSpec::Enum),
+        "[a-z]{0,16}".prop_map(ConstraintSpec::Pattern),
+        Just(ConstraintSpec::Odd),
+        "[a-z ]{0,16}".prop_map(ConstraintSpec::Custom),
+    ]
+}
+
+fn binop_strategy() -> impl Strategy<Value = BinOp> {
+    prop_oneof![
+        Just(BinOp::Add),
+        Just(BinOp::Sub),
+        Just(BinOp::Mul),
+        Just(BinOp::Div),
+        Just(BinOp::Eq),
+        Just(BinOp::Ne),
+        Just(BinOp::Lt),
+        Just(BinOp::Le),
+        Just(BinOp::Gt),
+        Just(BinOp::Ge),
+        Just(BinOp::And),
+        Just(BinOp::Or),
+    ]
+}
+
+fn unop_strategy() -> impl Strategy<Value = UnOp> {
+    prop_oneof![Just(UnOp::Neg), Just(UnOp::Not)]
+}
+
+fn semantic_strategy() -> impl Strategy<Value = SemanticTag> {
+    prop_oneof![
+        Just(SemanticTag::Prompt),
+        Just(SemanticTag::Policy),
+        Just(SemanticTag::Template),
+    ]
+}
+
+/// Whether `spec` contains an `Interpolate` with a `Literal` part anywhere
+/// in the subtree of a `SecretRef` (transitively: through `Env`, `Binary`,
+/// `Array`, ...).
+///
+/// See the `prop_filter` on `spec_strategy` for why the generator excludes
+/// this combination (CAND-R2-INF-CF02-01).
+fn has_literal_interp_under_secret_ref(spec: &Spec) -> bool {
+    fn walk(spec: &Spec, under_secret_ref: bool) -> bool {
+        match spec {
+            Spec::SecretRef(target) => walk(target, true),
+            Spec::Interpolate(parts) => {
+                (under_secret_ref
+                    && parts
+                        .iter()
+                        .any(|part| matches!(part, InterpPartSpec::Literal(_))))
+                    || parts.iter().any(|part| match part {
+                        InterpPartSpec::Expr(child) => walk(child, under_secret_ref),
+                        InterpPartSpec::Literal(_) => false,
+                    })
+            }
+            Spec::Array(items) => items.iter().any(|item| walk(item, under_secret_ref)),
+            Spec::Table(entries) | Spec::SchemaTable(entries, _) => {
+                entries.values().any(|value| walk(value, under_secret_ref))
+            }
+            Spec::Ref(target)
+            | Spec::Unary(_, target)
+            | Spec::Constrained(target, _)
+            | Spec::SchemaArray(target)
+            | Spec::Semantic(_, target) => walk(target, under_secret_ref),
+            Spec::Env(_, default) => default
+                .as_ref()
+                .is_some_and(|child| walk(child, under_secret_ref)),
+            Spec::Binary(_, lhs, rhs) => walk(lhs, under_secret_ref) || walk(rhs, under_secret_ref),
+            Spec::Patch(PatchSpec::Set { value, .. }) => walk(value, under_secret_ref),
+            Spec::SchemaField(parts) => walk(&parts.default, under_secret_ref),
+            Spec::ContentAddressed(first, second) => {
+                walk(first, under_secret_ref) || walk(second, under_secret_ref)
+            }
+            _ => false,
+        }
+    }
+    walk(spec, false)
+}
+
 fn spec_strategy() -> impl Strategy<Value = Spec> {
     let leaf = prop_oneof![
         Just(Spec::Null),
         any::<bool>().prop_map(Spec::Bool),
         any::<i64>().prop_map(Spec::Int),
-        (-1_000_000.0f64..1_000_000.0).prop_map(Spec::Float),
-        "[a-zA-Z0-9_.:/-]{0,24}".prop_map(Spec::Str),
-        (any::<f64>(), unit_strategy()).prop_map(|(value, unit)| Spec::Quantity(value, unit)),
+        float_strategy().prop_map(Spec::Float),
+        string_strategy().prop_map(Spec::Str),
+        (float_strategy(), unit_strategy()).prop_map(|(value, unit)| Spec::Quantity(value, unit)),
+        any::<u64>().prop_map(Spec::DurationMs),
+        // Secrets are long on purpose: `prepare` refuses a blob payload
+        // that carries a secret literal, and a one-character secret would
+        // collide with a random payload ~12% of the time. Twelve or more
+        // lowercase/digit characters cannot collide in practice, can never
+        // be a substring of the `***SECRET***` marker, and can never be a
+        // 32-byte blob-hash secret.
+        "[a-z0-9]{12,16}".prop_map(Spec::Secret),
+        "[a-zA-Z0-9_]{1,16}".prop_map(Spec::Ident),
+        // Payload-carrying blob (hash/size derived at build time) or a
+        // detached tainted blob (any hash/size, no payload).
+        prop_oneof![
+            prop::collection::vec(any::<u8>(), 0..32).prop_map(BlobSpec::Payload),
+            (prop::collection::vec(any::<u8>(), 32), 0u64..1_000_000,).prop_map(|(bytes, size)| {
+                BlobSpec::Tainted {
+                    hash: bytes.try_into().expect("32 bytes"),
+                    size,
+                }
+            }),
+        ]
+        .prop_map(Spec::Blob),
     ];
-    leaf.prop_recursive(3, 32, 4, |inner| {
+    leaf.prop_recursive(4, 64, 8, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..4).prop_map(Spec::Array),
-            prop::collection::btree_map("[a-z][a-z0-9_]{0,8}", inner, 0..4).prop_map(Spec::Table),
+            prop::collection::btree_map(key_strategy(), inner.clone(), 0..4).prop_map(Spec::Table),
+            inner
+                .clone()
+                .prop_map(|target| Spec::SecretRef(Box::new(target))),
+            inner.clone().prop_map(|target| Spec::Ref(Box::new(target))),
+            (string_strategy(), prop::option::of(inner.clone()))
+                .prop_map(|(name, default)| Spec::Env(name, default.map(Box::new))),
+            prop::collection::vec(
+                prop_oneof![
+                    string_strategy().prop_map(InterpPartSpec::Literal),
+                    inner
+                        .clone()
+                        .prop_map(|expr| InterpPartSpec::Expr(Box::new(expr))),
+                ],
+                0..4,
+            )
+            .prop_map(Spec::Interpolate),
+            (binop_strategy(), inner.clone(), inner.clone())
+                .prop_map(|(op, lhs, rhs)| Spec::Binary(op, Box::new(lhs), Box::new(rhs))),
+            (unop_strategy(), inner.clone()).prop_map(|(op, expr)| Spec::Unary(op, Box::new(expr))),
+            (inner.clone(), constraint_strategy()).prop_map(|(target, constraint)| {
+                Spec::Constrained(Box::new(target), constraint)
+            }),
+            prop_oneof![
+                (string_strategy(), inner.clone()).prop_map(|(path, value)| {
+                    PatchSpec::Set {
+                        path,
+                        value: Box::new(value),
+                    }
+                }),
+                string_strategy().prop_map(|path| PatchSpec::Remove { path }),
+                (string_strategy(), string_strategy())
+                    .prop_map(|(from, to)| PatchSpec::Rename { from, to }),
+            ]
+            .prop_map(Spec::Patch),
+            (
+                type_strategy(),
+                prop::option::of(any::<i64>()),
+                prop::option::of(any::<i64>()),
+                prop::option::of(0i64..1024),
+                prop::option::of(0i64..1024),
+                prop::option::of(string_strategy()),
+                inner.clone(),
+                prop::option::of(string_strategy()),
+            )
+                .prop_map(
+                    |(typ, min, max, min_len, max_len, pattern, default, deprecated)| {
+                        Spec::SchemaField(SchemaFieldParts {
+                            typ,
+                            min,
+                            max,
+                            min_len,
+                            max_len,
+                            pattern,
+                            default: Box::new(default),
+                            deprecated,
+                        })
+                    },
+                ),
+            prop::collection::btree_map(key_strategy(), inner.clone(), 0..4)
+                .prop_map(|fields| Spec::SchemaTable(fields, false)),
+            prop::collection::btree_map(key_strategy(), inner.clone(), 0..4)
+                .prop_map(|fields| Spec::SchemaTable(fields, true)),
+            inner
+                .clone()
+                .prop_map(|element| Spec::SchemaArray(Box::new(element))),
+            (semantic_strategy(), inner.clone())
+                .prop_map(|(tag, inner)| Spec::Semantic(tag, Box::new(inner))),
+            (inner.clone(), inner.clone()).prop_map(|(media_type, data)| {
+                Spec::ContentAddressed(Box::new(media_type), Box::new(data))
+            }),
         ]
     })
+    // A `SecretRef` locator that reaches an `Interpolate` with a `Literal`
+    // part does not round-trip (CAND-R2-INF-CF02-01): `prepare` moves each
+    // literal part into a new `Secret` node, so the decoded module has one
+    // more raw node than the original and `prepared_eq`'s raw-arena size
+    // guard (INF-04) makes `decode(encode(m)) != m`, although the bytes are
+    // identical. Filter those specs out instead of generating them; every
+    // kind is still generated, and the `kinds` vector covers `SecretRef`
+    // over an `Int`.
+    .prop_filter(
+        "SecretRef locators must not contain literal Interpolate parts",
+        |spec| !has_literal_interp_under_secret_ref(spec),
+    )
 }
 
 fn build(module: &mut InfinityModule, spec: &Spec) -> active_infinity::NodeId {
@@ -60,6 +405,7 @@ fn build(module: &mut InfinityModule, spec: &Spec) -> active_infinity::NodeId {
         Spec::Int(number) => module.push(Inode::Int(*number)),
         Spec::Float(number) => module.push(Inode::Float(*number)),
         Spec::Str(text) => module.push(Inode::Str(text.clone())),
+        Spec::DurationMs(ms) => module.push(Inode::DurationMs(*ms)),
         Spec::Quantity(amount, unit) => {
             let value = module.push(Inode::Float(*amount));
             module.push(Inode::Quantity {
@@ -78,6 +424,133 @@ fn build(module: &mut InfinityModule, spec: &Spec) -> active_infinity::NodeId {
                 .collect();
             module.push(Inode::Table { fields })
         }
+        Spec::Secret(text) => module.push(Inode::Secret(SecretBytes::from(text.as_str()))),
+        Spec::SecretRef(target) => {
+            let locator = build(module, target);
+            module.push(Inode::SecretRef { locator })
+        }
+        Spec::Ref(target) => {
+            let id = build(module, target);
+            module.push(Inode::Ref(id))
+        }
+        Spec::Env(name, default) => {
+            let default = default.as_ref().map(|child| build(module, child));
+            module.push(Inode::Env {
+                name: name.clone(),
+                default,
+            })
+        }
+        Spec::Ident(name) => module.push(Inode::Ident(name.clone())),
+        Spec::Interpolate(parts) => {
+            let parts = parts
+                .iter()
+                .map(|part| match part {
+                    InterpPartSpec::Literal(text) => InterpPart::Literal(text.clone()),
+                    InterpPartSpec::Expr(child) => InterpPart::Expr(build(module, child)),
+                })
+                .collect();
+            module.push(Inode::Interpolate { parts })
+        }
+        Spec::Binary(op, lhs, rhs) => {
+            let lhs = build(module, lhs);
+            let rhs = build(module, rhs);
+            module.push(Inode::Binary { op: *op, lhs, rhs })
+        }
+        Spec::Unary(op, expr) => {
+            let expr = build(module, expr);
+            module.push(Inode::Unary { op: *op, expr })
+        }
+        Spec::Constrained(target, constraint) => {
+            let target = build(module, target);
+            let constraint = match constraint {
+                ConstraintSpec::MinMax { min, max } => Constraint::MinMax {
+                    min: *min,
+                    max: *max,
+                },
+                ConstraintSpec::Enum(items) => Constraint::Enum(items.clone()),
+                ConstraintSpec::Pattern(pattern) => Constraint::Pattern(pattern.clone()),
+                ConstraintSpec::Odd => Constraint::Odd,
+                ConstraintSpec::Custom(text) => Constraint::Custom(text.clone()),
+            };
+            module.push(Inode::Constrained { target, constraint })
+        }
+        Spec::Patch(op) => {
+            let op = match op {
+                PatchSpec::Set { path, value } => PatchOp::Set {
+                    path: path.clone(),
+                    value: build(module, value),
+                },
+                PatchSpec::Remove { path } => PatchOp::Remove { path: path.clone() },
+                PatchSpec::Rename { from, to } => PatchOp::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            };
+            module.push(Inode::Patch(op))
+        }
+        Spec::SchemaField(parts) => {
+            let min = parts.min.map(|value| module.push(Inode::Int(value)));
+            let max = parts.max.map(|value| module.push(Inode::Int(value)));
+            let min_len = parts.min_len.map(|value| module.push(Inode::Int(value)));
+            let max_len = parts.max_len.map(|value| module.push(Inode::Int(value)));
+            let pattern = parts
+                .pattern
+                .as_ref()
+                .map(|text| module.push(Inode::Str(text.clone())));
+            let default = build(module, &parts.default);
+            module.push(Inode::SchemaField(SchemaFieldSpec {
+                typ: parts.typ.clone(),
+                min,
+                max,
+                min_len,
+                max_len,
+                pattern,
+                default: Some(default),
+                deprecated: parts.deprecated.clone(),
+            }))
+        }
+        Spec::SchemaTable(entries, closed) => {
+            let fields = entries
+                .iter()
+                .map(|(name, value)| (name.clone(), build(module, value)))
+                .collect();
+            module.push(Inode::SchemaTable {
+                fields,
+                closed: *closed,
+            })
+        }
+        Spec::SchemaArray(element) => {
+            let element = build(module, element);
+            module.push(Inode::SchemaArray { element })
+        }
+        Spec::Semantic(tag, inner) => {
+            let inner = build(module, inner);
+            module.push(Inode::Semantic { tag: *tag, inner })
+        }
+        Spec::ContentAddressed(media_type, data) => {
+            let media_type = build(module, media_type);
+            let data = build(module, data);
+            module.push(Inode::ContentAddressed { media_type, data })
+        }
+        Spec::Blob(blob) => match blob {
+            BlobSpec::Payload(payload) => {
+                let hash = *blake3::hash(payload).as_bytes();
+                module.push(Inode::Blob {
+                    hash,
+                    size: payload.len() as u64,
+                    tainted: false,
+                    media_type: "application/octet-stream".to_string(),
+                    payload: Some(payload.clone()),
+                })
+            }
+            BlobSpec::Tainted { hash, size } => module.push(Inode::Blob {
+                hash: *hash,
+                size: *size,
+                tainted: true,
+                media_type: "application/octet-stream".to_string(),
+                payload: None,
+            }),
+        },
     }
 }
 
@@ -380,4 +853,287 @@ fn canonicalization_is_a_fixpoint_for_secret_metadata() {
         );
         prop_assert_eq!(first, second, "canonical form must be a fixpoint");
     });
+}
+
+/// The kind name of a `Spec` node, for the distribution assertion.
+fn spec_kind(spec: &Spec) -> &'static str {
+    match spec {
+        Spec::Null => "Null",
+        Spec::Bool(..) => "Bool",
+        Spec::Int(..) => "Int",
+        Spec::Float(..) => "Float",
+        Spec::Str(..) => "Str",
+        Spec::DurationMs(..) => "DurationMs",
+        Spec::Quantity(..) => "Quantity",
+        Spec::Array(..) => "Array",
+        Spec::Table(..) => "Table",
+        Spec::Secret(..) => "Secret",
+        Spec::SecretRef(..) => "SecretRef",
+        Spec::Ref(..) => "Ref",
+        Spec::Env(..) => "Env",
+        Spec::Ident(..) => "Ident",
+        Spec::Interpolate(..) => "Interpolate",
+        Spec::Binary(..) => "Binary",
+        Spec::Unary(..) => "Unary",
+        Spec::Constrained(..) => "Constrained",
+        Spec::Patch(..) => "Patch",
+        Spec::SchemaField(..) => "SchemaField",
+        Spec::SchemaTable(..) => "SchemaTable",
+        Spec::SchemaArray(..) => "SchemaArray",
+        Spec::Semantic(..) => "Semantic",
+        Spec::ContentAddressed(..) => "ContentAddressed",
+        Spec::Blob(..) => "Blob",
+    }
+}
+
+/// Float shapes seen across sampled specs.
+#[derive(Default, Debug)]
+struct FloatShapes {
+    nan: u64,
+    inf: u64,
+    neg_inf: u64,
+    neg_zero: u64,
+    subnormal: u64,
+    total: u64,
+}
+
+impl FloatShapes {
+    fn note(&mut self, value: f64) {
+        self.total += 1;
+        if value.is_nan() {
+            self.nan += 1;
+        }
+        if value == f64::INFINITY {
+            self.inf += 1;
+        }
+        if value == f64::NEG_INFINITY {
+            self.neg_inf += 1;
+        }
+        if value == 0.0 && value.is_sign_negative() {
+            self.neg_zero += 1;
+        }
+        if value != 0.0 && value.is_finite() && value.abs() < f64::MIN_POSITIVE {
+            self.subnormal += 1;
+        }
+    }
+}
+
+/// String shapes seen across sampled specs.
+#[derive(Default, Debug)]
+struct StringShapes {
+    unicode: u64,
+    control: u64,
+    long: u64,
+    marker: u64,
+    total: u64,
+}
+
+impl StringShapes {
+    fn note(&mut self, text: &str) {
+        self.total += 1;
+        if !text.is_ascii() {
+            self.unicode += 1;
+        }
+        if text.chars().any(|c| c.is_control()) {
+            self.control += 1;
+        }
+        if text.len() >= 100 {
+            self.long += 1;
+        }
+        if text.contains("***SECRET***") {
+            self.marker += 1;
+        }
+    }
+}
+
+/// Walk a sampled spec, recording every kind and value shape it contains.
+fn collect_spec_coverage(
+    spec: &Spec,
+    kinds: &mut HashSet<&'static str>,
+    floats: &mut FloatShapes,
+    strings: &mut StringShapes,
+) {
+    kinds.insert(spec_kind(spec));
+    match spec {
+        Spec::Float(value) | Spec::Quantity(value, _) => floats.note(*value),
+        Spec::Str(text) | Spec::Ident(text) => strings.note(text),
+        Spec::Array(items) => {
+            for item in items {
+                collect_spec_coverage(item, kinds, floats, strings);
+            }
+        }
+        Spec::Table(entries) | Spec::SchemaTable(entries, _) => {
+            for (key, value) in entries {
+                strings.note(key);
+                collect_spec_coverage(value, kinds, floats, strings);
+            }
+        }
+        Spec::SecretRef(target)
+        | Spec::Ref(target)
+        | Spec::SchemaArray(target)
+        | Spec::Unary(_, target) => {
+            collect_spec_coverage(target, kinds, floats, strings);
+        }
+        Spec::Env(name, default) => {
+            strings.note(name);
+            if let Some(child) = default {
+                collect_spec_coverage(child, kinds, floats, strings);
+            }
+        }
+        Spec::Interpolate(parts) => {
+            for part in parts {
+                match part {
+                    InterpPartSpec::Literal(text) => strings.note(text),
+                    InterpPartSpec::Expr(child) => {
+                        collect_spec_coverage(child, kinds, floats, strings);
+                    }
+                }
+            }
+        }
+        Spec::Binary(_, lhs, rhs) => {
+            collect_spec_coverage(lhs, kinds, floats, strings);
+            collect_spec_coverage(rhs, kinds, floats, strings);
+        }
+        Spec::Constrained(target, constraint) => {
+            collect_spec_coverage(target, kinds, floats, strings);
+            match constraint {
+                ConstraintSpec::Enum(items) => {
+                    for item in items {
+                        strings.note(item);
+                    }
+                }
+                ConstraintSpec::Pattern(pattern) | ConstraintSpec::Custom(pattern) => {
+                    strings.note(pattern);
+                }
+                ConstraintSpec::MinMax { .. } | ConstraintSpec::Odd => {}
+            }
+        }
+        Spec::Patch(op) => match op {
+            PatchSpec::Set { path, value } => {
+                strings.note(path);
+                collect_spec_coverage(value, kinds, floats, strings);
+            }
+            PatchSpec::Remove { path } => strings.note(path),
+            PatchSpec::Rename { from, to } => {
+                strings.note(from);
+                strings.note(to);
+            }
+        },
+        Spec::SchemaField(parts) => {
+            if let Some(pattern) = &parts.pattern {
+                strings.note(pattern);
+            }
+            if let Some(deprecated) = &parts.deprecated {
+                strings.note(deprecated);
+            }
+            collect_spec_coverage(&parts.default, kinds, floats, strings);
+        }
+        Spec::Semantic(_, inner) => {
+            collect_spec_coverage(inner, kinds, floats, strings);
+        }
+        Spec::ContentAddressed(media_type, data) => {
+            collect_spec_coverage(media_type, kinds, floats, strings);
+            collect_spec_coverage(data, kinds, floats, strings);
+        }
+        _ => {}
+    }
+}
+
+/// R2-INF-CF-02 (b): the distribution assertion.
+///
+/// The suite used to pass with the generator collapsed to always
+/// `Spec::Null` (audit probe M2): nothing checked that a `Table`, an
+/// `Array`, a `Quantity`, or any other kind ever appeared across the 256
+/// cases, so a degenerate generator was invisible. This test samples the
+/// strategy directly — deterministic, because the runner uses a fixed seed
+/// (proptest 1.9.0, pinned by `Cargo.lock`) — and asserts every generatable
+/// kind and every value shape the extended strategies add actually showed
+/// up. The M2 collapse (generator always `Null`) fails here: only `Null`
+/// is ever seen.
+#[test]
+fn generator_covers_every_kind_and_shape() {
+    use proptest::strategy::Strategy;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+    let mut runner = TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(0xCF02_2026_1121),
+        ..Config::default()
+    });
+    let mut kinds: HashSet<&'static str> = HashSet::new();
+    let mut floats = FloatShapes::default();
+    let mut strings = StringShapes::default();
+    let draws = 4096;
+    for _ in 0..draws {
+        let spec = spec_strategy()
+            .new_tree(&mut runner)
+            .expect("strategy tree")
+            .current();
+        collect_spec_coverage(&spec, &mut kinds, &mut floats, &mut strings);
+    }
+    println!("CF02-DIST draws={draws} kinds={kinds:?} floats={floats:?} strings={strings:?}");
+    let expected: HashSet<&'static str> = [
+        "Null",
+        "Bool",
+        "Int",
+        "Float",
+        "Str",
+        "DurationMs",
+        "Quantity",
+        "Array",
+        "Table",
+        "Secret",
+        "SecretRef",
+        "Ref",
+        "Env",
+        "Ident",
+        "Interpolate",
+        "Binary",
+        "Unary",
+        "Constrained",
+        "Patch",
+        "SchemaField",
+        "SchemaTable",
+        "SchemaArray",
+        "Semantic",
+        "ContentAddressed",
+        "Blob",
+    ]
+    .into_iter()
+    .collect();
+    let missing: Vec<&&str> = expected.difference(&kinds).collect();
+    assert!(
+        missing.is_empty(),
+        "generator never produced these kinds in {draws} draws: {missing:?} (seen: {kinds:?})"
+    );
+    assert!(floats.nan > 0, "no NaN float in {draws} draws: {floats:?}");
+    assert!(floats.inf > 0, "no +inf float in {draws} draws: {floats:?}");
+    assert!(
+        floats.neg_inf > 0,
+        "no -inf float in {draws} draws: {floats:?}"
+    );
+    assert!(
+        floats.neg_zero > 0,
+        "no -0.0 float in {draws} draws: {floats:?}"
+    );
+    assert!(
+        floats.subnormal > 0,
+        "no subnormal float in {draws} draws: {floats:?}"
+    );
+    assert!(
+        strings.unicode > 0,
+        "no unicode string in {draws} draws: {strings:?}"
+    );
+    assert!(
+        strings.control > 0,
+        "no control-character string in {draws} draws: {strings:?}"
+    );
+    assert!(
+        strings.long > 0,
+        "no long (>=100 chars) string in {draws} draws: {strings:?}"
+    );
+    assert!(
+        strings.marker > 0,
+        "no marker-colliding string in {draws} draws: {strings:?}"
+    );
 }

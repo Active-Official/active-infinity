@@ -41,7 +41,8 @@ def main() -> int:
         kind: len([case for case in manifest["cases"] if case["kind"] == kind])
         for kind in ("valid", "invalid", "invalid_stream")
     }
-    assert kinds == {"valid": 5, "invalid": 36, "invalid_stream": 12}, kinds
+    # R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+    assert kinds == {"valid": 6, "invalid": 36, "invalid_stream": 12}, kinds
     checked = 0
     for case in manifest["cases"]:
         if case["kind"] != "valid":

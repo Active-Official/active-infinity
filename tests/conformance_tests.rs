@@ -408,8 +408,8 @@ fn stream_vectors_are_rejected_with_their_declared_code() {
 /// R2-INF-CF-01 rework 2 (review-2 F1): the rework-1 gate only tied
 /// `invalid_stream` to the manifest, so a `valid` or `invalid` vector
 /// added to the index and disk but omitted from the manifest stayed
-/// green everywhere -- the same silent-oracle failure mode, for 41 of
-/// the 53 vectors. The gate now iterates all three kinds and pins the
+/// green everywhere -- the same silent-oracle failure mode, for 42 of
+/// the 54 vectors. The gate now iterates all three kinds and pins the
 /// kind-appropriate field as well as the file hash and size.
 /// Check one parsed manifest against the vector indexes for all three
 /// kinds (`valid`, `invalid`, `invalid_stream`): per kind the manifest

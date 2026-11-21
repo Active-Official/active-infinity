@@ -33,6 +33,15 @@
     },
     {
       "kind": "valid",
+      "name": "kinds",
+      "path": "tests/vectors/valid/kinds.ainf",
+      "options": {},
+      "content_hash": "2cc3b59769d92b53c094b012a6726c47b9ebddfd44944782078ce7dc23db08d8",
+      "sha256": "c76f3a7fc764f37e036056a445e9cc00d8280416607394712cf821bb67c02ff3",
+      "size": 1936
+    },
+    {
+      "kind": "valid",
       "name": "simple",
       "path": "tests/vectors/valid/simple.ainf",
       "options": {},

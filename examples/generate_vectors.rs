@@ -23,8 +23,9 @@ use std::path::Path;
 
 use active_infinity::stream::{encode_stream, Frame, FrameKind, FRAME_HEADER_SIZE};
 use active_infinity::{
-    encode, hash_image, validate, AnnotationKind, DecodeOpts, InfinityModule, Inode, ProvEntry,
-    ProvValue, Provenance, SchemaFieldSpec, Section, TypeSpec, UnitTag,
+    encode, hash_image, validate, AnnotationKind, BinOp, Constraint, DecodeOpts, InfinityModule,
+    Inode, InterpPart, PatchOp, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, Section,
+    SemanticTag, TypeSpec, UnOp, UnitTag,
 };
 
 const HEADER_SIZE: usize = active_infinity::HEADER_SIZE;
@@ -89,6 +90,106 @@ fn fixture() -> InfinityModule {
             value: ProvValue::Text("conformance".into()),
         }],
     }));
+    module
+}
+
+/// Every `Inode` kind in one module: the `kinds.ainf` valid vector.
+///
+/// Built by the same fixture as `every_node_kind_round_trips` in
+/// `tests/unit_tests.rs` (same nodes, same values), so the checked-in
+/// canonical bytes pin all 25 kinds — R2-INF-CF-02 (c). Before this
+/// vector, 15 kinds (including `Blob`, `Ref`, `Interpolate`, `Binary`,
+/// `Constrained`) had no checked-in canonical bytes at all.
+fn kinds() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut ids = vec![
+        module.push(Inode::Null),
+        module.push(Inode::Bool(false)),
+        module.push(Inode::Int(-42)),
+        module.push(Inode::Float(2.5)),
+        module.push(Inode::Str("text".into())),
+        module.push(Inode::DurationMs(1500)),
+    ];
+    let value = module.push(Inode::Int(7));
+    ids.push(module.push(Inode::Quantity {
+        value,
+        unit: UnitTag::Named("widgets".into()),
+    }));
+    let element = module.push(Inode::Int(1));
+    ids.push(module.push(Inode::Array {
+        elements: vec![element, element],
+    }));
+    let field = module.push(Inode::Str("k".into()));
+    ids.push(module.push(Inode::Table {
+        fields: vec![("k".into(), field)],
+    }));
+    ids.push(module.push(Inode::Secret(active_infinity::SecretBytes::from("hunter2"))));
+    ids.push(module.push(Inode::SecretRef { locator: value }));
+    ids.push(module.push(Inode::Ref(value)));
+    ids.push(module.push(Inode::Env {
+        name: "HOME".into(),
+        default: Some(value),
+    }));
+    ids.push(module.push(Inode::Ident("unresolved".into())));
+    ids.push(module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("v=".into()), InterpPart::Expr(value)],
+    }));
+    ids.push(module.push(Inode::Binary {
+        op: BinOp::Add,
+        lhs: value,
+        rhs: element,
+    }));
+    ids.push(module.push(Inode::Unary {
+        op: UnOp::Neg,
+        expr: value,
+    }));
+    ids.push(module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::MinMax {
+            min: Some(0),
+            max: Some(10),
+        },
+    }));
+    ids.push(module.push(Inode::Patch(PatchOp::Set {
+        path: "a.b".into(),
+        value,
+    })));
+    ids.push(module.push(Inode::SchemaField(SchemaFieldSpec {
+        typ: TypeSpec::Enum(vec!["a".into(), "b".into()]),
+        min: Some(value),
+        max: None,
+        min_len: None,
+        max_len: None,
+        pattern: None,
+        default: Some(value),
+        deprecated: Some("use b".into()),
+    })));
+    ids.push(module.push(Inode::SchemaTable {
+        fields: vec![("k".into(), field)],
+        closed: true,
+    }));
+    ids.push(module.push(Inode::SchemaArray { element: value }));
+    ids.push(module.push(Inode::Semantic {
+        tag: SemanticTag::Prompt,
+        inner: field,
+    }));
+    ids.push(module.push(Inode::ContentAddressed {
+        media_type: field,
+        data: value,
+    }));
+    let payload = b"payload".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    ids.push(module.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "text/plain".into(),
+        payload: Some(payload),
+    }));
+    let root = module.push(Inode::Array {
+        elements: ids.clone(),
+    });
+    module.set_root(Some(root));
     module
 }
 
@@ -315,6 +416,7 @@ fn main() {
         ("simple", simple()),
         ("full", fixture()),
         ("extensions", with_extensions()),
+        ("kinds", kinds()),
     ]
     .into_iter()
     .collect();

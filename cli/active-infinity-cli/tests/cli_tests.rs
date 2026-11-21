@@ -475,6 +475,14 @@ fn store_signs_and_refuses_unsigned_or_foreign_objects() {
     let verified = run(&["store", "get", &hash, "--root", store_arg, "--verify"]);
     assert!(verified.status.success(), "{}", stderr(&verified));
     assert_eq!(verified.stdout.as_slice(), bytes.as_slice());
+    // R2-INF-CLI-02: the unpinned path must say on stderr that the signer
+    // is not pinned, so a silent exit 0 cannot be mistaken for a pinned-key
+    // authenticity check.
+    assert!(
+        stderr(&verified).contains("signer NOT pinned"),
+        "unpinned --verify must warn the signer is not pinned: {}",
+        stderr(&verified)
+    );
 
     let signature = run(&["store", "signature", &hash, "--root", store_arg]);
     assert!(signature.status.success(), "{}", stderr(&signature));
@@ -492,6 +500,11 @@ fn store_signs_and_refuses_unsigned_or_foreign_objects() {
         "store", "get", &hash, "--root", store_arg, "--verify", "--key", &key,
     ]);
     assert!(pinned.status.success(), "{}", stderr(&pinned));
+    assert!(
+        !stderr(&pinned).contains("signer NOT pinned"),
+        "pinned --verify must not warn about an unpinned signer: {}",
+        stderr(&pinned)
+    );
 
     // An unsigned object is refused on the authenticity path and reports the
     // signature class.

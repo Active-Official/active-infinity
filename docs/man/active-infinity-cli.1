@@ -48,6 +48,10 @@ to other processes on the host.
 requires a valid envelope and
 .B --key
 pins the signer. Without
+.BR --key ,
+.B --verify
+proves only that the envelope is self-consistent with its own key, not who
+signed it; an unpinned verification prints a note on stderr saying so. Without
 .BR --verify ,
 .B store get
 prints a note when a signature exists so the integrity-only path is explicit.

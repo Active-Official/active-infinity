@@ -279,9 +279,19 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     Some(public) => store
                         .get_verified_with_key(&hash, &public)
                         .map_err(|error| format!("{}: {error}", error.code()))?,
-                    None => store
-                        .get_verified(&hash, None)
-                        .map_err(|error| format!("{}: {error}", error.code()))?,
+                    None => {
+                        // Unpinned verification proves only that the envelope
+                        // is self-consistent with its own key, not who signed
+                        // it (R2-INF-CLI-02): say so on stderr, or a release
+                        // gate or operator reading a silent exit 0 mistakes
+                        // it for a pinned-key authenticity check. The note
+                        // goes to stderr so the image on stdout stays clean.
+                        let image = store
+                            .get_verified(&hash, None)
+                            .map_err(|error| format!("{}: {error}", error.code()))?;
+                        eprintln!("note: verified self-consistent signature; signer NOT pinned — pass --key to pin the signer");
+                        image
+                    }
                 }
             } else {
                 // A signature that cannot be read is still evidence that one
@@ -1297,7 +1307,8 @@ usage: active-infinity-cli <command> [options]
       processes. --sign-file refuses a seed file other users can read;
       where the platform cannot check that, --allow-insecure-seed accepts
       the exposure explicitly. --verify requires an envelope and --key pins
-      the signer.
+      the signer. Without --key, --verify proves only that the envelope is
+      self-consistent with its own key, not who signed it.
       `signature` prints the stored key and hash.
   dict train --output <dict> [--size N] <sample>...
   dict apply --dictionary <dict> [--decompress] [--level N] [--max-bytes N] [--output PATH] <input>

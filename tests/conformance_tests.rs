@@ -372,8 +372,9 @@ fn stream_vectors_are_rejected_with_their_declared_code() {
     }
 }
 
-/// The published conformance manifest must list exactly the stream vectors
-/// the index lists, with the same expected code, hash and size.
+/// The published conformance manifest must list exactly the vectors
+/// the indexes list, with the same expected code (for the invalid
+/// kinds) or content hash (for `valid`), file hash and size.
 ///
 /// R2-INF-CF-01 rework 1 (F1): the first fix added the `frame_checksum`
 /// vector to the index but not to `conformance/manifest.json`, and nothing
@@ -382,68 +383,156 @@ fn stream_vectors_are_rejected_with_their_declared_code() {
 /// absent from the manifest the release gate runs. The manifest is the
 /// shared oracle for the polyglot lanes, so it must agree with the index
 /// case for case, including the file hash and size the manifest pins.
-#[test]
-fn the_manifest_and_the_stream_index_agree() {
-    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
-    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+///
+/// R2-INF-CF-01 rework 2 (review-2 F1): the rework-1 gate only tied
+/// `invalid_stream` to the manifest, so a `valid` or `invalid` vector
+/// added to the index and disk but omitted from the manifest stayed
+/// green everywhere -- the same silent-oracle failure mode, for 41 of
+/// the 53 vectors. The gate now iterates all three kinds and pins the
+/// kind-appropriate field as well as the file hash and size.
+/// Check one manifest file against the vector indexes for all three
+/// kinds (`valid`, `invalid`, `invalid_stream`): per kind the manifest
+/// and the index must list exactly the same names, and every entry
+/// must agree on the file hash and size plus the kind-appropriate
+/// field -- `content_hash` for `valid`, `expected_code` for the two
+/// invalid kinds. Split out of `the_manifest_and_the_stream_index_agree`
+/// so the fixture regression test below can run the same gate against
+/// a manifest that omits a case.
+fn assert_manifest_agrees_with_indexes(manifest_path: &Path) {
+    let text = fs::read_to_string(manifest_path).expect("conformance manifest");
     let manifest: serde_json::Value =
         serde_json::from_str(&text).expect("the manifest must parse as JSON");
     let cases = manifest["cases"]
         .as_array()
         .expect("the manifest must have a cases array");
-    let mut by_name: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
-    for case in cases {
-        if case["kind"].as_str() != Some("invalid_stream") {
-            continue;
+    for kind in ["valid", "invalid", "invalid_stream"] {
+        let mut by_name: BTreeMap<String, (Option<String>, Option<String>, String, u64)> =
+            BTreeMap::new();
+        for case in cases {
+            if case["kind"].as_str() != Some(kind) {
+                continue;
+            }
+            let name = case["name"]
+                .as_str()
+                .expect("manifest case name")
+                .to_string();
+            let content_hash = case["content_hash"].as_str().map(str::to_string);
+            let expected = case["expected_code"].as_str().map(str::to_string);
+            let sha256 = case["sha256"]
+                .as_str()
+                .expect("manifest sha256")
+                .to_string();
+            let size = case["size"].as_u64().expect("manifest size");
+            assert!(
+                by_name
+                    .insert(name.clone(), (content_hash, expected, sha256, size))
+                    .is_none(),
+                "the manifest lists {name} twice"
+            );
         }
-        let name = case["name"]
-            .as_str()
-            .expect("manifest case name")
-            .to_string();
-        let expected = case["expected_code"]
-            .as_str()
-            .expect("manifest expected_code")
-            .to_string();
-        let sha256 = case["sha256"]
-            .as_str()
-            .expect("manifest sha256")
-            .to_string();
-        let size = case["size"].as_u64().expect("manifest size");
-        assert!(
-            by_name
-                .insert(name.clone(), (expected, sha256, size))
-                .is_none(),
-            "the manifest lists {name} twice"
+        let entries = parse_index(kind);
+        let indexed: BTreeSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+        let manifested: BTreeSet<String> = by_name.keys().cloned().collect();
+        assert_eq!(
+            manifested, indexed,
+            "the manifest and the index disagree on {kind} cases"
         );
+        for entry in &entries {
+            let (content_hash, expected, sha256, size) = &by_name[&entry.name];
+            let bytes = read_vector(kind, &entry.name);
+            assert_eq!(
+                *size,
+                bytes.len() as u64,
+                "{}: the manifest size disagrees with the checked-in vector",
+                entry.name
+            );
+            let digest = sha2::Sha256::digest(&bytes);
+            let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(
+                sha256, &actual,
+                "{}: the manifest sha256 disagrees with the checked-in vector",
+                entry.name
+            );
+            if kind == "valid" {
+                let numbers = entry.numbers();
+                let index_size: u64 = numbers
+                    .first()
+                    .expect("index size")
+                    .parse()
+                    .expect("index size");
+                let index_hash = *numbers.get(1).expect("index content_hash");
+                assert_eq!(
+                    *size, index_size,
+                    "{}: the manifest size disagrees with the index",
+                    entry.name
+                );
+                assert_eq!(
+                    content_hash.as_deref(),
+                    Some(index_hash),
+                    "{}: the manifest content_hash disagrees with the index",
+                    entry.name
+                );
+            } else {
+                assert_eq!(
+                    expected.as_deref(),
+                    Some(entry.expected.as_str()),
+                    "{}: the manifest expected_code disagrees with the index",
+                    entry.name
+                );
+            }
+        }
     }
-    let entries = parse_index("invalid_stream");
-    let indexed: BTreeSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
-    let manifested: BTreeSet<String> = by_name.keys().cloned().collect();
+}
+
+#[test]
+fn the_manifest_and_the_stream_index_agree() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
+    assert_manifest_agrees_with_indexes(&manifest_path);
+}
+
+/// Review-2 F1 regression: a fixture manifest omitting one `invalid`
+/// case must fail the bijection gate. On the rework-1 tree the gate
+/// only checked `invalid_stream`, so this fixture passed and the
+/// omission was silent everywhere the manifest is the oracle
+/// (`conformance run`, the shell lane, every polyglot lane).
+#[test]
+fn the_manifest_gate_catches_a_missing_invalid_case() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
+    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+    let cases = manifest["cases"]
+        .as_array_mut()
+        .expect("the manifest must have a cases array");
+    let before = cases.len();
+    cases.retain(|case| {
+        !(case["kind"].as_str() == Some("invalid") && case["name"].as_str() == Some("bad_magic"))
+    });
     assert_eq!(
-        manifested, indexed,
-        "the manifest and the index disagree on invalid_stream cases"
+        cases.len(),
+        before - 1,
+        "the fixture must drop exactly one manifest case"
     );
-    for entry in &entries {
-        let (expected, sha256, size) = &by_name[&entry.name];
-        assert_eq!(
-            expected, &entry.expected,
-            "{}: the manifest expected_code disagrees with the index",
-            entry.name
-        );
-        let bytes = read_vector("invalid_stream", &entry.name);
-        assert_eq!(
-            *size,
-            bytes.len() as u64,
-            "{}: the manifest size disagrees with the checked-in vector",
-            entry.name
-        );
-        let digest = sha2::Sha256::digest(&bytes);
-        let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(
-            sha256, &actual,
-            "{}: the manifest sha256 disagrees with the checked-in vector",
-            entry.name
-        );
+    let fixture_path = std::env::temp_dir().join("r2-inf-cf-01-rework2-fixture-manifest.json");
+    let _ = fs::remove_file(&fixture_path);
+    fs::write(
+        &fixture_path,
+        serde_json::to_string_pretty(&manifest).expect("the fixture must serialize"),
+    )
+    .expect("the fixture manifest must be writable");
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_manifest_agrees_with_indexes(&fixture_path)
+    }));
+    let _ = fs::remove_file(&fixture_path);
+    match caught {
+        Ok(()) => panic!("the gate passed on a manifest omitting invalid/bad_magic"),
+        Err(payload) => {
+            if let Some(message) = payload.downcast_ref::<String>() {
+                eprintln!("gate failed as expected: {message}");
+            } else if let Some(message) = payload.downcast_ref::<&str>() {
+                eprintln!("gate failed as expected: {message}");
+            }
+        }
     }
 }
 

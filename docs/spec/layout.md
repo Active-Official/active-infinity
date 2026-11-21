@@ -262,7 +262,10 @@ locator contributes fragments (`"S"`, `"hunter-"`); rewriting every occurrence
 of a one-byte fragment in prose would destroy the annotation, and a fragment
 inside `***SECRET***` could not be marked at all. The fragments are removed
 from the public string heap as locator literals -- promotion moves each
-literal part into the secret heap -- and stay hidden by every export; a
+literal part of a non-root-published interpolation into the secret heap
+(a root-published interpolation's literals stay public: the root
+publishes them, see `docs/spec/projection.md`) -- and stay hidden by
+every export; a
 consumer that wants prose-level redaction of fragments applies the
 projection rule to the decoded module (`interop::to_redacted_json` or
 `interop::provenance_json_for`).
@@ -274,11 +277,23 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   env names, media types, `Str` and `Ident` values, constraint strings,
   patch paths, enum members, and interpolation literals -- is refused at
   encode when it contains a stored fragment of at least 4 bytes, or when
-  it contains at least two distinct fragments from one interpolation.
-  `Str` values are checked exactly like `Ident` values: both are stored
-  verbatim in the public string heap. The 4-byte floor is on the check,
-  not on the secret: below-floor fragments stay secret material for
-  exports.
+  it contains at least two counted fragment matches from one interpolation,
+  each at least 2 bytes. A 1-byte fragment never counts toward a
+  combination. The chunk rule is also applied per image: when one
+  interpolation contributes at least two counted matches anywhere in the
+  collected string heap -- even split across two heap entries -- the
+  encode is refused. `Str` values are checked exactly like `Ident`
+  values: both are stored verbatim in the public string heap. The 4-byte
+  floor is on the check, not on the secret: below-floor fragments stay
+  secret material for exports.
+- Only `Interpolate` literal parts are fragment sources. A `Binary` /
+  `Unary` (or any other expression) locator operand is stored only as a
+  whole `Secret` node and is not fragment-checked, so a structural text
+  may carry the operands' joined literal at any length. That is a
+  separate documented residual (CAND-CANON03-RW1-B1: the code fix that
+  would make those operands fragment sources changes the accepted set
+  and needs its own decision); the residual below covers `Interpolate`
+  fragments only.
 - Stored metadata prose -- annotation text and constraint sources,
   provenance, and schema-field deprecation notes -- is refused at encode
   when it contains a stored fragment of any length, with no floor. The
@@ -289,13 +304,18 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   image differs from, or fails against, the stored one, so `decode`
   refuses it as not canonical. Labels are never redacted, so the floor
   holds the fixed point for structural text.
-- Residual, stated explicitly: a structural text may still contain a
-  single below-floor fragment (at most 3 bytes) from one interpolation.
-  Only fragments the image actually stores veto the encode: a fragment
-  whose source interpolation is dropped by canonical numbering cannot
-  refuse it. The veto is encoder-only: `decode` cannot reject a
-  hand-crafted image whose label or `Str` carries a fragment, because
-  promotion erases the interpolation.
+- Residual, stated explicitly, per interpolation and per text: a
+  structural text may still contain a single below-floor fragment from
+  one interpolation -- one fragment alone, below the 4-byte floor, is
+  not a copy of secret material in any meaningful sense, and refusing
+  it would reintroduce the R2-INF-CANON-03 (b) over-broadness. A text
+  holding only 1-byte parts still encodes, since a 1-byte fragment
+  never counts toward a combination. Only fragments the image actually
+  stores veto the encode: a fragment whose source interpolation is
+  dropped by canonical numbering cannot refuse it. The veto is
+  encoder-only: `decode` cannot reject a hand-crafted image whose label
+  or `Str` carries a fragment, because promotion erases the
+  interpolation.
 
 ### 3.1a Reachability
 
@@ -641,7 +661,27 @@ canonical image reproduces it byte for byte:
    sorted and deduplicated. Secrets are ordered by node order and not
    deduplicated; node order itself is canonical, but the framed tie-break
    in step 3 can order tied subjects by `blake3(secret)` (see step 3).
-5. **Refuse a whole secret stored as a label.** After the string heap is
+5. **Refuse a stored fragment.** Structural text (every string the
+   image stores verbatim and never redacts -- see §3.1) is refused at
+   encode with `infinity/encode` (R2-INF-CANON-03) when it contains a
+   stored fragment of at least 4 bytes, or at least two counted
+   fragment matches from one interpolation, each at least 2 bytes; a
+   1-byte fragment never counts toward a combination. The chunk rule is
+   applied per text and per image: when one interpolation contributes
+   at least two counted matches anywhere in the collected string heap
+   -- even split across two heap entries -- the encode is refused.
+   Stored metadata prose (annotation text and constraint sources,
+   provenance, schema-field deprecation notes) is refused when it
+   contains a stored fragment of any length, with no floor, because a
+   fragment in prose breaks the canonical fixed point on re-encode
+   (see §3.1). Only fragments the image actually stores veto the
+   encode: a fragment whose source interpolation is dropped by
+   canonical numbering cannot refuse it. Only `Interpolate` literal
+   parts are fragment sources; a `Binary` / `Unary` locator operand is
+   stored only as a whole `Secret` node and is not fragment-checked
+   (see §3.1, CAND-CANON03-RW1-B1). Because the refusal runs inside
+   `prepare()`, it is part of the canonicality proof.
+6. **Refuse a whole secret stored as a label.** After the string heap is
    collected, every heap entry is checked against the secrets the image
    actually stores (the `Secret` nodes in the canonical node set): an entry
    equal to a whole stored secret refuses the encode with
@@ -652,10 +692,10 @@ canonical image reproduces it byte for byte:
    part of the canonicality proof: a 1.2 image whose heap holds such an
    entry is non-canonical (see §1.2, sixth no-migration class) and is
    recovered with `redact_image`, not re-encoded.
-6. **Derive edges.** For every node, each child contributes `(child, node)`.
+7. **Derive edges.** For every node, each child contributes `(child, node)`.
    The resulting table is sorted and deduplicated. It must equal the stored
    edge table exactly (`infinity/edge`).
-7. **Lay out.** Sections in §2 order, zero padding, then hash.
+8. **Lay out.** Sections in §2 order, zero padding, then hash.
 
 Consequences, all tested:
 

@@ -240,6 +240,25 @@ durable evidence, and the CI run is the remote oracle.
   `control_label_containing_a_secret_as_a_substring_encodes` in
   `tests/r2_inf_canon_02_tests.rs`; the normative statement is `layout.md`
   §3.1.
+- **A single below-floor fragment per interpolation may appear in structural
+  text.** The R2-INF-CANON-03 fragment veto (see `layout.md` §3.1) refuses a
+  stored fragment of at least 4 bytes, or at least two counted matches from
+  one interpolation, but one below-floor fragment alone -- and any number of
+  1-byte parts, which never count toward a combination -- still lands in the
+  public string heap, readable by a `strings` scan of the image. Pinned by
+  `single_chunk_fragment_still_encodes` and
+  `str_value_with_ubiquitous_short_parts_still_encodes` in
+  `tests/r2_inf_canon_03_tests.rs`.
+- **A `Binary`/`Unary` locator join leaks its joined literal.**
+  (CAND-CANON03-RW1-B1.) Only `Interpolate` literal parts are fragment
+  sources: a `Binary`/`Unary` locator operand is stored only as a whole
+  `Secret` node and is never fragment-checked, so a structural text may
+  carry the operands' joined literal at any length -- an unbounded leak,
+  not the single below-floor fragment of the residual above. Pinned as a
+  documented residual by `binary_locator_join_is_a_documented_residual` in
+  `tests/r2_inf_canon_03_tests.rs`; the code fix that would make those
+  operands fragment sources changes the accepted set and needs its own
+  decision. The normative statement is `layout.md` §3.1.
 
 ### Sustained-assurance window (H9.5)
 

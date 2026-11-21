@@ -574,10 +574,13 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // so `decode` refuses the re-encoded image as not canonical; the
     // floor's scope is therefore labels and structural text only. Third,
     // the floor is chunk-proof: a structural text holding at least two
-    // distinct fragments from one interpolation refuses even below the
-    // floor (see `contains_chunked_fragments`) -- the join reassembles
-    // secret material. A single below-floor fragment per interpolation
-    // is the documented residual (see `contains_fragment`).
+    // counted fragment matches from one interpolation refuses even below
+    // the floor (see `contains_chunked_fragments`) -- the join
+    // reassembles secret material. A single below-floor fragment per
+    // interpolation is the documented residual (see `contains_fragment`).
+    // The chunk rule is also aggregated per interpolation over the
+    // collected string heap (rework 2, F3): two heap entries each
+    // holding one part refuse, because the image holds the join.
     // The fragment check runs after the metadata redaction below, on the text
     // that is actually stored: inserting the marker can create a fragment at a
     // boundary, and a fragment inside the marker would otherwise slip through.
@@ -824,6 +827,14 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     }
     strings.sort();
     strings.dedup();
+    // R2-INF-CANON-03 rework 2, F3: the per-text chunk rule is bypassed
+    // by splitting the join across two heap entries, so aggregate per
+    // interpolation over the collected heap -- the exact strings the
+    // image stores. Runs here, after the heap is complete (including
+    // provenance), and only when fragments exist.
+    if !fragments.is_empty() {
+        reject_chunked_fragments_across_heap(&strings, &fragments)?;
+    }
     // R2-INF-CANON-02: a whole secret used as a structural label would land
     // verbatim in the public string heap. The heap is collected above from
     // every surface `Inode::strings` interns (field names, binding names,
@@ -1519,8 +1530,8 @@ fn storage_secret_texts(nodes: &[Inode]) -> Vec<String> {
 const MIN_FRAGMENT_LEN: usize = 4;
 
 /// Whether `text` contains any promoted locator fragment of at least
-/// [`MIN_FRAGMENT_LEN`] bytes, or at least two distinct fragments from
-/// one interpolation (the chunk-proof rule -- see
+/// [`MIN_FRAGMENT_LEN`] bytes, or at least two counted fragment matches
+/// from one interpolation (the chunk-proof rule -- see
 /// [`contains_chunked_fragments`]).
 ///
 /// Used for structural text (labels, bindings, identifiers, constraint
@@ -1529,17 +1540,29 @@ const MIN_FRAGMENT_LEN: usize = 4;
 /// image on re-encode. (An exact match against a stored secret is still
 /// refused, by the whole-secret heap check, on the first encode.)
 ///
-/// Residual, stated explicitly: a structural text may still contain a
+/// Residual, stated explicitly, PER INTERPOLATION and PER TEXT (see
+/// also `reject_chunked_fragments_across_heap` for the per-image
+/// aggregation, rework 2, F3): a structural text may still contain a
 /// single below-floor fragment (at most [`MIN_FRAGMENT_LEN`] - 1 bytes)
 /// from one interpolation -- one fragment alone is not a copy of secret
 /// material in any meaningful sense, and refusing it reintroduces the
 /// R2-INF-CANON-03 (b) over-broadness (an ordinary label such as
-/// `"data"` contains `"a"`). Two distinct fragments from the same
+/// `"data"` contains `"a"`). Two counted matches from the same
 /// interpolation refuse even below the floor, because their join
-/// reassembles secret material. Fragments from different interpolations
+/// reassembles secret material -- except that a 1-byte fragment never
+/// counts toward a combination (rework 2, F2), so a text holding only
+/// 1-byte parts still encodes. Fragments from different interpolations
 /// do not combine: each interpolation contributes at most one
 /// below-floor fragment to the residual. The fragments carry their
 /// source interpolation id for exactly this check (see `prepare`).
+///
+/// Fragment sources are `Interpolate` literal parts ONLY. A `Binary` /
+/// `Unary` (or any other expression) locator operand is promoted to a
+/// whole `Secret` node and is NOT a fragment source (see
+/// `promote_secret_locators`), so a structural text may carry the
+/// operands' joined literal at any length -- a separate documented
+/// residual (CAND-CANON03-RW1-B1), not the single-fragment residual
+/// above.
 fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
     if fragments
         .iter()
@@ -1550,42 +1573,134 @@ fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
     contains_chunked_fragments(text, fragments)
 }
 
-/// Whether `text` contains at least two *distinct* fragments from one
-/// interpolation (R2-INF-CANON-03 rework 1, H3 -- the chunk-proof rule).
+/// Whether `text` contains at least two *counted* fragment matches from
+/// one interpolation (R2-INF-CANON-03 rework 1, H3 -- the chunk-proof
+/// rule; rework 2, F2/F4).
 ///
 /// The 4-byte floor is applied per fragment, so splitting one secret
 /// literal into short parts (`secret("hun"+"ter"+"2"+...)`) defeats the
 /// single-fragment check while the joined literal still lands in the
-/// image. A structural text holding two or more distinct parts of one
-/// interpolation holds the join, so it refuses. Distinctness is by
-/// fragment text: two identical parts (`secret("ab"+"ab")`) are one
-/// fragment, and a text holding only that one still encodes. Empty
-/// fragments never count (every text contains `""`). Containment is
-/// substring, not adjacency: the parts need not sit next to each other
-/// in the text. Fragments from different interpolations never combine
-/// here -- that is the documented residual, not a missed case.
+/// image. A structural text holding two or more counted matches from one
+/// interpolation holds the join, so it refuses. Counting is by
+/// OCCURRENCES, not distinct texts (rework 2, F4): a repeated part
+/// (`secret("ab"+x+"ab")`) counts once per occurrence, capped at how
+/// many times that text occurs among the interpolation's parts, so
+/// `"abab"` refuses while `"xabx"` (one occurrence) still encodes.
+/// Fragments shorter than 2 bytes NEVER count toward a combination
+/// (rework 2, F2): a 1-byte match is meaningless -- the floor's own
+/// rationale -- and counting one would reintroduce the R2-INF-CANON-03
+/// (b) over-broadness (`secret("sk-"+key+"-"+tenant)` plus
+/// `Str("risk-assessment")` refused on `"sk-"` plus `"-"`). A lone
+/// 1-byte part therefore stays in the documented residual: only a
+/// below-floor fragment of at least 2 bytes can combine, and a single
+/// such fragment still encodes. Empty fragments never count (every text
+/// contains `""`). Containment is substring, not adjacency: the parts
+/// need not sit next to each other in the text. Fragments from different
+/// interpolations never combine here -- that is the documented residual,
+/// not a missed case.
+///
+/// Cost: grouping the fragment list scans the (small) per-source list
+/// once per fragment, and each distinct fragment text is matched
+/// against `text` once, so the per-text pass is O(F * S + D * |text|)
+/// for F fragments, S distinct sources and D distinct fragment texts --
+/// NOT linear in the fragment list, whatever the rework-1 comment
+/// claimed (`seen.iter_mut().find` alone is linear in the number of
+/// distinct sources contained). The fragment list is small (one entry
+/// per promoted literal part), so this stays cheap in practice.
 fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> bool {
-    // One entry per interpolation seen so far, holding the distinct
-    // fragment texts from it that `text` contains. Returning at two
-    // keeps this linear in the (small) fragment list.
+    // One entry per interpolation seen so far, holding its fragment
+    // texts (duplicates kept: a repeated part must be counted twice).
+    // Only fragments of at least 2 bytes can combine (rework 2, F2).
     let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
     for (source, fragment) in fragments {
-        if fragment.is_empty() || !text.contains(fragment.as_str()) {
+        if fragment.len() < 2 || !text.contains(fragment.as_str()) {
             continue;
         }
         match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
-            Some((_, texts)) => {
-                if !texts.contains(&fragment.as_str()) {
-                    texts.push(fragment.as_str());
-                }
-                if texts.len() >= 2 {
-                    return true;
-                }
-            }
+            Some((_, texts)) => texts.push(fragment.as_str()),
             None => seen.push((*source, vec![fragment.as_str()])),
         }
     }
+    // Per interpolation, count occurrences per distinct fragment text,
+    // capped at that text's multiplicity among the interpolation's
+    // parts (rework 2, F4): one part cannot count twice from one
+    // occurrence, and a repeated part counts once per occurrence.
+    for (_, texts) in &seen {
+        let mut counted = 0usize;
+        let mut distinct: Vec<&str> = Vec::new();
+        for text_part in texts {
+            if !distinct.contains(text_part) {
+                distinct.push(text_part);
+            }
+        }
+        for part in distinct {
+            let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
+            let occurrences = text.match_indices(part).count();
+            counted += occurrences.min(multiplicity);
+            if counted >= 2 {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Refuse when one interpolation contributes at least two counted
+/// fragment matches ANYWHERE in the collected string heap, even split
+/// across heap entries (R2-INF-CANON-03 rework 2, F3).
+///
+/// The per-text rule (`contains_fragment`) is bypassed by splitting the
+/// join across two labels (`secret("hun"+x+"ter")` with `"xhunx"` and
+/// `"xterx"`): each text holds one part, but the public heap holds both.
+/// The heap is the exact set of strings the image stores, so counting
+/// across it is the image-level rule the threat needs. Counting is the
+/// same occurrence counting as `contains_chunked_fragments`, with the
+/// same bounds: fragments shorter than 2 bytes never count (F2), and a
+/// repeated part counts once per occurrence, capped at its multiplicity
+/// among the interpolation's parts (F4). A fragment occurring in many
+/// heap entries cannot count twice from one part: the multiplicity cap
+/// bounds each distinct text's contribution. Stored metadata prose is
+/// already refused at any length by `reject_fragments_in_annotations` /
+/// `reject_fragments_in_provenance` before this runs, so including the
+/// prose heap entries here adds no new refusal there.
+fn reject_chunked_fragments_across_heap(
+    strings: &[String],
+    fragments: &[(NodeId, String)],
+) -> Result<()> {
+    // Group fragments by source interpolation (duplicates kept: a
+    // repeated part must be counted twice). Only fragments of at least
+    // 2 bytes can combine (rework 2, F2).
+    let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
+    for (source, fragment) in fragments {
+        if fragment.len() < 2 {
+            continue;
+        }
+        match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
+            Some((_, texts)) => texts.push(fragment.as_str()),
+            None => seen.push((*source, vec![fragment.as_str()])),
+        }
+    }
+    for (_, texts) in &seen {
+        let mut counted = 0usize;
+        let mut distinct: Vec<&str> = Vec::new();
+        for text_part in texts {
+            if !distinct.contains(text_part) {
+                distinct.push(text_part);
+            }
+        }
+        for part in distinct {
+            let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
+            let occurrences: usize = strings
+                .iter()
+                .map(|heap| heap.match_indices(part).count())
+                .sum();
+            counted += occurrences.min(multiplicity);
+            if counted >= 2 {
+                return Err(Error::Encode("a secret fragment occurs in stored text"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `text` contains any promoted locator fragment, of any length.
@@ -1782,7 +1897,31 @@ fn reject_fragments_in_labels(
                 InterpPart::Literal(text) => contains_fragment(text, fragments),
                 InterpPart::Expr(_) => false,
             }),
-            _ => false,
+            // R2-INF-CANON-03 rework 2, F6: NO catch-all here. Every
+            // stringless variant is listed explicitly, so adding an
+            // `Inode` variant that owns a string fails to compile until
+            // its arm is added -- the catch-all `_ => false` is how the
+            // H1 `Str` arm was missed (a variant interned by
+            // `Inode::strings` would silently escape the veto). The list
+            // must match `Inode::strings` (src/ir.rs): the variants
+            // that own no string there are exactly these, plus
+            // `Quantity` (its unit name is checked by the Named arm
+            // above; any other unit carries no string).
+            Inode::Null
+            | Inode::Bool(_)
+            | Inode::Int(_)
+            | Inode::Float(_)
+            | Inode::DurationMs(_)
+            | Inode::Quantity { .. }
+            | Inode::Array { .. }
+            | Inode::Secret(_)
+            | Inode::SecretRef { .. }
+            | Inode::Ref(_)
+            | Inode::Unary { .. }
+            | Inode::Binary { .. }
+            | Inode::SchemaArray { .. }
+            | Inode::Semantic { .. }
+            | Inode::ContentAddressed { .. } => false,
         };
     }
     // A constraint expression subtree is metadata: its strings are stored too.
@@ -1922,6 +2061,15 @@ fn promote_secret_locators(
         if !locator_material[index] || public_from_root[index] {
             continue;
         }
+        // R2-INF-CANON-03 rework 2, F1 (CAND-CANON03-RW1-B1): fragment
+        // rewrites are built ONLY for `Inode::Interpolate` -- a `Binary`
+        // / `Unary` (or any other expression) locator operand is promoted
+        // to a whole `Secret` node above and is NOT a fragment source, so
+        // its text is never fragment-checked and a structural text may
+        // carry the operands' joined literal at any length. The code fix
+        // (make those operands fragment sources) changes the accepted
+        // set and is filed as CAND-CANON03-RW1-B1, not implemented here;
+        // this marker is the in-tree record of that deliberate gap.
         if let Inode::Interpolate { parts } = node {
             let literals: Vec<(usize, String)> = parts
                 .iter()

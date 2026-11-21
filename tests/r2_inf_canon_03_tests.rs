@@ -77,6 +77,22 @@
 //! fragment-checked. The 3-byte test now asserts the fixed point
 //! (`encode(decode(image)) == image`), not just `Ok`.
 //!
+//! REWORK 2 (round-2 formal review: 2 HIGH + 4 MEDIUM + 2 LOW, NOT
+//! CLEAN): the review found the chunk rule reintroducing the (b)
+//! over-broadness (a 1-byte part counted toward a combination), the
+//! rule bypassable by splitting the join across two labels, repeated
+//! identical parts never counted twice, the spec's "at most 3 bytes"
+//! residual false (a Binary join leaks an unbounded joined literal),
+//! the section-6 procedure omitting the veto, and the catch-all
+//! `_ => false` still standing in the fragment scan. This file now
+//! also pins: the 1-byte-part exclusion (a `Str` holding one >=2-byte
+//! part plus a 1-byte part still encodes, on the plain and the
+//! `drop_unreachable` streaming path), the per-image aggregation (two
+//! labels each holding one part refuse), the repeated-part occurrence
+//! count ("abab" refuses, "xabx" still encodes), and the Binary-only
+//! join as a DOCUMENTED residual (it still encodes -- the code fix is
+//! CAND-CANON03-RW1-B1, not this round).
+//!
 //! Scope note (deliberate): the p4a shape reaches the fragment check
 //! only on the `drop_unreachable` path. Default `encode()` refuses the
 //! module first at the INF-04 gate (`check_reachable` in
@@ -91,8 +107,9 @@
 //! `unreachable_node_still_refused_by_default_encode`.
 
 use active_infinity::{
-    decode, encode, encode_with, interop, AnnotationKind, Constraint, EncodeOpts, InfinityModule,
-    Inode, InterpPart, NodeId, PatchOp, Provenance, SchemaFieldSpec, TypeSpec, UnitTag,
+    decode, encode, encode_with, interop, AnnotationKind, BinOp, Constraint, EncodeOpts,
+    InfinityModule, Inode, InterpPart, NodeId, PatchOp, Provenance, SchemaFieldSpec, TypeSpec,
+    UnitTag,
 };
 
 /// R2-INF-CANON-03a: a fragment from an UNREACHABLE interpolated secret
@@ -582,8 +599,10 @@ fn str_value_containing_a_fragment_is_refused() {
 /// bypassable by chunking -- splitting one secret literal into six
 /// parts, each at most 3 bytes, lets every part through the
 /// per-fragment floor while the label carries the joined literal.
-/// The chunk-proof rule refuses it: the label holds six distinct
-/// fragments from one interpolation.
+/// The chunk-proof rule refuses it: the label holds six parts from one
+/// interpolation, four of them at least 2 bytes (rework 2, F2: the
+/// 1-byte parts "2" and "x" never count toward a combination, so the
+/// refusal comes from "hun", "ter", "-pr" and "efi").
 #[test]
 fn chunked_fragments_in_a_label_are_refused() {
     let mut module = InfinityModule::new();
@@ -631,13 +650,14 @@ fn chunked_fragments_in_a_label_are_refused() {
     }
 }
 
-/// Rework 1, H3 -- the chunk rule needs TWO distinct fragments: the
-/// same six-part secret with a label holding only one part ("hunt"
+/// Rework 1, H3 -- the chunk rule needs TWO counted fragment matches:
+/// the same six-part secret with a label holding only one part ("hunt"
 /// holds "hun" and no other part) still encodes, and re-encodes to
 /// itself. This pins the documented residual: a single below-floor
 /// fragment (at most 3 bytes) from one interpolation may appear in
-/// structural text. ("xhunx" would NOT pin this -- it also holds the
-/// one-byte part "x", so it refuses under the chunk rule.)
+/// structural text. (Rework 2, F2: "xhunx" would pin this too now -- it
+/// holds "hun" plus the one-byte part "x", and a 1-byte fragment never
+/// counts toward a combination.)
 #[test]
 fn single_chunk_fragment_still_encodes() {
     let mut module = InfinityModule::new();
@@ -678,9 +698,12 @@ fn single_chunk_fragment_still_encodes() {
     );
 }
 
-/// Rework 1, H3 -- distinctness is by fragment text: two identical
-/// parts from one interpolation are ONE fragment, so a label holding
-/// only that text still encodes (and re-encodes to itself).
+/// Rework 1, H3 -- counting is by OCCURRENCES, not distinct texts
+/// (rework 2, F4): two identical parts from one interpolation count
+/// once per occurrence, capped at the part's multiplicity, so a label
+/// holding only one occurrence of that text ("xabx") still encodes
+/// (and re-encodes to itself). Two occurrences ("abab") refuse -- see
+/// `repeated_identical_parts_joined_are_refused`.
 #[test]
 fn repeated_identical_fragment_does_not_count_twice() {
     let mut module = InfinityModule::new();
@@ -911,4 +934,240 @@ fn every_strings_surface_is_fragment_checked() {
             Ok(_) => panic!("case {name}: the fragment-carrying surface must veto the encode"),
         }
     }
+}
+
+/// Rework 2, F2 (review-2 probe, verbatim shape): the chunk rule
+/// reintroduced the R2-INF-CANON-03 (b) over-broadness -- it counted a
+/// 1-byte part toward a combination, so `secret("sk-" + key + "-" +
+/// tenant)` plus a legal `Str("risk-assessment")` (which contains
+/// "sk-" and "-") was refused, although it encoded before rework 1.
+/// A fragment shorter than 2 bytes never counts toward a combination
+/// now: the `Str` holds only one counted match ("sk-"), so it encodes,
+/// and re-encodes to itself.
+#[test]
+fn str_value_with_ubiquitous_short_parts_still_encodes() {
+    let mut module = InfinityModule::new();
+    let key = module.push(Inode::Str("key".to_string()));
+    let tenant = module.push(Inode::Str("tenant".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("sk-".to_string()),
+            InterpPart::Expr(key),
+            InterpPart::Literal("-".to_string()),
+            InterpPart::Expr(tenant),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let str_node = module.push(Inode::Str("risk-assessment".to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("note".to_string(), str_node),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    let result = encode(&module);
+    assert!(
+        result.is_ok(),
+        "F2: a Str holding one >=2-byte part plus a 1-byte part must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("F2 encode succeeded above");
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
+}
+
+/// Rework 2, F2 -- stream/delta variant: the same shape on the
+/// `drop_unreachable` encode path (the streaming/merge path, where a
+/// delta adding one user `Str` value must not block the module). The
+/// 1-byte part must not count there either.
+#[test]
+fn str_value_with_ubiquitous_short_parts_still_encodes_on_drop_unreachable() {
+    let mut module = InfinityModule::new();
+    let key = module.push(Inode::Str("key".to_string()));
+    let tenant = module.push(Inode::Str("tenant".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("sk-".to_string()),
+            InterpPart::Expr(key),
+            InterpPart::Literal("-".to_string()),
+            InterpPart::Expr(tenant),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let str_node = module.push(Inode::Str("risk-assessment".to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("note".to_string(), str_node),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    let result = encode_with(
+        &module,
+        EncodeOpts {
+            drop_unreachable: true,
+            ..EncodeOpts::default()
+        },
+    );
+    assert!(
+        result.is_ok(),
+        "F2 (streaming path): a Str holding one >=2-byte part plus a 1-byte part must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("F2 streaming encode succeeded above");
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
+}
+
+/// Rework 2, F3 (review-2 probe, verbatim shape): the chunk rule was
+/// per-text, not per-image -- splitting the join across two labels
+/// (`secret("hun"+x+"ter")` with "xhunx" and "xterx") let both parts
+/// into the public heap. The per-image aggregation over the collected
+/// string heap refuses: one interpolation contributes two counted
+/// matches anywhere in the image.
+#[test]
+fn fragments_split_across_two_labels_are_refused() {
+    let mut module = InfinityModule::new();
+    let x = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hun".to_string()),
+            InterpPart::Expr(x),
+            InterpPart::Literal("ter".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("xhunx".to_string(), one),
+            ("xterx".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F3: refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F3: refusal must be the fragment veto, got {error}"
+            );
+            println!("F3: refused with infinity/encode: {error}");
+        }
+        Ok(_) => {
+            panic!("F3: two labels each holding one part of one interpolation must veto the encode")
+        }
+    }
+}
+
+/// Rework 2, F4 (review-2 probe, verbatim shape): repeated identical
+/// parts were counted once (distinctness by text), so
+/// `secret("ab"+x+"ab")` with label "abab" encoded although it holds
+/// the joined skeleton "ab"+"ab". Occurrence counting counts two
+/// matches for the repeated part and refuses. ("xababx" refuses too:
+/// it holds the same two occurrences.)
+#[test]
+fn repeated_identical_parts_joined_are_refused() {
+    for label in ["abab", "xababx"] {
+        let mut module = InfinityModule::new();
+        let x = module.push(Inode::Str("world".to_string()));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![
+                InterpPart::Literal("ab".to_string()),
+                InterpPart::Expr(x),
+                InterpPart::Literal("ab".to_string()),
+            ],
+        });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        let one = module.push(Inode::Int(1));
+        let root = module.push(Inode::Table {
+            fields: vec![(label.to_string(), one), ("token".to_string(), secret_ref)],
+        });
+        module.set_root(Some(root));
+        match encode(&module) {
+            Err(error) => {
+                assert_eq!(
+                    error.code(),
+                    "infinity/encode",
+                    "F4 ({label}): refusal must be infinity/encode, got {error}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a secret fragment occurs in stored text"),
+                    "F4 ({label}): refusal must be the fragment veto, got {error}"
+                );
+                println!("F4 ({label}): refused with infinity/encode: {error}");
+            }
+            Ok(_) => panic!(
+                "F4 ({label}): a label holding the joined repeated parts must veto the encode"
+            ),
+        }
+    }
+}
+
+/// Rework 2, F1 -- DOCUMENTED RESIDUAL, pinned (review-2 probe,
+/// verbatim shape): a `Binary` join of two `Str` locator literals
+/// (`pw=Str("hunter2")`, `sfx=Str("-suffix")`) contributes NO fragment
+/// -- only `Interpolate` literal parts are fragment sources -- so the
+/// root field "hunter2-suffix" carries the joined literal at any
+/// length and the encode still succeeds (the raw image contains it).
+/// This is the CAND-CANON03-RW1-B1 gap, stated in the spec
+/// (`docs/spec/layout.md` section 3.1) and marked in-tree at
+/// `promote_secret_locators`. The code fix is NOT this round: do not
+/// "fix" this test by refusing the encode.
+#[test]
+fn binary_locator_join_is_a_documented_residual() {
+    let mut module = InfinityModule::new();
+    let pw = module.push(Inode::Str("hunter2".to_string()));
+    let sfx = module.push(Inode::Str("-suffix".to_string()));
+    let concat = module.push(Inode::Binary {
+        op: BinOp::Add,
+        lhs: pw,
+        rhs: sfx,
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: concat });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("hunter2-suffix".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    let result = encode(&module);
+    assert!(
+        result.is_ok(),
+        "F1 residual: the Binary-only join is a documented residual and must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("F1 residual encode succeeded above");
+    assert!(
+        image
+            .windows(b"hunter2-suffix".len())
+            .any(|window| window == b"hunter2-suffix"),
+        "F1 residual: the raw image must still carry the joined literal (that is the residual being pinned)"
+    );
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
 }

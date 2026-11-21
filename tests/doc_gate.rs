@@ -1057,6 +1057,17 @@ fn compatibility_latest_released_wire_version_matches_the_release_record() {
 /// in prose, and admits any fragment in `Str`). The justification for the
 /// prose veto must be reviewable in-tree, in the spec text itself -- not
 /// by reference to an out-of-tree probe log or fix record.
+///
+/// Rework 2, F1/F5: the round-2 review found the residual bound false
+/// ("at most 3 bytes" -- a Binary join leaks an unbounded joined
+/// literal), the rule silent on non-`Interpolate` locators, the
+/// "promotion moves each literal part" claim false for a root-published
+/// interpolation, and section 6 omitting the fragment veto while
+/// claiming the image is "produced by this exact procedure". The gate
+/// now pins the per-interpolation/per-text residual, the
+/// Interpolate-only fragment sources with the CAND-CANON03-RW1-B1
+/// reference, the 1-byte exclusion, the per-image aggregation, and
+/// that section 6 states the veto as a procedure step.
 #[test]
 fn layout_spec_states_the_fragment_veto_rule() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -1073,8 +1084,36 @@ fn layout_spec_states_the_fragment_veto_rule() {
         "layout spec section 3.1 must state the 4-byte floor on structural text"
     );
     assert!(
-        flat.contains("at least two distinct fragments from one interpolation"),
-        "layout spec section 3.1 must state the chunk-proof rule"
+        flat.contains("at least two counted fragment matches from one interpolation"),
+        "layout spec section 3.1 must state the chunk-proof rule (rework 2, F4: counting is by occurrences, not distinct texts)"
+    );
+    assert!(
+        flat.contains("a 1-byte fragment never counts toward a combination"),
+        "layout spec section 3.1 must state the rework-2 F2 bound (1-byte fragments never count toward a combination)"
+    );
+    assert!(
+        flat.contains("The chunk rule is also applied per image"),
+        "layout spec section 3.1 must state the rework-2 F3 per-image aggregation"
+    );
+    assert!(
+        flat.contains("Only `Interpolate` literal parts are fragment sources"),
+        "layout spec section 3.1 must state that only Interpolate literal parts are fragment sources (rework 2, F1)"
+    );
+    assert!(
+        flat.contains("CAND-CANON03-RW1-B1"),
+        "layout spec section 3.1 must reference the Binary/Unary code fix candidate (rework 2, F1)"
+    );
+    assert!(
+        flat.contains("per interpolation and per text"),
+        "layout spec section 3.1 must qualify the below-floor residual per interpolation and per text (rework 2, F1/F5)"
+    );
+    assert!(
+        !flat.contains("a single below-floor fragment (at most 3 bytes)"),
+        "layout spec section 3.1 must not keep the false absolute residual bound (rework 2, F1/F5: it is false per interpolation and for Binary joins)"
+    );
+    assert!(
+        flat.contains("Refuse a stored fragment"),
+        "layout spec section 6 must state the fragment veto as a step of the canonical procedure (rework 2, F5)"
     );
     assert!(
         flat.contains("`Str` values are checked exactly like `Ident` values"),
@@ -1089,8 +1128,8 @@ fn layout_spec_states_the_fragment_veto_rule() {
         "layout spec section 3.1 must state, in-tree, why the prose veto carries no floor"
     );
     assert!(
-        flat.contains("a single below-floor fragment (at most 3 bytes)"),
-        "layout spec section 3.1 must state the below-floor residual explicitly"
+        flat.contains("a single below-floor fragment from one interpolation"),
+        "layout spec section 3.1 must state the below-floor residual explicitly (per interpolation)"
     );
     assert!(
         flat.contains("The veto is encoder-only"),

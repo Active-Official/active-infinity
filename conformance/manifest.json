@@ -446,11 +446,29 @@
     },
     {
       "kind": "invalid_stream",
+      "name": "frame_checksum",
+      "path": "tests/vectors/invalid_stream/frame_checksum.ainf",
+      "options": {},
+      "expected_code": "infinity/stream-checksum",
+      "sha256": "3b11f01d793dabed09b47bed3c030dfdc690c72b47bd36220fd36d03832d94b7",
+      "size": 1012
+    },
+    {
+      "kind": "invalid_stream",
       "name": "hash",
       "path": "tests/vectors/invalid_stream/hash.ainf",
       "options": {},
       "expected_code": "infinity/stream-hash",
       "sha256": "85de5ac05b61bb1b98b1908c8030b28c812177d8878bb9b09d00bd23980ca6c3",
+      "size": 1012
+    },
+    {
+      "kind": "invalid_stream",
+      "name": "end_size",
+      "path": "tests/vectors/invalid_stream/end_size.ainf",
+      "options": {},
+      "expected_code": "infinity/stream-hash",
+      "sha256": "348048a0d6c796ebe2bd129c84537b03820715e6701655035a69a2a2fee12427",
       "size": 1012
     },
     {

@@ -8,5 +8,6 @@ sequence infinity/stream-sequence
 state infinity/stream-state
 frame_checksum infinity/stream-checksum
 hash infinity/stream-hash
+end_size infinity/stream-hash
 delta infinity/stream-delta
 unterminated infinity/stream-unterminated

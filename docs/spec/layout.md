@@ -911,7 +911,7 @@ messages. Every code below is part of the contract.
 | `infinity/stream-payload` | a complete stream frame's payload contradicts its kind |
 | `infinity/stream-sequence` | frame out of order |
 | `infinity/stream-state` | frame illegal in the current stream state |
-| `infinity/stream-hash` | the reassembled-module hash at `End` disagrees |
+| `infinity/stream-hash` | the reassembled module's hash, or the `End` size it covers, disagrees (one code on purpose: a distinct size fault would be a one-bit size oracle) |
 | `infinity/stream-checksum` | a stream frame's payload checksum disagrees (framing fault; retry the frame) |
 | `infinity/stream-delta` | delta cannot be applied |
 | `infinity/stream-unterminated` | stream ended without an end frame |

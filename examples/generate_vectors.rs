@@ -762,6 +762,22 @@ fn main() {
         serialize_frames(&bad_hash_frames),
     ));
 
+    // The end frame's declared size disagrees with the reassembled image.
+    // The twin of the `hash` vector above: the size is checked BEFORE the
+    // hash (`src/stream.rs`), under the same `infinity/stream-hash` code --
+    // a distinct size fault would be a one-bit oracle over the receiver's
+    // exact image size (`docs/spec/streaming.md`). The `End` payload is
+    // 32 digest bytes then the size as a little-endian u64, so byte 32 is
+    // the size low byte; flipping it changes the declared size.
+    let mut bad_size_frames = frames.clone();
+    let last = bad_size_frames.len() - 1;
+    bad_size_frames[last].payload[32] ^= 0xff;
+    stream_vectors.push((
+        "end_size",
+        "infinity/stream-hash",
+        serialize_frames(&bad_size_frames),
+    ));
+
     // A delta frame after a completed generation whose payload has trailing
     // bytes after a zero operation count.
     let mut delta_frames = frames.clone();

@@ -611,6 +611,32 @@ fn the_streaming_spec_names_the_frame_checksum_code() {
     );
 }
 
+/// The section-9 `infinity/stream-hash` row must cover the `End` size mismatch.
+///
+/// R2-INF-CF-01 rework 1 (F3): the row said only "the reassembled-module
+/// hash at `End` disagrees", but the decoder returns `StreamHashMismatch`
+/// when `image.len() != End.size` too, before the hash runs -- under the
+/// same code on purpose, because a distinct size fault would be a one-bit
+/// oracle over the receiver's exact image size. A reimplementer reading
+/// section 9 alone must not add a distinct size code.
+#[test]
+fn the_error_table_row_for_stream_hash_covers_the_end_size() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let row = spec
+        .lines()
+        .find(|line| line.starts_with("| `infinity/stream-hash`"))
+        .expect("the spec must keep its infinity/stream-hash row");
+    let flat = row.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("or the `End` size it covers, disagrees"),
+        "the stream-hash row must say the End size it covers also disagrees: {row}"
+    );
+    assert!(
+        flat.contains("a distinct size fault would be a one-bit size oracle"),
+        "the stream-hash row must say why the size shares the code: {row}"
+    );
+}
+
 /// The supported-versions table names the line this crate ships.
 ///
 /// A policy page that lists an old major tells reporters the current release

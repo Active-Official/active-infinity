@@ -19,7 +19,7 @@
 //! repository. Stream vectors run through the shipped `StreamDecoder`, so the
 //! frame layer is covered with the same discipline as whole images.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,8 @@ use active_infinity::{
     decode, decode_with, encode, validate_canonical, validate_with, DecodeOpts, InfinityView,
     Limits, StreamDecoder,
 };
+
+use sha2::Digest;
 
 /// Failure classes that no input image can trigger, with the reason.
 ///
@@ -343,11 +345,11 @@ fn invalid_vectors_are_rejected_with_their_declared_code() {
 #[test]
 fn stream_vectors_are_rejected_with_their_declared_code() {
     let entries = parse_index("invalid_stream");
-    // INF-POLY-03: pin the exact count -- the manifest lists 11
+    // INF-POLY-03: pin the exact count -- the manifest lists 12
     // invalid_stream vectors. A slack `>=` let a dropped vector pass silently.
     assert_eq!(
         entries.len(),
-        11,
+        12,
         "the stream set must cover every frame-layer class"
     );
     for entry in entries {
@@ -366,6 +368,81 @@ fn stream_vectors_are_rejected_with_their_declared_code() {
             error.code(),
             entry.expected,
             "{name}: unexpected failure class ({error:?})"
+        );
+    }
+}
+
+/// The published conformance manifest must list exactly the stream vectors
+/// the index lists, with the same expected code, hash and size.
+///
+/// R2-INF-CF-01 rework 1 (F1): the first fix added the `frame_checksum`
+/// vector to the index but not to `conformance/manifest.json`, and nothing
+/// tied the two together -- a regression remapping the corrupt-frame class
+/// still passed `conformance run` and the shell lane, because the case was
+/// absent from the manifest the release gate runs. The manifest is the
+/// shared oracle for the polyglot lanes, so it must agree with the index
+/// case for case, including the file hash and size the manifest pins.
+#[test]
+fn the_manifest_and_the_stream_index_agree() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
+    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+    let cases = manifest["cases"]
+        .as_array()
+        .expect("the manifest must have a cases array");
+    let mut by_name: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+    for case in cases {
+        if case["kind"].as_str() != Some("invalid_stream") {
+            continue;
+        }
+        let name = case["name"]
+            .as_str()
+            .expect("manifest case name")
+            .to_string();
+        let expected = case["expected_code"]
+            .as_str()
+            .expect("manifest expected_code")
+            .to_string();
+        let sha256 = case["sha256"]
+            .as_str()
+            .expect("manifest sha256")
+            .to_string();
+        let size = case["size"].as_u64().expect("manifest size");
+        assert!(
+            by_name
+                .insert(name.clone(), (expected, sha256, size))
+                .is_none(),
+            "the manifest lists {name} twice"
+        );
+    }
+    let entries = parse_index("invalid_stream");
+    let indexed: BTreeSet<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    let manifested: BTreeSet<String> = by_name.keys().cloned().collect();
+    assert_eq!(
+        manifested, indexed,
+        "the manifest and the index disagree on invalid_stream cases"
+    );
+    for entry in &entries {
+        let (expected, sha256, size) = &by_name[&entry.name];
+        assert_eq!(
+            expected, &entry.expected,
+            "{}: the manifest expected_code disagrees with the index",
+            entry.name
+        );
+        let bytes = read_vector("invalid_stream", &entry.name);
+        assert_eq!(
+            *size,
+            bytes.len() as u64,
+            "{}: the manifest size disagrees with the checked-in vector",
+            entry.name
+        );
+        let digest = sha2::Sha256::digest(&bytes);
+        let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            sha256, &actual,
+            "{}: the manifest sha256 disagrees with the checked-in vector",
+            entry.name
         );
     }
 }

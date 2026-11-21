@@ -50,6 +50,22 @@
   to the descriptor and moving the golden is a follow-up (rework 12
   finding F3, MEDIUM), not part of this change.
 
+- **The incoming-annotation-reference digest is now framed with u64
+  lengths on every target (CAND-CANON01-RW12-F1-R1, HIGH).** The
+  digest length-prefixed each pair's source and key with
+  `usize::to_le_bytes()`: 4 bytes on i686/wasm32, 8 on x86_64, so two
+  tied subjects could sort differently across targets and one logical
+  module had two canonical addresses (and two content hashes), against
+  `docs/spec/layout.md` section 1.3 ("stable across ... machines"). The
+  lengths are now `(len as u64).to_le_bytes()`, matching the
+  signature-parts framing, so the digest is identical on 32-bit and
+  64-bit builds. Byte-identical on 64-bit: every image a 64-bit
+  encoder produced keeps its bytes and hash, and no dialect bump ships
+  with this change. A 32-bit encoder's images of tied modules with
+  incoming annotation references re-encode to the 64-bit bytes:
+  migrate by decoding leniently and re-encoding, as for the dialect-2
+  re-addressing above.
+
 - **A named unit that spells a built-in name is refused (INF-UNIT-03 §4.7).**
   `Named("seconds")` and the built-in `Seconds` share a `name()` spelling,
   so a stored name could be read as the built-in. The wire validator now

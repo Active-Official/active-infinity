@@ -5332,6 +5332,16 @@ fn incoming_annotation_reference_digest(
         // Length-prefixed framing, the same convention as the signature
         // parts: an unframed join would let two different (source, key)
         // pairs collide (pass 2, #2).
+        // The lengths are framed as u64, never `usize`: a `usize`
+        // prefix is 4 bytes on i686/wasm32 and 8 on x86_64, so tied
+        // subjects would sort differently across targets and one
+        // module would get two canonical addresses
+        // (CAND-CANON01-RW12-F1-R1, HIGH; layout.md section 1.3
+        // requires the hash to be stable across machines). The u64
+        // form matches the signature-parts framing in
+        // `AnnotationDigestFrame::new` and is byte-identical to the
+        // old form on 64-bit; it only aligns 32-bit to the
+        // normative width.
         // Rework 12 finding F4 (MEDIUM), as moved by CAND-CANON01-
         // RW12-F1 (CRITICAL): the charge used to sit here, before
         // hashing each pair -- but the vector was already fully
@@ -5340,9 +5350,9 @@ fn incoming_annotation_reference_digest(
         // before each pair is pushed, so a pair is hashed only if it
         // was already charged; the hashed bytes stay within the budget
         // plus one pair.
-        hasher.update(&source.len().to_le_bytes());
+        hasher.update(&(source.len() as u64).to_le_bytes());
         hasher.update(source.as_bytes());
-        hasher.update(&key.len().to_le_bytes());
+        hasher.update(&(key.len() as u64).to_le_bytes());
         hasher.update(key.as_bytes());
         #[cfg(test)]
         note_incoming_digest_hashed_bytes(
@@ -6511,9 +6521,9 @@ mod framed_secret_digest_memo_tests {
             "setup: the referrer's framed key must be a ~900 KiB exact render, got {key_len}"
         );
         assert!(
-            10_000 * one_pair > MAX_KEY_WORK_BYTES,
+            10_000u64 * one_pair as u64 > MAX_KEY_WORK_BYTES as u64,
             "setup: the single digest ({} bytes) must exceed the 80 MiB budget",
-            10_000 * one_pair
+            10_000u64 * one_pair as u64
         );
         // Phase 1 -- `canonical_order`: the ordering pass itself.
         reset_incoming_digest_built_bytes();
@@ -6688,6 +6698,106 @@ mod framed_secret_digest_memo_tests {
     /// `incoming_annotation_reference_digest` must charge the pass work
     /// budget BEFORE materialising each pair. The F4 charge used to sit
     /// only in the hashing loop, after `refs.sort()`, so the full vector
+    /// CAND-CANON01-RW12-F1-R1 (HIGH): the incoming digest framing is
+    /// platform-width independent. The digest length-prefixed each
+    /// pair's source and key with `usize::to_le_bytes()` -- 4 bytes on
+    /// i686/wasm32, 8 on x86_64 -- so two tied subjects could sort
+    /// differently across targets, changing the node remap and giving
+    /// one logical module two canonical addresses (and two content
+    /// hashes), against layout.md section 1.3 ("stable across ...
+    /// machines"). The lengths are now framed as u64, matching the
+    /// signature-parts framing. This test pins the digest BYTES of a
+    /// fixed input: the asymmetric-referrer shape from
+    /// `incoming_annotation_reference_digest_distinguishes_asymmetric_referrers`
+    /// (two Int(7)+Intent("E") tied subjects; Array `a` constrains
+    /// `first` with source "p"; Array `b` constrains `second` with
+    /// "q" and `first` with "r"). The golden hex below was measured on
+    /// a 64-bit build, where the u64 framing is byte-identical to the
+    /// old `usize` framing -- so the value is the normative digest,
+    /// and a 32-bit build with the old framing fails this test (its
+    /// digest is `b4d545bfe8216edcbe5328bdf61fe578e91ee2fb1dd1f64f6d3b963f14f1ec0a`,
+    /// measured by the round-2 probe before the fix). A same-target
+    /// comparison alone cannot catch this (it passes on either width);
+    /// only the fixed hex does.
+    #[test]
+    fn incoming_digest_framing_is_width_independent_golden() {
+        let mut module = InfinityModule::new();
+        let root = module.push(Inode::Int(0));
+        module.set_root(Some(root));
+        let first = module.push(Inode::Int(7));
+        module.annotate(first, AnnotationKind::Intent("E".to_string()));
+        let second = module.push(Inode::Int(7));
+        module.annotate(second, AnnotationKind::Intent("E".to_string()));
+        let a = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: "p".to_string(),
+                expr: first,
+            },
+        );
+        let b = module.push(Inode::Array {
+            elements: vec![root],
+        });
+        module.annotate(
+            b,
+            AnnotationKind::Constraint {
+                source: "q".to_string(),
+                expr: second,
+            },
+        );
+        module.annotate(
+            b,
+            AnnotationKind::Constraint {
+                source: "r".to_string(),
+                expr: first,
+            },
+        );
+        fn digest_for(module: &InfinityModule, source: &str) -> [u8; 32] {
+            let mut annotation_index: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotation in module.annotations() {
+                annotation_index
+                    .entry(annotation.node)
+                    .or_default()
+                    .push(annotation);
+            }
+            let mut incoming: std::collections::HashMap<NodeId, Vec<&Annotation>> =
+                std::collections::HashMap::new();
+            for annotations in annotation_index.values() {
+                for annotation in annotations {
+                    if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                        incoming.entry(*expr).or_default().push(annotation);
+                    }
+                }
+            }
+            let mut work = KeyWork::new();
+            let target = module
+                .annotations()
+                .iter()
+                .find_map(|annotation| match &annotation.kind {
+                    AnnotationKind::Constraint { source: s, expr } if s == source => Some(*expr),
+                    _ => None,
+                })
+                .expect("the source must point at a node");
+            incoming_annotation_reference_digest(&incoming, module.nodes(), target, &mut work)
+                .expect("the digest must compute")
+        }
+        let digest_p = digest_for(&module, "p");
+        let digest_q = digest_for(&module, "q");
+        assert_eq!(
+            crate::ir::hash_hex(&digest_p),
+            "c791faaf99f1344750c4bac26dc8c048b98fd9264e7fa342d84d09bfc84fcfed",
+            "CAND-CANON01-RW12-F1-R1: the incoming digest of the fixed asymmetric-referrer shape must be the normative u64-framed digest"
+        );
+        assert_ne!(
+            digest_p, digest_q,
+            "CAND-CANON01-RW12-F1-R1 setup: the two asymmetrically-referenced subjects must have different incoming digests"
+        );
+    }
+
     /// -- one framed-key clone per pair -- was built before any charge
     /// fired. Shape: the same ~900 KiB referrer as
     /// `incoming_digest_charges_work_before_hashing`, with 100

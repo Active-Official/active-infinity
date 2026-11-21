@@ -729,6 +729,22 @@ jobs:
         working-directory: cli/active-infinity-cli
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  conformance-manifest:
+    # R2-INF-CF-03: the shipped conformance/manifest.json is the shared
+    # oracle for the polyglot lanes, but no CI job executed the one runner
+    # that enforces its sha256/size/expected-code pins (`conformance run`).
+    # The Rust suite pins manifest<->index agreement (the CF-01 bijection
+    # gate in tests/conformance_tests.rs, run by the `gates` job); this job
+    # pins the runner's verdict on the shipped manifest itself. It fails
+    # on any failing case, because `conformance run` exits non-zero unless
+    # every case passes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Conformance run on the shipped manifest
+        run: cargo run --locked --manifest-path cli/active-infinity-cli/Cargo.toml -- conformance run --manifest conformance/manifest.json
+
   polyglot-matrix:    # The C-8 release gate. Every language job must pass; one red language job
     # fails this aggregate gate, and with it phase C-8.
     if: always()

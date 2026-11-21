@@ -89,7 +89,10 @@ Redaction is structural, not textual:
   survive in the image and is hidden only by the projections (a recorded
   residual risk, see `layout.md` §3.1). A copy that IS a whole secret cannot
   survive in an image encoded under the current dialect — the encode refuses
-  it — so it is never hidden only by the projections. Two shapes are the
+  it — except for the documented residuals in `layout.md` §3.1: a permuted
+  reassembly of an interpolation's literal parts, and a literal skeleton
+  split across heap entries below the per-image floor. Apart from those, it
+  is never hidden only by the projections. Two shapes are the
   exception, not the rule: a 1.1/2.4.1 image may still hold one (the sixth
   no-migration class in `layout.md` §1.2, recovered by `redact_image` or
   the non-destructive `canonical_redacted`), and a root-published locator

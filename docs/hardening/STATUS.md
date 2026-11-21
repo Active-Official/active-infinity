@@ -241,13 +241,18 @@ durable evidence, and the CI run is the remote oracle.
   `tests/r2_inf_canon_02_tests.rs`; the normative statement is `layout.md`
   §3.1.
 - **A single below-floor fragment per interpolation may appear in structural
-  text.** The R2-INF-CANON-03 fragment veto (see `layout.md` §3.1) refuses a
-  stored fragment of at least 4 bytes, or at least two counted matches from
-  one interpolation, but one below-floor fragment alone -- and any number of
-  1-byte parts, which never count toward a combination -- still lands in the
-  public string heap, readable by a `strings` scan of the image. Pinned by
-  `single_chunk_fragment_still_encodes` and
-  `str_value_with_ubiquitous_short_parts_still_encodes` in
+  text, and so may a permuted reassembly or a skeleton split across heap
+  entries.** The R2-INF-CANON-03 fragment veto (see `layout.md` §3.1)
+  refuses a stored fragment of at least 4 bytes, or at least two counted
+  matches from one interpolation, but one counted below-floor fragment
+  alone (2-3 bytes) -- and any number of 1-byte parts, which never count
+  toward a combination -- still lands in the public string heap, readable
+  by a `strings` scan of the image. No substring rule can catch a
+  PERMUTED reassembly of an interpolation's literal parts, or a literal
+  skeleton split across heap entries whose parts are all below the
+  per-image floor. Pinned by `single_chunk_fragment_still_encodes` (which
+  also carries the `"xhunx"` label: one counted part plus a 1-byte part)
+  and `str_value_with_ubiquitous_short_parts_still_encodes` in
   `tests/r2_inf_canon_03_tests.rs`.
 - **A `Binary`/`Unary` locator join leaks its joined literal.**
   (CAND-CANON03-RW1-B1.) Only `Interpolate` literal parts are fragment

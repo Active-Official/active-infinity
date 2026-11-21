@@ -576,11 +576,17 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // the floor is chunk-proof: a structural text holding at least two
     // counted fragment matches from one interpolation refuses even below
     // the floor (see `contains_chunked_fragments`) -- the join
-    // reassembles secret material. A single below-floor fragment per
-    // interpolation is the documented residual (see `contains_fragment`).
-    // The chunk rule is also aggregated per interpolation over the
-    // collected string heap (rework 2, F3): two heap entries each
-    // holding one part refuse, because the image holds the join.
+    // reassembles secret material -- and the ordered concatenation of an
+    // interpolation's literal parts is itself a fragment (the skeleton,
+    // rework 3, F-A), so a text holding the whole literal sequence
+    // refuses too. A single below-floor fragment per interpolation is
+    // the documented residual (see `contains_fragment`). The chunk rule
+    // is also aggregated per interpolation over the collected string
+    // heap (rework 2, F3): two heap entries each holding one part
+    // refuse, because the image holds the join -- but only for fragments
+    // of at least 3 bytes (rework 3, F-B): 2-byte fragments are excluded
+    // from the per-image aggregation, or ordinary identifiers would
+    // refuse unrelated modules.
     // The fragment check runs after the metadata redaction below, on the text
     // that is actually stored: inserting the marker can create a fragment at a
     // boundary, and a fragment inside the marker would otherwise slip through.
@@ -1542,19 +1548,31 @@ const MIN_FRAGMENT_LEN: usize = 4;
 ///
 /// Residual, stated explicitly, PER INTERPOLATION and PER TEXT (see
 /// also `reject_chunked_fragments_across_heap` for the per-image
-/// aggregation, rework 2, F3): a structural text may still contain a
-/// single below-floor fragment (at most [`MIN_FRAGMENT_LEN`] - 1 bytes)
-/// from one interpolation -- one fragment alone is not a copy of secret
+/// aggregation, rework 2, F3, narrowed rework 3, F-B): a structural
+/// text may still contain a single counted below-floor fragment
+/// (2-3 bytes) from one interpolation, plus any number of 1-byte
+/// fragments -- one counted fragment alone is not a copy of secret
 /// material in any meaningful sense, and refusing it reintroduces the
 /// R2-INF-CANON-03 (b) over-broadness (an ordinary label such as
 /// `"data"` contains `"a"`). Two counted matches from the same
 /// interpolation refuse even below the floor, because their join
 /// reassembles secret material -- except that a 1-byte fragment never
-/// counts toward a combination (rework 2, F2), so a text holding only
-/// 1-byte parts still encodes. Fragments from different interpolations
-/// do not combine: each interpolation contributes at most one
-/// below-floor fragment to the residual. The fragments carry their
-/// source interpolation id for exactly this check (see `prepare`).
+/// counts toward a combination (rework 2, F2). The ordered
+/// concatenation of an interpolation's literal parts is itself a
+/// fragment (the skeleton, rework 3, F-A): a text containing it
+/// refuses when it is at least [`MIN_FRAGMENT_LEN`] bytes, and it
+/// counts as a fragment of its own length in the chunk rule -- so a
+/// 2-3 byte skeleton refuses together with a counted part it
+/// contains, while a text holding only a 2-3 byte skeleton whose
+/// parts are all 1 byte still encodes. What no substring rule can
+/// catch -- the remaining residual -- is a PERMUTED reassembly
+/// (the parts in a different order, e.g. `"bcda"` for
+/// `secret("a"+x+"b"+y+"c"+z+"d")`), and a skeleton split across
+/// heap entries whose parts are all below the per-image floor
+/// (rework 3, F-B), so no single stored text contains it. Fragments
+/// from different interpolations do not combine. The fragments carry
+/// their source interpolation id for exactly this check (see
+/// `prepare`).
 ///
 /// Fragment sources are `Interpolate` literal parts ONLY. A `Binary` /
 /// `Unary` (or any other expression) locator operand is promoted to a
@@ -1593,7 +1611,11 @@ fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
 /// `Str("risk-assessment")` refused on `"sk-"` plus `"-"`). A lone
 /// 1-byte part therefore stays in the documented residual: only a
 /// below-floor fragment of at least 2 bytes can combine, and a single
-/// such fragment still encodes. Empty fragments never count (every text
+/// such fragment still encodes. The literal skeleton (rework 3, F-A)
+/// is a fragment like any other here: it counts as a fragment of its
+/// own length, so a 2-3 byte skeleton plus a counted part it contains
+/// counts two -- that is how a text holding the whole short literal
+/// sequence refuses. Empty fragments never count (every text
 /// contains `""`). Containment is substring, not adjacency: the parts
 /// need not sit next to each other in the text. Fragments from different
 /// interpolations never combine here -- that is the documented residual,
@@ -1654,25 +1676,38 @@ fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> boo
 /// `"xterx"`): each text holds one part, but the public heap holds both.
 /// The heap is the exact set of strings the image stores, so counting
 /// across it is the image-level rule the threat needs. Counting is the
-/// same occurrence counting as `contains_chunked_fragments`, with the
-/// same bounds: fragments shorter than 2 bytes never count (F2), and a
-/// repeated part counts once per occurrence, capped at its multiplicity
-/// among the interpolation's parts (F4). A fragment occurring in many
-/// heap entries cannot count twice from one part: the multiplicity cap
-/// bounds each distinct text's contribution. Stored metadata prose is
-/// already refused at any length by `reject_fragments_in_annotations` /
-/// `reject_fragments_in_provenance` before this runs, so including the
-/// prose heap entries here adds no new refusal there.
+/// same occurrence counting as `contains_chunked_fragments`, with one
+/// narrower bound (rework 3, F-B): fragments shorter than 3 bytes
+/// never count HERE, and a repeated part counts once per occurrence,
+/// capped at its multiplicity among the interpolation's parts (F4).
+/// Two-byte fragments are excluded from this per-image aggregation
+/// (they stay counted in the per-text rule): a 2-byte substring
+/// occurs in ordinary identifiers (`"on"` in `"version"`, `"of"`
+/// in `"profile"`), so counting two of them anywhere in the heap
+/// refuses unrelated modules -- the (b) over-broadness at image
+/// scale. Three-byte fragments still aggregate, so the F3 split-leak
+/// (`"hun"`/`"ter"` across two labels) stays closed; the price is
+/// a known false-positive surface at 3 bytes (two unrelated heap
+/// strings each holding a 3-byte part, e.g. `"grid:"`/`"json:v1"`
+/// for `secret("id:"+x+":v1")`, still refuse), stated as the
+/// false-positive policy in `docs/spec/layout.md` section 3.1. A
+/// fragment occurring in many heap entries cannot count twice from
+/// one part: the multiplicity cap bounds each distinct text's
+/// contribution. Stored metadata prose is already refused at any
+/// length by `reject_fragments_in_annotations` /
+/// `reject_fragments_in_provenance` before this runs, so including
+/// the prose heap entries here adds no new refusal there.
 fn reject_chunked_fragments_across_heap(
     strings: &[String],
     fragments: &[(NodeId, String)],
 ) -> Result<()> {
     // Group fragments by source interpolation (duplicates kept: a
     // repeated part must be counted twice). Only fragments of at least
-    // 2 bytes can combine (rework 2, F2).
+    // 3 bytes can combine here (rework 3, F-B; the per-text rule
+    // still counts 2-byte fragments).
     let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
     for (source, fragment) in fragments {
-        if fragment.len() < 2 {
+        if fragment.len() < 3 {
             continue;
         }
         match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
@@ -2086,6 +2121,27 @@ fn promote_secret_locators(
     }
     let mut fragments: Vec<(NodeId, String)> = Vec::new();
     for (index, literals) in rewrites {
+        // R2-INF-CANON-03 rework 3, F-A: the ordered concatenation
+        // of this interpolation's literal parts is a SYNTHETIC
+        // FRAGMENT (same source id), so a text holding the whole
+        // literal sequence refuses even when every part is below
+        // the floor (`secret("a"+x+"bcd")` has value exactly
+        // `"abcd"`). The skeleton is checked like any other
+        // fragment, with the existing floors: the 4-byte floor in
+        // the single-fragment check, and the 2-byte floor in the
+        // chunk rule -- so a 2-3 byte skeleton refuses through the
+        // chunk rule (it counts alongside a part it contains),
+        // while `secret("sk-"+x+"-"+y)` yields `"sk--"`, which
+        // `"risk-assessment"` does not contain. It is NOT
+        // promoted to a `Secret` node (the parts already are); it
+        // is a veto-only entry, and it flows to both the per-text
+        // and the per-image passes through the shared fragments
+        // list. Skipped when it duplicates a single part (a
+        // one-part interpolation, or empty companions) so it cannot
+        // inflate that part's multiplicity, and when shorter than
+        // 2 bytes (it could never count anywhere then).
+        let skeleton: String = literals.iter().map(|(_, text)| text.as_str()).collect();
+        let skeleton_is_a_part = literals.iter().any(|(_, text)| *text == skeleton);
         for (part, text) in literals {
             let id = NodeId(nodes.len() as u32);
             fragments.push((NodeId(index as u32), text.clone()));
@@ -2093,6 +2149,9 @@ fn promote_secret_locators(
             if let Inode::Interpolate { parts } = &mut nodes[index] {
                 parts[part] = InterpPart::Expr(id);
             }
+        }
+        if skeleton.len() >= 2 && !skeleton_is_a_part {
+            fragments.push((NodeId(index as u32), skeleton));
         }
     }
     (nodes, fragments)

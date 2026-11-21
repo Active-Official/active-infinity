@@ -248,8 +248,9 @@ name, just as the secret table carries the secret itself — with two exceptions
 a name that IS a whole stored secret is refused at encode (`infinity/encode`,
 R2-INF-CANON-02) instead of being stored, because a label is a structural
 identifier and redacting it would change what the module means; and a name
-that contains a stored secret fragment is refused under the fragment rule
-below. A name that
+that contains a stored secret fragment above the 4-byte floor, or two
+counted fragment matches from one interpolation, is refused under the
+fragment rule below. A name that
 merely CONTAINS a whole secret as a substring is still stored verbatim: the
 refusal is whole-secret equality only, so a `strings` scan of the image still
 reads the secret out of such a name. That gap is a recorded residual risk (see
@@ -278,14 +279,25 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   patch paths, enum members, and interpolation literals -- is refused at
   encode when it contains a stored fragment of at least 4 bytes, or when
   it contains at least two counted fragment matches from one interpolation,
-  each at least 2 bytes. A 1-byte fragment never counts toward a
+  each at least 2 bytes. The ordered concatenation of an interpolation's
+  literal parts is itself a fragment (the skeleton): a text containing it
+  refuses when it is at least 4 bytes, and it counts as a fragment of its
+  own length in the chunk rule. A 1-byte fragment never counts toward a
   combination. The chunk rule is also applied per image: when one
-  interpolation contributes at least two counted matches anywhere in the
-  collected string heap -- even split across two heap entries -- the
-  encode is refused. `Str` values are checked exactly like `Ident`
-  values: both are stored verbatim in the public string heap. The 4-byte
-  floor is on the check, not on the secret: below-floor fragments stay
-  secret material for exports.
+  interpolation contributes at least two counted matches, each at least
+  3 bytes, anywhere in the collected string heap -- even split across two
+  heap entries -- the encode is refused. Two-byte fragments are excluded
+  from the per-image aggregation (they stay counted in the per-text
+  rule): a 2-byte substring occurs in ordinary identifiers (`"on"` in
+  `"version"`, `"of"` in `"profile"`), so counting two of them anywhere
+  in the heap refuses unrelated modules. The false-positive policy is
+  stated plainly: the per-image rule still refuses two unrelated heap
+  strings that each hold a 3-byte part of one interpolation (e.g.
+  `"grid:"` and `"json:v1"` for `secret("id:"+x+":v1")`) -- that is the
+  price of keeping the split-leak closed. `Str` values are checked
+  exactly like `Ident` values: both are stored verbatim in the public
+  string heap. The 4-byte floor is on the check, not on the secret:
+  below-floor fragments stay secret material for exports.
 - Only `Interpolate` literal parts are fragment sources. A `Binary` /
   `Unary` (or any other expression) locator operand is stored only as a
   whole `Secret` node and is not fragment-checked, so a structural text
@@ -305,12 +317,19 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   refuses it as not canonical. Labels are never redacted, so the floor
   holds the fixed point for structural text.
 - Residual, stated explicitly, per interpolation and per text: a
-  structural text may still contain a single below-floor fragment from
-  one interpolation -- one fragment alone, below the 4-byte floor, is
-  not a copy of secret material in any meaningful sense, and refusing
-  it would reintroduce the R2-INF-CANON-03 (b) over-broadness. A text
-  holding only 1-byte parts still encodes, since a 1-byte fragment
-  never counts toward a combination. Only fragments the image actually
+  structural text may still contain a single counted below-floor
+  fragment (2-3 bytes) from one interpolation, plus any number of
+  1-byte parts -- one counted fragment alone, below the 4-byte floor,
+  is not a copy of secret material in any meaningful sense, and
+  refusing it would reintroduce the R2-INF-CANON-03 (b)
+  over-broadness. A text holding only 1-byte parts still encodes,
+  since a 1-byte fragment never counts toward a combination, and a
+  text holding only a 2-3 byte skeleton whose parts are all 1 byte
+  still encodes too. What no substring rule can catch is a PERMUTED
+  reassembly (the parts in a different order, e.g. `"bcda"` for
+  `secret("a"+x+"b"+y+"c"+z+"d")`), and a skeleton split across heap
+  entries whose parts are all below the per-image floor, so no single
+  stored text contains it. Only fragments the image actually
   stores veto the encode: a fragment whose source interpolation is
   dropped by canonical numbering cannot refuse it. The veto is
   encoder-only: `decode` cannot reject a hand-crafted image whose label
@@ -666,10 +685,16 @@ canonical image reproduces it byte for byte:
    encode with `infinity/encode` (R2-INF-CANON-03) when it contains a
    stored fragment of at least 4 bytes, or at least two counted
    fragment matches from one interpolation, each at least 2 bytes; a
-   1-byte fragment never counts toward a combination. The chunk rule is
-   applied per text and per image: when one interpolation contributes
-   at least two counted matches anywhere in the collected string heap
-   -- even split across two heap entries -- the encode is refused.
+   1-byte fragment never counts toward a combination. The ordered
+   concatenation of an interpolation's literal parts is itself a
+   fragment (the skeleton): a text containing it refuses when it is
+   at least 4 bytes, and it counts as a fragment of its own length
+   in the chunk rule. The chunk rule is applied per text and per
+   image: when one interpolation contributes at least two counted
+   matches, each at least 3 bytes, anywhere in the collected string
+   heap -- even split across two heap entries -- the encode is
+   refused; 2-byte fragments are excluded from the per-image
+   aggregation (see §3.1 for the false-positive policy).
    Stored metadata prose (annotation text and constraint sources,
    provenance, schema-field deprecation notes) is refused when it
    contains a stored fragment of any length, with no floor, because a

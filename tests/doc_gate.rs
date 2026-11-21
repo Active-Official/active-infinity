@@ -1075,6 +1075,19 @@ fn layout_spec_states_the_fragment_veto_rule() {
     // phrase may span a break): a plain newline flatten leaves the
     // next line's indent behind and the phrase never matches.
     let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Rework 3, F-D: the residual assertions below are scoped to the
+    // section 3.1 range (from its heading to the next section heading),
+    // so the same phrase in section 6 cannot satisfy them. (The OLD
+    // global assertions stay as-is; scoping them is the filed
+    // CAND-CANON03-RW3-FF, not this round.)
+    let section_3_1 = spec
+        .split("### 3.1a Reachability")
+        .next()
+        .expect("layout spec has a section 3.1a heading")
+        .split("### 3.1 Kinds")
+        .nth(1)
+        .expect("layout spec has a section 3.1 heading");
+    let flat_3_1 = section_3_1.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains("with two exceptions"),
         "layout spec section 3.1 must state that a stored secret fragment is a second exception to verbatim structural names"
@@ -1128,8 +1141,34 @@ fn layout_spec_states_the_fragment_veto_rule() {
         "layout spec section 3.1 must state, in-tree, why the prose veto carries no floor"
     );
     assert!(
-        flat.contains("a single below-floor fragment from one interpolation"),
-        "layout spec section 3.1 must state the below-floor residual explicitly (per interpolation)"
+        flat.contains("a single counted below-floor fragment (2-3 bytes) from one interpolation"),
+        "layout spec section 3.1 must state the below-floor residual explicitly (per interpolation, rework 3, F-D)"
+    );
+    // Rework 3, F-D: the accurate residual wording, asserted SCOPED to
+    // section 3.1 (see flat_3_1 above) -- the skeleton rule, the
+    // per-image 2-byte exclusion and false-positive policy, and the two
+    // honest residuals (permuted reassembly, split skeleton).
+    assert!(
+        flat_3_1.contains("The ordered concatenation of an interpolation's literal parts is itself a fragment (the skeleton)"),
+        "layout spec section 3.1 must state the skeleton rule (rework 3, F-A)"
+    );
+    assert!(
+        flat_3_1.contains("Two-byte fragments are excluded from the per-image aggregation"),
+        "layout spec section 3.1 must state the per-image 2-byte exclusion (rework 3, F-B)"
+    );
+    assert!(
+        flat_3_1.contains("The false-positive policy is stated plainly"),
+        "layout spec section 3.1 must state the per-image false-positive policy (rework 3, F-B/F-D)"
+    );
+    assert!(
+        flat_3_1.contains("What no substring rule can catch is a PERMUTED reassembly"),
+        "layout spec section 3.1 must state the permuted-reassembly residual honestly (rework 3, F-D)"
+    );
+    assert!(
+        flat_3_1.contains(
+            "a skeleton split across heap entries whose parts are all below the per-image floor"
+        ),
+        "layout spec section 3.1 must state the split-skeleton residual honestly (rework 3, F-D)"
     );
     assert!(
         flat.contains("The veto is encoder-only"),

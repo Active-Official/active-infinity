@@ -23,10 +23,13 @@
 //! The fix (R2-INF-CANON-03): (a) `prepare` keeps only the fragments
 //! whose source interpolation survives canonical numbering -- the
 //! `canonical_order` result is exactly the stored node set -- so a
-//! dropped secret cannot affect the encode; (b) the veto applies only to
+//! dropped secret cannot affect the encode; (b) the veto applies to
 //! fragments of at least 4 bytes (`MIN_FRAGMENT_LEN` in
 //! `contains_fragment`) on surfaces the encoder never redacts (labels
-//! and other structural text). The floor is on the check, not on the
+//! and other structural text), and -- rework 1, H3 -- to a structural
+//! text holding at least two distinct fragments from one interpolation
+//! even below the floor (the chunk-proof rule, `contains_chunked_fragments`).
+//! The floor is on the check, not on the
 //! secret: below-floor fragments stay secret material for exports
 //! (`interop::secret_texts` collects every locator literal with no
 //! floor), and a genuinely stored fragment of at least 4 bytes still
@@ -40,20 +43,18 @@
 //! redaction targets), but on re-encode the promoted fragment is a whole
 //! secret, so the prose is redacted -- or the redaction refuses with "a
 //! secret occurs inside the redaction marker", when the fragment sits
-//! inside the marker -- and `decode` refuses the image as not canonical
-//! (see `f2-r2infcanon03-t1-probe.log`: the re-encode of the T1 image
-//! fails with exactly that error). The veto for prose therefore carries
+//! inside the marker -- and `decode` refuses the image as not canonical.
+//! The veto for prose therefore carries
 //! no length floor (`contains_fragment_any`); the floor's scope is
 //! structural text only, where the fixed point holds (an exact match
 //! against a stored secret is still refused by the whole-secret heap
 //! check on the first encode -- see
 //! `label_equal_to_a_one_byte_fragment_is_refused_as_a_whole_secret`).
 //!
-//! Adapted from the round-2 probe
-//! `probes/inf-canonical/round2_inf_canonical.rs`
+//! Adapted from the audit's round-2 probe
 //! (`p4a_unreachable_interpolated_secret_fragment_vetoes_encode` and
 //! `p4b_one_byte_fragment_vetoes_encode` -- builders, setup assertions
-//! and assertion messages kept); the probe file's other tests belong to
+//! and assertion messages kept); the probe's other tests belong to
 //! other findings (R2-INF-CANON-01/02/04, CONF-1) and are NOT included
 //! here. The remaining tests pin the fix's scope: the 3-byte/4-byte
 //! floor boundary on labels, the still-vetoing stored fragment, the
@@ -61,6 +62,20 @@
 //! holding the fixed point on labels, the untouched INF-04
 //! unreachable-node gate, and the below-floor fragment still redacting
 //! in exports.
+//!
+//! REWORK 1 (round-1 formal review: 3 HIGH + 1 MEDIUM + 2 LOW, NOT
+//! CLEAN): the review found the `Str` arm missing (an `Inode::Str` fell
+//! into `_ => false`, so a stored fragment in a `Str` value never
+//! vetoed), the floor bypassable by chunking one secret literal into
+//! short parts, and the spec (`docs/spec/layout.md` section 3.1)
+//! contradicting the code. This file now also pins: the `Str` refusal,
+//! the chunk-proof rule (a structural text holding at least two
+//! distinct fragments from one interpolation refuses, even below the
+//! floor), the single-below-floor-fragment residual (a text holding
+//! only one such fragment still encodes, and re-encodes to itself),
+//! and a table-driven pin that every `Inode::strings` contributor is
+//! fragment-checked. The 3-byte test now asserts the fixed point
+//! (`encode(decode(image)) == image`), not just `Ok`.
 //!
 //! Scope note (deliberate): the p4a shape reaches the fragment check
 //! only on the `drop_unreachable` path. Default `encode()` refuses the
@@ -76,8 +91,8 @@
 //! `unreachable_node_still_refused_by_default_encode`.
 
 use active_infinity::{
-    decode, encode, encode_with, interop, AnnotationKind, EncodeOpts, InfinityModule, Inode,
-    InterpPart, Provenance, SchemaFieldSpec, TypeSpec,
+    decode, encode, encode_with, interop, AnnotationKind, Constraint, EncodeOpts, InfinityModule,
+    Inode, InterpPart, NodeId, PatchOp, Provenance, SchemaFieldSpec, TypeSpec, UnitTag,
 };
 
 /// R2-INF-CANON-03a: a fragment from an UNREACHABLE interpolated secret
@@ -232,6 +247,16 @@ fn three_byte_fragment_does_not_veto_encode() {
         result.is_ok(),
         "R2-INF-CANON-03 (b): a 3-byte fragment must not veto the encode: {:?}",
         result.err()
+    );
+    // Rework 1, H3: the 3-byte case must assert the fixed point, not
+    // just `Ok` -- a below-floor fragment that survives in a label must
+    // re-encode to the same image (labels are never redacted).
+    let image = result.expect("3-byte fragment encode succeeded above");
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
     );
 }
 
@@ -506,6 +531,384 @@ fn label_equal_to_a_one_byte_fragment_is_refused_as_a_whole_secret() {
         }
         Ok(_) => {
             panic!("a label equal to a stored secret must still be refused, even a 1-byte one")
+        }
+    }
+}
+
+/// Rework 1, H1 (review probe, verbatim shape): a reachable `Str`
+/// value holding a stored fragment is refused, exactly like an `Ident`.
+/// Before the rework the `Str` fell into `_ => false` in
+/// `reject_fragments_in_labels`, so this encoded and the raw image
+/// contained `abcd` (decoded heap `["note", "token", "xabcdx"]`).
+#[test]
+fn str_value_containing_a_fragment_is_refused() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("abcd".to_string()),
+            InterpPart::Expr(name),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let str_node = module.push(Inode::Str("xabcdx".to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("note".to_string(), str_node),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "Str fragment: refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "Str fragment: refusal must be the fragment veto, got {error}"
+            );
+            println!("Str fragment: refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!("a Str value holding a stored fragment must still veto the encode"),
+    }
+}
+
+/// Rework 1, H3 (review probe, verbatim shape): the 4-byte floor is
+/// bypassable by chunking -- splitting one secret literal into six
+/// parts, each at most 3 bytes, lets every part through the
+/// per-fragment floor while the label carries the joined literal.
+/// The chunk-proof rule refuses it: the label holds six distinct
+/// fragments from one interpolation.
+#[test]
+fn chunked_fragments_in_a_label_are_refused() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hun".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("ter".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("2".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("-pr".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("efi".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("x".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("hunter2-prefix".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "chunked fragments: refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "chunked fragments: refusal must be the fragment veto, got {error}"
+            );
+            println!("chunked fragments: refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!("a label holding the joined chunked literal must still veto the encode"),
+    }
+}
+
+/// Rework 1, H3 -- the chunk rule needs TWO distinct fragments: the
+/// same six-part secret with a label holding only one part ("hunt"
+/// holds "hun" and no other part) still encodes, and re-encodes to
+/// itself. This pins the documented residual: a single below-floor
+/// fragment (at most 3 bytes) from one interpolation may appear in
+/// structural text. ("xhunx" would NOT pin this -- it also holds the
+/// one-byte part "x", so it refuses under the chunk rule.)
+#[test]
+fn single_chunk_fragment_still_encodes() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hun".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("ter".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("2".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("-pr".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("efi".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("x".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("hunt".to_string(), one), ("token".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let result = encode(&module);
+    assert!(
+        result.is_ok(),
+        "a label holding only one chunked fragment must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("single-chunk encode succeeded above");
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
+}
+
+/// Rework 1, H3 -- distinctness is by fragment text: two identical
+/// parts from one interpolation are ONE fragment, so a label holding
+/// only that text still encodes (and re-encodes to itself).
+#[test]
+fn repeated_identical_fragment_does_not_count_twice() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("ab".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("ab".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("xabx".to_string(), one), ("token".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let result = encode(&module);
+    assert!(
+        result.is_ok(),
+        "a label holding one repeated fragment text must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("repeated-fragment encode succeeded above");
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
+}
+
+/// Rework 1, H1 -- table-driven pin: every textual surface
+/// `reject_fragments_in_labels` inspects refuses an encode when it
+/// carries a stored fragment. The rows are every `Inode::strings`
+/// contributor (`Str`, `Ident`, table and schema-table field names,
+/// `Env` name, interpolation literals, `Constrained` enum / pattern /
+/// custom strings, patch paths, schema-field enum items and deprecation
+/// notes, blob media types) plus the two extra surfaces the veto checks
+/// although they are not `strings()` contributors: binding names
+/// (checked in `prepare`) and `Quantity` unit names (interned in the
+/// units heap, not the string heap). Each case builds a module holding
+/// the reachable secret interpolation `secret("abcd${name}")` and ONE
+/// surface carrying "xabcdx"; the encode must be refused by the
+/// fragment veto. The `Str` row is the H1 probe shape; the `Ident` row
+/// is the reviewer's control (refused before the rework too).
+#[test]
+fn every_strings_surface_is_fragment_checked() {
+    fn secret_module() -> (InfinityModule, NodeId, NodeId) {
+        let mut module = InfinityModule::new();
+        let name = module.push(Inode::Str("world".to_string()));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![
+                InterpPart::Literal("abcd".to_string()),
+                InterpPart::Expr(name),
+            ],
+        });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        let one = module.push(Inode::Int(1));
+        // The filler is bound, not just pushed: bindings are roots, so it
+        // is reachable in every case. Cases that do not use it as a value
+        // would otherwise leave it orphaned and the INF-04 gate would
+        // refuse the module before the fragment veto runs.
+        module.bind("filler".to_string(), one);
+        (module, secret_ref, one)
+    }
+
+    fn table_root(module: &mut InfinityModule, surface: NodeId, secret_ref: NodeId) {
+        let root = module.push(Inode::Table {
+            fields: vec![
+                ("surface".to_string(), surface),
+                ("token".to_string(), secret_ref),
+            ],
+        });
+        module.set_root(Some(root));
+    }
+
+    // One table row: a case name, and a builder that sets the module root.
+    // The alias keeps the row type under clippy's `type_complexity` bar.
+    type SurfaceCase = (&'static str, fn(&mut InfinityModule, NodeId, NodeId));
+    let cases: Vec<SurfaceCase> = vec![
+        ("Str value", |module, secret_ref, _| {
+            let node = module.push(Inode::Str("xabcdx".to_string()));
+            table_root(module, node, secret_ref);
+        }),
+        ("Ident value", |module, secret_ref, _| {
+            let node = module.push(Inode::Ident("xabcdx".to_string()));
+            table_root(module, node, secret_ref);
+        }),
+        ("Table field name", |module, secret_ref, one| {
+            let root = module.push(Inode::Table {
+                fields: vec![
+                    ("xabcdx".to_string(), one),
+                    ("token".to_string(), secret_ref),
+                ],
+            });
+            module.set_root(Some(root));
+        }),
+        ("SchemaTable field name", |module, secret_ref, one| {
+            let table = module.push(Inode::SchemaTable {
+                fields: vec![("xabcdx".to_string(), one)],
+                closed: false,
+            });
+            table_root(module, table, secret_ref);
+        }),
+        ("Env name", |module, secret_ref, _| {
+            let node = module.push(Inode::Env {
+                name: "xabcdx".to_string(),
+                default: None,
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Quantity unit name", |module, secret_ref, one| {
+            let node = module.push(Inode::Quantity {
+                value: one,
+                unit: UnitTag::Named("xabcdx".to_string()),
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Interpolate literal", |module, secret_ref, _| {
+            let name = module.push(Inode::Str("world".to_string()));
+            let node = module.push(Inode::Interpolate {
+                parts: vec![
+                    InterpPart::Literal("xabcdx".to_string()),
+                    InterpPart::Expr(name),
+                ],
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Constrained Enum member", |module, secret_ref, one| {
+            let node = module.push(Inode::Constrained {
+                target: one,
+                constraint: Constraint::Enum(vec!["xabcdx".to_string()]),
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Constrained Pattern", |module, secret_ref, one| {
+            let node = module.push(Inode::Constrained {
+                target: one,
+                constraint: Constraint::Pattern("xabcdx".to_string()),
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Constrained Custom", |module, secret_ref, one| {
+            let node = module.push(Inode::Constrained {
+                target: one,
+                constraint: Constraint::Custom("xabcdx".to_string()),
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Patch Set path", |module, secret_ref, one| {
+            let node = module.push(Inode::Patch(PatchOp::Set {
+                path: "xabcdx".to_string(),
+                value: one,
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("Patch Remove path", |module, secret_ref, _| {
+            let node = module.push(Inode::Patch(PatchOp::Remove {
+                path: "xabcdx".to_string(),
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("Patch Rename from", |module, secret_ref, _| {
+            let node = module.push(Inode::Patch(PatchOp::Rename {
+                from: "xabcdx".to_string(),
+                to: "plain".to_string(),
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("Patch Rename to", |module, secret_ref, _| {
+            let node = module.push(Inode::Patch(PatchOp::Rename {
+                from: "plain".to_string(),
+                to: "xabcdx".to_string(),
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("SchemaField Enum item", |module, secret_ref, _| {
+            let node = module.push(Inode::SchemaField(SchemaFieldSpec {
+                typ: TypeSpec::Enum(vec!["xabcdx".to_string()]),
+                ..SchemaFieldSpec::bare(TypeSpec::Int)
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("SchemaField deprecation note", |module, secret_ref, _| {
+            let node = module.push(Inode::SchemaField(SchemaFieldSpec {
+                deprecated: Some("xabcdx".to_string()),
+                ..SchemaFieldSpec::bare(TypeSpec::Int)
+            }));
+            table_root(module, node, secret_ref);
+        }),
+        ("Blob media type", |module, secret_ref, _| {
+            let node = module.push(Inode::Blob {
+                hash: [7u8; 32],
+                size: 100,
+                tainted: false,
+                media_type: "xabcdx".to_string(),
+                payload: None,
+            });
+            table_root(module, node, secret_ref);
+        }),
+        ("Binding name", |module, secret_ref, one| {
+            let root = module.push(Inode::Table {
+                fields: vec![("token".to_string(), secret_ref)],
+            });
+            module.set_root(Some(root));
+            module.bind("xabcdx".to_string(), one);
+        }),
+    ];
+    for (name, build) in cases {
+        let (mut module, secret_ref, one) = secret_module();
+        build(&mut module, secret_ref, one);
+        match encode(&module) {
+            Err(error) => {
+                assert_eq!(
+                    error.code(),
+                    "infinity/encode",
+                    "case {name}: refusal must be infinity/encode, got {error}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a secret fragment occurs in stored text"),
+                    "case {name}: refusal must be the fragment veto, got {error}"
+                );
+                println!("case {name}: refused with infinity/encode: {error}");
+            }
+            Ok(_) => panic!("case {name}: the fragment-carrying surface must veto the encode"),
         }
     }
 }

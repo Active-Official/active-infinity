@@ -1047,3 +1047,57 @@ fn compatibility_latest_released_wire_version_matches_the_release_record() {
         "the dialect fixture docstring must agree the released 2.4.2 encoder produced format 1.0"
     );
 }
+
+/// R2-INF-CANON-03 rework 1, M4: the normative spec (`docs/spec/layout.md`
+/// section 3.1) must state the exact fragment rule the encoder implements
+/// -- the round-1 review found it contradicting the code (it still said
+/// fragments are "still removed from the public string heap" and treated
+/// fragment handling in prose as a projection concern, while the code
+/// admits below-floor fragments in structural text, refuses any fragment
+/// in prose, and admits any fragment in `Str`). The justification for the
+/// prose veto must be reviewable in-tree, in the spec text itself -- not
+/// by reference to an out-of-tree probe log or fix record.
+#[test]
+fn layout_spec_states_the_fragment_veto_rule() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Collapse every whitespace run (the spec wraps lines, so a pinned
+    // phrase may span a break): a plain newline flatten leaves the
+    // next line's indent behind and the phrase never matches.
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("with two exceptions"),
+        "layout spec section 3.1 must state that a stored secret fragment is a second exception to verbatim structural names"
+    );
+    assert!(
+        flat.contains("contains a stored fragment of at least 4 bytes"),
+        "layout spec section 3.1 must state the 4-byte floor on structural text"
+    );
+    assert!(
+        flat.contains("at least two distinct fragments from one interpolation"),
+        "layout spec section 3.1 must state the chunk-proof rule"
+    );
+    assert!(
+        flat.contains("`Str` values are checked exactly like `Ident` values"),
+        "layout spec section 3.1 must state the Str decision"
+    );
+    assert!(
+        flat.contains("contains a stored fragment of any length, with no floor"),
+        "layout spec section 3.1 must state that the prose veto carries no length floor"
+    );
+    assert!(
+        flat.contains("a fragment in prose breaks the canonical fixed point"),
+        "layout spec section 3.1 must state, in-tree, why the prose veto carries no floor"
+    );
+    assert!(
+        flat.contains("a single below-floor fragment (at most 3 bytes)"),
+        "layout spec section 3.1 must state the below-floor residual explicitly"
+    );
+    assert!(
+        flat.contains("The veto is encoder-only"),
+        "layout spec section 3.1 must state that the veto is encoder-only"
+    );
+    assert!(
+        !flat.contains("The fragments are still removed from the public string heap"),
+        "layout spec section 3.1 must not keep the stale claim that fragments are still removed from the public string heap"
+    );
+}

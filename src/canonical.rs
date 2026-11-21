@@ -557,20 +557,27 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // therefore not occur in the metadata at all. If it did, the image would not
     // be a fixed point: a decoded fragment is an ordinary secret on the next
     // pass, so `encode(decode(image))` would differ (or refuse). Fail loud.
-    // Two bounds apply (R2-INF-CANON-03). First, the refusal covers only
-    // fragments the image actually stores -- `prepare` drops fragments from
-    // nodes canonical numbering drops. Second, the length floor
-    // (`MIN_FRAGMENT_LEN`, 4 bytes) applies only to surfaces that are
-    // never redacted (labels and other structural text): a shorter match
-    // there is not a copy of secret material. Stored metadata prose
-    // (annotations, provenance, deprecation notes) keeps the veto at ANY
-    // length -- a fragment there breaks the canonical fixed point on
-    // re-encode, when the promoted fragment is a whole secret and the
-    // prose is redacted (or the redaction refuses, when the fragment sits
-    // inside the marker). The audit's recommended floor for the
-    // annotation/provenance checks would admit images `decode` refuses
-    // as not canonical (proven by the T1 probe -- see the fix record);
-    // the floor's scope is therefore labels and structural text only.
+    // Three bounds apply (R2-INF-CANON-03; the third is rework 1, H3).
+    // First, the refusal covers only fragments the image actually stores
+    // -- `prepare` drops fragments from nodes canonical numbering drops.
+    // Second, the length floor (`MIN_FRAGMENT_LEN`, 4 bytes) applies only
+    // to surfaces that are never redacted (labels and other structural
+    // text): a shorter match there is not a copy of secret material.
+    // Stored metadata prose (annotations, provenance, deprecation notes)
+    // keeps the veto at ANY length -- a fragment there breaks the
+    // canonical fixed point on re-encode, when the promoted fragment is
+    // a whole secret and the prose is redacted (or the redaction refuses,
+    // when the fragment sits inside the marker). The audit's recommended
+    // floor for the annotation/provenance checks would admit images
+    // `decode` refuses as not canonical: with the floor applied to
+    // annotations, an image encodes but its re-encode redacts the prose,
+    // so `decode` refuses the re-encoded image as not canonical; the
+    // floor's scope is therefore labels and structural text only. Third,
+    // the floor is chunk-proof: a structural text holding at least two
+    // distinct fragments from one interpolation refuses even below the
+    // floor (see `contains_chunked_fragments`) -- the join reassembles
+    // secret material. A single below-floor fragment per interpolation
+    // is the documented residual (see `contains_fragment`).
     // The fragment check runs after the metadata redaction below, on the text
     // that is actually stored: inserting the marker can create a fragment at a
     // boundary, and a fragment inside the marker would otherwise slip through.
@@ -682,10 +689,12 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     for id in &order {
         in_canonical[id.index()] = true;
     }
-    let fragments: Vec<String> = fragments
+    // The source tag is kept, not stripped to bare text: the chunk-proof
+    // rule (R2-INF-CANON-03 rework 1, H3) needs to know which fragments
+    // came from one interpolation.
+    let fragments: Vec<(NodeId, String)> = fragments
         .into_iter()
         .filter(|(source, _)| in_canonical.get(source.index()).copied().unwrap_or(false))
-        .map(|(_, text)| text)
         .collect();
     let mut remap = vec![NodeId::NONE; canonical_nodes.len()];
     for (new_index, old) in order.iter().enumerate() {
@@ -1510,17 +1519,73 @@ fn storage_secret_texts(nodes: &[Inode]) -> Vec<String> {
 const MIN_FRAGMENT_LEN: usize = 4;
 
 /// Whether `text` contains any promoted locator fragment of at least
-/// [`MIN_FRAGMENT_LEN`] bytes.
+/// [`MIN_FRAGMENT_LEN`] bytes, or at least two distinct fragments from
+/// one interpolation (the chunk-proof rule -- see
+/// [`contains_chunked_fragments`]).
 ///
 /// Used for structural text (labels, bindings, identifiers, constraint
 /// strings, interpolation literals, expression subtrees) -- surfaces
 /// the encoder never redacts, so a below-floor match cannot change the
 /// image on re-encode. (An exact match against a stored secret is still
 /// refused, by the whole-secret heap check, on the first encode.)
-fn contains_fragment(text: &str, fragments: &[String]) -> bool {
-    fragments
+///
+/// Residual, stated explicitly: a structural text may still contain a
+/// single below-floor fragment (at most [`MIN_FRAGMENT_LEN`] - 1 bytes)
+/// from one interpolation -- one fragment alone is not a copy of secret
+/// material in any meaningful sense, and refusing it reintroduces the
+/// R2-INF-CANON-03 (b) over-broadness (an ordinary label such as
+/// `"data"` contains `"a"`). Two distinct fragments from the same
+/// interpolation refuse even below the floor, because their join
+/// reassembles secret material. Fragments from different interpolations
+/// do not combine: each interpolation contributes at most one
+/// below-floor fragment to the residual. The fragments carry their
+/// source interpolation id for exactly this check (see `prepare`).
+fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
+    if fragments
         .iter()
-        .any(|fragment| fragment.len() >= MIN_FRAGMENT_LEN && text.contains(fragment.as_str()))
+        .any(|(_, fragment)| fragment.len() >= MIN_FRAGMENT_LEN && text.contains(fragment.as_str()))
+    {
+        return true;
+    }
+    contains_chunked_fragments(text, fragments)
+}
+
+/// Whether `text` contains at least two *distinct* fragments from one
+/// interpolation (R2-INF-CANON-03 rework 1, H3 -- the chunk-proof rule).
+///
+/// The 4-byte floor is applied per fragment, so splitting one secret
+/// literal into short parts (`secret("hun"+"ter"+"2"+...)`) defeats the
+/// single-fragment check while the joined literal still lands in the
+/// image. A structural text holding two or more distinct parts of one
+/// interpolation holds the join, so it refuses. Distinctness is by
+/// fragment text: two identical parts (`secret("ab"+"ab")`) are one
+/// fragment, and a text holding only that one still encodes. Empty
+/// fragments never count (every text contains `""`). Containment is
+/// substring, not adjacency: the parts need not sit next to each other
+/// in the text. Fragments from different interpolations never combine
+/// here -- that is the documented residual, not a missed case.
+fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> bool {
+    // One entry per interpolation seen so far, holding the distinct
+    // fragment texts from it that `text` contains. Returning at two
+    // keeps this linear in the (small) fragment list.
+    let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
+    for (source, fragment) in fragments {
+        if fragment.is_empty() || !text.contains(fragment.as_str()) {
+            continue;
+        }
+        match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
+            Some((_, texts)) => {
+                if !texts.contains(&fragment.as_str()) {
+                    texts.push(fragment.as_str());
+                }
+                if texts.len() >= 2 {
+                    return true;
+                }
+            }
+            None => seen.push((*source, vec![fragment.as_str()])),
+        }
+    }
+    false
 }
 
 /// Whether `text` contains any promoted locator fragment, of any length.
@@ -1532,16 +1597,19 @@ fn contains_fragment(text: &str, fragments: &[String]) -> bool {
 /// prose is redacted (or the redaction refuses with "a secret occurs
 /// inside the redaction marker", when the fragment sits inside the
 /// marker) and the re-encoded image differs from, or fails against,
-/// the stored one -- so `decode` refuses it as not canonical. That is
-/// what the T1 probe proved (`f2-r2infcanon03-t1-probe.log`): with the
-/// floor applied to annotations, the image encoded but decode refused
-/// it. The audit's recommended floor for the annotation/provenance
-/// checks is therefore NOT applied here; the floor's scope is
-/// structural text only.
-fn contains_fragment_any(text: &str, fragments: &[String]) -> bool {
+/// the stored one -- so `decode` refuses it as not canonical.
+/// Concretely: with the floor applied to annotations, an image encodes
+/// but its re-encode redacts the prose, and `decode` refuses the
+/// re-encoded image as not canonical. The audit's recommended floor
+/// for the annotation/provenance checks is therefore NOT applied here;
+/// the floor's scope is structural text only. (R2-INF-CANON-03 rework
+/// 1, M4: this justification is stated here, in-tree, and in the spec
+/// -- `docs/spec/layout.md` section 3.1 -- rather than by reference
+/// to an out-of-tree probe log.)
+fn contains_fragment_any(text: &str, fragments: &[(NodeId, String)]) -> bool {
     fragments
         .iter()
-        .any(|fragment| !fragment.is_empty() && text.contains(fragment.as_str()))
+        .any(|(_, fragment)| !fragment.is_empty() && text.contains(fragment.as_str()))
 }
 
 /// Refuse a *redacted* annotation that still contains a locator fragment.
@@ -1551,7 +1619,10 @@ fn contains_fragment_any(text: &str, fragments: &[String]) -> bool {
 /// secret on the next pass, so a stored copy breaks the canonical fixed point.
 /// No length floor here (R2-INF-CANON-03 (b) scope note -- see
 /// `contains_fragment_any`).
-fn reject_fragments_in_annotations(annotations: &[Annotation], fragments: &[String]) -> Result<()> {
+fn reject_fragments_in_annotations(
+    annotations: &[Annotation],
+    fragments: &[(NodeId, String)],
+) -> Result<()> {
     for annotation in annotations {
         let hit = match &annotation.kind {
             AnnotationKind::Intent(text) => contains_fragment_any(text, fragments),
@@ -1567,7 +1638,7 @@ fn reject_fragments_in_annotations(annotations: &[Annotation], fragments: &[Stri
 
 fn reject_fragments_in_provenance(
     provenance: Option<&Provenance>,
-    fragments: &[String],
+    fragments: &[(NodeId, String)],
 ) -> Result<()> {
     let Some(provenance) = provenance else {
         return Ok(());
@@ -1656,7 +1727,7 @@ fn reject_fragments_in_labels(
     nodes: &[Inode],
     bindings: &[(String, NodeId)],
     annotations: &[Annotation],
-    fragments: &[String],
+    fragments: &[(NodeId, String)],
 ) -> Result<()> {
     let mut hit = bindings
         .iter()
@@ -1675,7 +1746,13 @@ fn reject_fragments_in_labels(
                 ..
             } => contains_fragment(name, fragments),
             Inode::Blob { media_type, .. } => contains_fragment(media_type, fragments),
-            Inode::Ident(text) => contains_fragment(text, fragments),
+            // R2-INF-CANON-03 rework 1, H1: a `Str` value is stored
+            // verbatim in the public string heap exactly like an `Ident`,
+            // so it is fragment-checked exactly like one. Before this
+            // arm a `Str` fell into `_ => false` below and its fragment
+            // was never checked (only a `Str` inside an annotation
+            // constraint expression was -- see the subtree walk below).
+            Inode::Str(text) | Inode::Ident(text) => contains_fragment(text, fragments),
             Inode::Constrained { constraint, .. } => match constraint {
                 Constraint::Enum(members) => members
                     .iter()

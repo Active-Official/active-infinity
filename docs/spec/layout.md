@@ -244,10 +244,12 @@ is redacted before the string heap is collected, so the unredacted copy is never
 interned. Structural names - table field names, binding names,
 unit names and an env variable's name - are schema, not free text, and are
 carried verbatim; a module that puts secret material into a name publishes that
-name, just as the secret table carries the secret itself — with one exception:
+name, just as the secret table carries the secret itself — with two exceptions:
 a name that IS a whole stored secret is refused at encode (`infinity/encode`,
 R2-INF-CANON-02) instead of being stored, because a label is a structural
-identifier and redacting it would change what the module means. A name that
+identifier and redacting it would change what the module means; and a name
+that contains a stored secret fragment is refused under the fragment rule
+below. A name that
 merely CONTAINS a whole secret as a substring is still stored verbatim: the
 refusal is whole-secret equality only, so a `strings` scan of the image still
 reads the secret out of such a name. That gap is a recorded residual risk (see
@@ -258,10 +260,42 @@ heap (step 2 below).
 Stored metadata is redacted against **whole secrets** only. An interpolated
 locator contributes fragments (`"S"`, `"hunter-"`); rewriting every occurrence
 of a one-byte fragment in prose would destroy the annotation, and a fragment
-inside `***SECRET***` could not be marked at all. The fragments are still
-removed from the public string heap and still hidden by every export; a consumer
-that wants prose-level redaction of fragments applies the projection rule to the
-decoded module (`interop::to_redacted_json` or `interop::provenance_json_for`).
+inside `***SECRET***` could not be marked at all. The fragments are removed
+from the public string heap as locator literals -- promotion moves each
+literal part into the secret heap -- and stay hidden by every export; a
+consumer that wants prose-level redaction of fragments applies the
+projection rule to the decoded module (`interop::to_redacted_json` or
+`interop::provenance_json_for`).
+
+The encode-time fragment rule (R2-INF-CANON-03) is:
+
+- Structural text -- every string the image stores verbatim and never
+  redacts: table and schema-table field names, binding names, unit names,
+  env names, media types, `Str` and `Ident` values, constraint strings,
+  patch paths, enum members, and interpolation literals -- is refused at
+  encode when it contains a stored fragment of at least 4 bytes, or when
+  it contains at least two distinct fragments from one interpolation.
+  `Str` values are checked exactly like `Ident` values: both are stored
+  verbatim in the public string heap. The 4-byte floor is on the check,
+  not on the secret: below-floor fragments stay secret material for
+  exports.
+- Stored metadata prose -- annotation text and constraint sources,
+  provenance, and schema-field deprecation notes -- is refused at encode
+  when it contains a stored fragment of any length, with no floor. The
+  floor does not apply here because a fragment in prose breaks the
+  canonical fixed point: on re-encode the promoted fragment is a whole
+  secret, so the prose is redacted (or the redaction refuses, when the
+  fragment sits inside the `***SECRET***` marker) and the re-encoded
+  image differs from, or fails against, the stored one, so `decode`
+  refuses it as not canonical. Labels are never redacted, so the floor
+  holds the fixed point for structural text.
+- Residual, stated explicitly: a structural text may still contain a
+  single below-floor fragment (at most 3 bytes) from one interpolation.
+  Only fragments the image actually stores veto the encode: a fragment
+  whose source interpolation is dropped by canonical numbering cannot
+  refuse it. The veto is encoder-only: `decode` cannot reject a
+  hand-crafted image whose label or `Str` carries a fragment, because
+  promotion erases the interpolation.
 
 ### 3.1a Reachability
 

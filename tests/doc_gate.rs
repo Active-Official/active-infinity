@@ -524,6 +524,9 @@ fn status_publishes_residual_risks_and_the_sign_off_block() {
         // R2-INF-CANON-02 rework 2 F6: the substring-label gap is a
         // documented residual risk, not a silent one.
         "A label containing a whole secret is stored verbatim",
+        // New finding CAND-CANON03-RW3-F2: the skeleton false-positive
+        // surface is a documented residual risk in STATUS, not a silent one.
+        "A short skeleton vetoes unrelated labels",
     ] {
         assert!(status.contains(phrase), "STATUS must contain {phrase}");
     }
@@ -1282,8 +1285,10 @@ fn layout_spec_states_the_fragment_veto_rule() {
     );
     // Rework 3, F-D: the accurate residual wording, asserted SCOPED to
     // section 3.1 (see flat_3_1 above) -- the skeleton rule, the
-    // per-image 2-byte exclusion and false-positive policy, and the two
-    // honest residuals (permuted reassembly, split skeleton).
+    // per-image 2-byte exclusion and false-positive policy, and the
+    // honest residuals (permuted reassembly, split skeleton; plus the
+    // split-of-a-fragment residual from new finding CAND-CANON03-RW3-F3,
+    // and the skeleton false-positive surface from CAND-CANON03-RW3-F2).
     assert!(
         flat_3_1.contains("The ordered concatenation of an interpolation's literal parts is itself a fragment (the skeleton)"),
         "layout spec section 3.1 must state the skeleton rule (rework 3, F-A)"
@@ -1305,6 +1310,26 @@ fn layout_spec_states_the_fragment_veto_rule() {
             "a skeleton split across heap entries whose parts are all below the per-image floor"
         ),
         "layout spec section 3.1 must state the split-skeleton residual honestly (rework 3, F-D)"
+    );
+    // New finding CAND-CANON03-RW3-F2: the skeleton false-positive
+    // surface and the decide-vs-document outcome (documented, not
+    // gated at 4 bytes -- gating it would reopen the F-A "abc" case).
+    assert!(
+        flat_3_1.contains("The skeleton has its own false-positive surface"),
+        "layout spec section 3.1 must state the skeleton false-positive surface (new finding CAND-CANON03-RW3-F2)"
+    );
+    assert!(
+        flat_3_1.contains(
+            "The chunk-rule participation of a 2-3 byte skeleton is deliberately NOT gated at 4 bytes"
+        ),
+        "layout spec section 3.1 must state the decide-vs-document outcome for the skeleton chunk-rule participation (new finding CAND-CANON03-RW3-F2)"
+    );
+    // New finding CAND-CANON03-RW3-F3: the split-of-a-fragment residual.
+    assert!(
+        flat_3_1.contains(
+            "any fragment/skeleton split across heap entries into pieces that are not whole fragments"
+        ),
+        "layout spec section 3.1 must state the split-of-a-fragment residual honestly (new finding CAND-CANON03-RW3-F3)"
     );
     assert!(
         flat.contains("The veto is encoder-only"),

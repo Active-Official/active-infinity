@@ -294,7 +294,23 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   stated plainly: the per-image rule still refuses two unrelated heap
   strings that each hold a 3-byte part of one interpolation (e.g.
   `"grid:"` and `"json:v1"` for `secret("id:"+x+":v1")`) -- that is the
-  price of keeping the split-leak closed. `Str` values are checked
+  price of keeping the split-leak closed for splits at part boundaries; a
+  split of a fragment itself is still uncatchable (see the residual
+  below). The skeleton has its own false-positive surface, and it is
+  DOCUMENTED, not gated: a 2-3 byte skeleton counts as a fragment of its
+  own length in the chunk rule, so an ordinary label holding it plus one
+  counted part refuses -- `secret("id"+x+"_")` with `id_token`,
+  `secret("sk"+x+"_")` with `task_summary`, `secret("on"+x+"e")` with
+  `phone`, and `secret("to"+x+"k")` with `token` all refuse, although
+  each label is unrelated to the secret; a label holding a skeleton of
+  at least 4 bytes refuses outright through the floor
+  (`secret("un"+x+"it")` with `unit`, `secret("api"+x+"_")` with
+  `api_key`). The chunk-rule participation of a 2-3 byte skeleton is
+  deliberately NOT gated at 4 bytes: gating it would reopen the F-A
+  case, where a 3-byte skeleton refuses through the chunk rule alongside
+  the part it contains (`secret("ab"+x+"c")` with label `"abc"`). The
+  price is stated here so the refusal of an ordinary label is a known
+  policy, not a surprise. `Str` values are checked
   exactly like `Ident` values: both are stored verbatim in the public
   string heap. The 4-byte floor is on the check, not on the secret:
   below-floor fragments stay secret material for exports.
@@ -327,9 +343,15 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   text holding only a 2-3 byte skeleton whose parts are all 1 byte
   still encodes too. What no substring rule can catch is a PERMUTED
   reassembly (the parts in a different order, e.g. `"bcda"` for
-  `secret("a"+x+"b"+y+"c"+z+"d")`), and a skeleton split across heap
+  `secret("a"+x+"b"+y+"c"+z+"d")`), a skeleton split across heap
   entries whose parts are all below the per-image floor, so no single
-  stored text contains it. Only fragments the image actually
+  stored text contains it, and any fragment/skeleton split across heap
+  entries into pieces that are not whole fragments, including a single
+  >=4-byte part -- e.g. `secret("hunter2"+x)` with labels `"xhunt"`
+  and `"er2x"` still encodes, because the per-image rule counts whole
+  fragments only and never sees substrings. A sound fix would need an
+  ordered-coverage rule over heap entries and a work budget, which is
+  out of scope for this round. Only fragments the image actually
   stores veto the encode: a fragment whose source interpolation is
   dropped by canonical numbering cannot refuse it. The veto is
   encoder-only: `decode` cannot reject a hand-crafted image whose label

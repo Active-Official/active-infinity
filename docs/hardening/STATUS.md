@@ -248,12 +248,32 @@ durable evidence, and the CI run is the remote oracle.
   alone (2-3 bytes) -- and any number of 1-byte parts, which never count
   toward a combination -- still lands in the public string heap, readable
   by a `strings` scan of the image. No substring rule can catch a
-  PERMUTED reassembly of an interpolation's literal parts, or a literal
+  PERMUTED reassembly of an interpolation's literal parts, a literal
   skeleton split across heap entries whose parts are all below the
-  per-image floor. Pinned by `single_chunk_fragment_still_encodes` (which
+  per-image floor, or any fragment/skeleton split across heap entries
+  into pieces that are not whole fragments, including a single >=4-byte
+  part (e.g. `secret("hunter2"+x)` with labels `"xhunt"` and `"er2x"`).
+  The per-image rule counts whole fragments only and never sees
+  substrings; a sound fix would need an ordered-coverage rule and a
+  work budget, and is out of scope for this round. Pinned by
+  `single_chunk_fragment_still_encodes` (which
   also carries the `"xhunx"` label: one counted part plus a 1-byte part)
   and `str_value_with_ubiquitous_short_parts_still_encodes` in
-  `tests/r2_inf_canon_03_tests.rs`.
+  `tests/r2_inf_canon_03_tests.rs`, and the split-of-a-fragment case by
+  `fragment_split_across_two_labels_is_a_documented_residual` in the same file.
+- **A short skeleton vetoes unrelated labels (documented false positive,
+  not a bug).** The R2-INF-CANON-03 skeleton (see `layout.md` §3.1)
+  counts as a fragment of its own length in the chunk rule, so an
+  ordinary label holding a 2-3 byte skeleton plus one counted part
+  refuses -- `secret("id"+x+"_")` with `id_token`,
+  `secret("sk"+x+"_")` with `task_summary`, `secret("on"+x+"e")` with
+  `phone`, and `secret("to"+x+"k")` with `token` -- and a label holding
+  a >=4-byte skeleton refuses outright through the floor
+  (`secret("un"+x+"it")` with `unit`, `secret("api"+x+"_")` with
+  `api_key`). The participation is deliberately not gated at 4 bytes:
+  gating it would reopen the F-A case (`secret("ab"+x+"c")` with label
+  `"abc"`). Pinned by `skeleton_false_positive_on_unrelated_label_is_documented`
+  in `tests/r2_inf_canon_03_tests.rs`.
 - **A `Binary`/`Unary` locator join leaks its joined literal.**
   (CAND-CANON03-RW1-B1.) Only `Interpolate` literal parts are fragment
   sources: a `Binary`/`Unary` locator operand is stored only as a whole

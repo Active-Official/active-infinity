@@ -110,6 +110,23 @@
 //! `single_chunk_fragment_still_encodes` (the advertised 1-byte-part
 //! case, previously described but not carried).
 //!
+//! NEW FINDING (CAND-CANON03-RW3-F1/F2/F3; review 4 of rework 3, NOT
+//! CLEAN: 3 MEDIUM). CANON-03 itself is CLOSED (rework 3 ae7ddee was the
+//! LAST round, round cap 3); this round fixes the three review-4 MEDIUMs
+//! as a new finding, then closes regardless. This file now also pins:
+//! the F4 occurrence rule through labels that are NOT the skeleton (a
+//! six-part label with separators between the parts, a repeated part
+//! occurring twice in one label, and -- the surgical pin -- a repeated
+//! 2-byte part occurring twice in one label, which the per-image rule
+//! cannot see and the floor cannot refuse), the per-image repeated-part
+//! case (one occurrence of a repeated part in each of two labels refuses
+//! through the multiplicity cap), the skeleton false-positive surface as
+//! DOCUMENTED policy (an ordinary label holding a 2-3 byte skeleton plus
+//! one counted part refuses, and a label holding a >= 4-byte skeleton
+//! refuses through the floor), and the split-OF-a-fragment residual (a
+//! single >= 4-byte part split across two labels still encodes, while
+//! the contiguous twin refuses).
+//!
 //! Scope note (deliberate): the p4a shape reaches the fragment check
 //! only on the `drop_unreachable` path. Default `encode()` refuses the
 //! module first at the INF-04 gate (`check_reachable` in
@@ -1142,6 +1159,317 @@ fn repeated_identical_parts_joined_are_refused() {
                 "F4 ({label}): a label holding the joined repeated parts must veto the encode"
             ),
         }
+    }
+}
+
+/// New finding CAND-CANON03-RW3-F1 (review 4, F1): the F4 occurrence
+/// rule is pinned by labels that are NOT the skeleton. Review 4 showed
+/// the two shapes that used to pin it no longer do:
+/// `chunked_fragments_in_a_label_are_refused` holds the label
+/// `"hunter2-prefix"`, which IS the skeleton of
+/// `"hun","ter","2","-pr","efi","x"` (so it now refuses through the
+/// 4-byte single-fragment floor), and
+/// `repeated_identical_parts_joined_are_refused` holds `"abab"` /
+/// `"xababx"`, which contain the skeleton `"abab"` of `"ab","ab"`.
+/// Mutations on ae7ddee proved the gap: `contains_chunked_fragments`
+/// returning false still passed 24/25, and forcing `occurrences` to 1
+/// in `src/canonical.rs` passed 25/25 -- counting by occurrences had
+/// zero positive coverage. Every shape below refuses ONLY through
+/// occurrence counting: no label contains the skeleton, and no fragment
+/// of at least 4 bytes occurs in any label, so the floor cannot refuse
+/// them. Shape 1 is the surgical pin: a repeated 2-byte part occurring
+/// twice in one label -- the per-image rule cannot see it (2-byte
+/// fragments are excluded there) and the floor cannot refuse it, so it
+/// fails under BOTH review mutations. Shapes 2 and 3 are the review's
+/// own examples (a repeated 3-byte part occurring twice; the six-part
+/// secret with separators between the parts); they still refuse
+/// per-image under the `occurrences = 1` mutation, so they pin
+/// occurrence counting as a property, not the per-text function alone.
+/// Do not "fix" any shape by making it encode.
+#[test]
+fn chunked_fragments_refused_by_occurrence_count_not_the_skeleton() {
+    // Shape 1: repeated 2-byte part, twice in one label.
+    let mut module = InfinityModule::new();
+    let x = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("ab".to_string()),
+            InterpPart::Expr(x),
+            InterpPart::Literal("ab".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("xab-abx".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F1 (repeated 2-byte part, two occurrences): refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F1 (repeated 2-byte part, two occurrences): refusal must be the fragment veto, got {error}"
+            );
+            println!("F1 (repeated 2-byte part, two occurrences): refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!(
+            "F1 (repeated 2-byte part, two occurrences): a label holding two occurrences of a repeated part must veto the encode even though it is not the skeleton"
+        ),
+    }
+    // Shape 2: repeated 3-byte part, twice in one label (review example).
+    let mut module = InfinityModule::new();
+    let x = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("abc".to_string()),
+            InterpPart::Expr(x),
+            InterpPart::Literal("abc".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("xabc-abcx".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F1 (repeated 3-byte part, two occurrences): refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F1 (repeated 3-byte part, two occurrences): refusal must be the fragment veto, got {error}"
+            );
+            println!("F1 (repeated 3-byte part, two occurrences): refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!(
+            "F1 (repeated 3-byte part, two occurrences): a label holding two occurrences of a repeated part must veto the encode even though it is not the skeleton"
+        ),
+    }
+    // Shape 3: the six-part secret, label with separators between parts.
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("world".to_string()));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hun".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("ter".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("2".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("-pr".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("efi".to_string()),
+            InterpPart::Expr(name),
+            InterpPart::Literal("x".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let one = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("xhunxterx2x-prxrefix".to_string(), one),
+            ("token".to_string(), secret_ref),
+        ],
+    });
+    module.set_root(Some(root));
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F1 (six-part, non-skeleton label): refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F1 (six-part, non-skeleton label): refusal must be the fragment veto, got {error}"
+            );
+            println!("F1 (six-part, non-skeleton label): refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!(
+            "F1 (six-part, non-skeleton label): a label holding four counted parts must veto the encode even though it is not the skeleton"
+        ),
+    }
+}
+
+/// New finding CAND-CANON03-RW3-F1 (review 4, F1): the per-image
+/// repeated-part case. Parts `"abc","abc"` with labels `"xabcx"` /
+/// `"yabcy"` refuse through the per-image multiplicity cap: each label
+/// holds one occurrence of `"abc"`, so neither refuses per text (one
+/// counted match is not a combination, and no fragment of at least
+/// 4 bytes occurs in either label), but across the heap `"abc"` occurs
+/// twice, capped at its multiplicity 2 -- two counted matches, so the
+/// encode is refused. The case had no test before this round: the
+/// per-image rule's occurrence counting (the same F4 property as the
+/// per-text rule) was pinned only for distinct parts
+/// (`fragments_split_across_two_labels_are_refused`). Do not "fix" this
+/// test by making the shape encode.
+#[test]
+fn repeated_part_split_across_two_labels_is_refused_per_image() {
+    let module = interp_module(&["abc", "abc"], "world", &["xabcx", "yabcy"]);
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F1 (per-image repeated part): refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F1 (per-image repeated part): refusal must be the fragment veto, got {error}"
+            );
+            println!("F1 (per-image repeated part): refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!(
+            "F1 (per-image repeated part): two labels each holding one occurrence of a repeated part must veto the encode"
+        ),
+    }
+}
+
+/// New finding CAND-CANON03-RW3-F2 (review 4, F2): the skeleton
+/// false-positive surface, pinned as DOCUMENTED policy. A 2-3 byte
+/// skeleton counts as a fragment of its own length in the chunk rule,
+/// so an ordinary label holding it plus one counted part refuses --
+/// the first four rows refuse through the chunk rule (the label holds
+/// the 2-byte part and the 3-byte skeleton), the last two through the
+/// 4-byte floor (the label holds a >= 4-byte skeleton). Every label
+/// below is an ordinary identifier unrelated to the secret, and every
+/// shape encoded before rework 3 added the skeleton. The decision is
+/// DOCUMENT, not gate: the chunk-rule participation of a 2-3 byte
+/// skeleton stays, because gating it at 4 bytes would reopen the F-A
+/// case (`secret("ab"+x+"c")` with label `"abc"` refuses through the
+/// chunk rule). The policy is stated in `docs/spec/layout.md` section
+/// 3.1 and `docs/hardening/STATUS.md`; do not "fix" this test by making
+/// any row encode without a coordinator decision to change the policy.
+/// The secret field is named `"secret"` (not `"token"`) so the `"token"`
+/// label in row 4 does not collide with it.
+#[test]
+fn skeleton_false_positive_on_unrelated_label_is_documented() {
+    // (literals, label): rows 1-4 refuse via the chunk rule, rows 5-6
+    // via the 4-byte floor on the skeleton.
+    let cases: [(&[&str], &str); 6] = [
+        (&["id", "_"], "id_token"),
+        (&["sk", "_"], "task_summary"),
+        (&["on", "e"], "phone"),
+        (&["to", "k"], "token"),
+        (&["un", "it"], "unit"),
+        (&["api", "_"], "api_key"),
+    ];
+    for (literals, label) in cases {
+        let mut module = InfinityModule::new();
+        let mut parts: Vec<InterpPart> = Vec::new();
+        for (i, lit) in literals.iter().enumerate() {
+            if i > 0 {
+                let target = module.push(Inode::Str("world".to_string()));
+                parts.push(InterpPart::Expr(target));
+            }
+            parts.push(InterpPart::Literal(lit.to_string()));
+        }
+        let interp = module.push(Inode::Interpolate { parts });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        let one = module.push(Inode::Int(1));
+        let root = module.push(Inode::Table {
+            fields: vec![(label.to_string(), one), ("secret".to_string(), secret_ref)],
+        });
+        module.set_root(Some(root));
+        match encode(&module) {
+            Err(error) => {
+                assert_eq!(
+                    error.code(),
+                    "infinity/encode",
+                    "F2 ({label}): refusal must be infinity/encode, got {error}"
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("a secret fragment occurs in stored text"),
+                    "F2 ({label}): refusal must be the fragment veto, got {error}"
+                );
+                println!("F2 ({label}): refused with infinity/encode: {error}");
+            }
+            Ok(_) => panic!(
+                "F2 ({label}): an ordinary label holding a short skeleton plus one counted part must still veto the encode (documented false-positive policy)"
+            ),
+        }
+    }
+}
+
+/// New finding CAND-CANON03-RW3-F3 (review 4, F3): a split OF a
+/// fragment itself is a DOCUMENTED residual, pinned. The per-image rule
+/// counts whole fragments only and never sees substrings, so a single
+/// part split across two heap entries still encodes even though the
+/// part is >= 4 bytes: `secret("hunter2"+x)` with labels `"xhunt"` and
+/// `"er2x"` encodes, while the contiguous twin `"xhunter2x"` refuses
+/// through the 4-byte floor (the control below proves the test would
+/// catch a fix that refused the split). The multiplicity cap makes a
+/// single part count at most once, so "the split-leak stays closed" in
+/// `docs/spec/layout.md` section 3.1 holds only for splits at part
+/// boundaries. A sound fix would need an ordered-coverage rule over
+/// heap entries and a work budget, which is out of scope for this
+/// round; the residual wording is in section 3.1 and
+/// `docs/hardening/STATUS.md`. Do not "fix" this test by refusing the
+/// encode.
+#[test]
+fn fragment_split_across_two_labels_is_a_documented_residual() {
+    let module = interp_module(&["hunter2"], "world", &["xhunt", "er2x"]);
+    let result = encode(&module);
+    assert!(
+        result.is_ok(),
+        "F3 residual: a single >= 4-byte part split across two labels must still encode: {:?}",
+        result.err()
+    );
+    let image = result.expect("F3 residual encode succeeded above");
+    assert!(
+        image.windows(5).any(|window| window == b"xhunt")
+            && image.windows(4).any(|window| window == b"er2x"),
+        "F3 residual: the raw image must still carry both split labels (that is the residual being pinned)"
+    );
+    let decoded = decode(&image).expect("decode the encoded image");
+    assert_eq!(
+        encode(&decoded).expect("re-encode"),
+        image,
+        "encode(decode(image)) must equal image"
+    );
+    // Contiguous control: the same part in one label refuses.
+    let module = interp_module(&["hunter2"], "world", &["xhunter2x"]);
+    match encode(&module) {
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "F3 control: refusal must be infinity/encode, got {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("a secret fragment occurs in stored text"),
+                "F3 control: refusal must be the fragment veto, got {error}"
+            );
+            println!("F3 control: refused with infinity/encode: {error}");
+        }
+        Ok(_) => panic!("F3 control: the contiguous twin of a split part must veto the encode"),
     }
 }
 

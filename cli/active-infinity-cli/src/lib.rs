@@ -1251,16 +1251,27 @@ fn require_store_root() -> bool {
 /// with the retrieved image. So once the temp file is created, its real
 /// parent directory is canonicalized and compared against the canonical
 /// root; if it resolves inside the root the temp is removed and the write
-/// is refused. That closes the window on Unix: a swap before creation is
-/// caught by the canonical parent, and a swap after creation leaves the
-/// rename with no source (the temp name cannot be planted in a root no
-/// other local user can write -- on Unix `Store::open` refuses a
-/// group- or world-writable root, and that refusal is a mode-bit test
-/// only: a `0755` root with a POSIX ACL granting another user `rwx`
-/// passes it). On Windows the refusal does not exist (R2-INF-CLI-03
-/// rework 2, F1): `Store::open` accepts any root, and the directory
-/// inherits the parent ACL, so a shared Windows root leaves the
-/// post-creation swap open as a documented residual (see
+/// is refused. The re-check closes the window on Linux as far as the
+/// mode-bit test reaches: a swap before creation is caught by the
+/// canonical parent. A swap after creation is a different matter -- it
+/// needs write access to the destination's parent directory, and the
+/// root check says nothing about that directory. What `Store::open`
+/// refuses on Linux is a group- or world-writable root, and that refusal
+/// is a mode-bit test only (`mode & 0o022`). POSIX.1e stores the ACL
+/// mask in the mode group bits, so a POSIX ACL grant that needs a mask
+/// write shows up there and is refused with it: a `0755` root with a
+/// POSIX ACL granting another user `rwx` is refused on Linux, not passed
+/// (CAND-R2-INF-CLI03-R3-F3 -- the rework-2 comment had this backwards:
+/// the grant forces the mask to `rwx`, `stat` shows `0775`). What the
+/// mode-bit test cannot see is the same residual as on Windows:
+/// non-POSIX ACLs -- macOS (`chmod +a "everyone allow write"` leaves
+/// `0755`), NFSv4/SMB mounts -- and a writable parent directory of the
+/// destination. On macOS `Store::open` accepts such a root (the test is
+/// `cfg(unix)`, so macOS runs the same mode-bit test), and the
+/// post-creation swap stays open there. On Windows the refusal does not
+/// exist at all (R2-INF-CLI-03 rework 2, F1): `Store::open` accepts any
+/// root, and the directory inherits the parent ACL, so a shared Windows
+/// root leaves the post-creation swap open as a documented residual (see
 /// `docs/spec/store.md`); the damage is bounded, because a substituted
 /// object fails the content-hash check and `get` reports it as absent or
 /// unreadable. All other call sites pass `None`: no store is in play there.

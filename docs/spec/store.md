@@ -29,14 +29,22 @@ Store::len() / Store::try_len()
 - Only regular files are objects. A symbolic link at an object or envelope path
   is refused, and `Store::open` refuses a root that is a symbolic link or not a
   directory.
-- On Windows the group- or world-writable check does not exist: `Store::open`
-  accepts a root any local user can write, because the check is a Unix
-  mode-bit test only and a Windows directory inherits its parent ACL. A real
-  check would need a DACL read, which `#![forbid(unsafe_code)]` and no new
-  dependency blocks, so a shared Windows root stays a documented residual:
-  the post-creation temp-name swap the CLI's re-check closes on Unix stays
-  open there, bounded because a substituted object fails the content-hash
-  check and `get` reports it as absent or unreadable.
+- On Windows the group- or world-writable check does not exist:
+  `Store::open` accepts a root any local user can write, because a
+  Windows directory inherits its parent ACL. The check itself is a
+  mode-bit test only (`mode & 0o022`): on Linux it refuses such a root,
+  but it cannot see non-POSIX ACLs -- macOS (`chmod +a "everyone allow
+  write"` leaves `0755`), NFSv4/SMB mounts -- or a writable parent directory
+  of the destination, which the root check says nothing about.
+  On macOS `Store::open` accepts such a root (the test is `cfg(unix)`),
+  so the post-creation temp-name swap the CLI's re-check closes on Linux
+  stays open there, the same residual as on Windows. A real Windows
+  check would need a DACL read; the project declines that as a policy choice
+  (it forbids `unsafe` in its own code and adds no new dependency for this),
+  not because it is technically impossible -- a dependency may use `unsafe`
+  internally. A shared root therefore stays a documented residual
+  on Windows and on macOS, bounded because a substituted object fails the
+  content-hash check and `get` reports it as absent or unreadable.
 - One object has one envelope: re-storing the identical `SignedImage` is a
   no-op; a second envelope for the same image (another signer, another
   signature) is refused rather than replacing evidence a reader may have pinned.

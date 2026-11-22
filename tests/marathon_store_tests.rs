@@ -237,6 +237,48 @@ fn assert_no_broad_ace(path: &Path) {
     }
 }
 
+/// Grant Everyone write access on `path` (macOS only), via `chmod +a`.
+/// The ACE lives in a layer separate from the POSIX mode bits, so the
+/// mode stays `0755` (CAND-R2-INF-CLI03-R3-F3). Panics when `chmod`
+/// cannot run or the grant fails: a test that cannot broaden the root
+/// must fail closed, not pass vacuously.
+#[cfg(target_os = "macos")]
+fn grant_everyone_write_macos(path: &Path) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg("everyone allow write")
+        .arg(path)
+        .output()
+        .expect("spawn chmod");
+    assert!(
+        output.status.success(),
+        "chmod +a grant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The ACL entries on `path`, via `ls -le` (macOS only): one `N: ...`
+/// line per ACE, e.g. `0: group:everyone allow write`. The tripwire in
+/// the test matches on the `everyone allow write` substring, which is
+/// present in either rendering (`everyone` or `group:everyone`). Panics
+/// when `ls` cannot run or the query fails: a test that cannot inspect
+/// the ACL must fail closed, not pass vacuously.
+#[cfg(target_os = "macos")]
+fn acl_entries_macos(path: &Path) -> String {
+    let output = std::process::Command::new("ls")
+        .arg("-le")
+        .arg(path)
+        .output()
+        .expect("spawn ls");
+    assert!(
+        output.status.success(),
+        "ls -le failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// Grant Everyone full control on `path` (Windows only). SID form, as in
 /// the CLI tests' `grant_everyone_read` (XPL-INF-07).
 #[cfg(windows)]
@@ -421,6 +463,34 @@ fn a_group_or_world_writable_root_is_refused() {
         // writability lets another user plant or replace objects.
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
         Store::open(&root).expect("a 0755 root is accepted");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // CAND-R2-INF-CLI03-R3-F3: macOS ACLs are not visible to the
+        // mode-bit test -- `chmod +a "everyone allow write"` leaves the
+        // mode at `0755`, so `Store::open` accepts the broadened root
+        // (the test is `cfg(unix)`). This arm pins that boundary the
+        // way the Windows arm pins its own: the root really is broadened
+        // (the ACE is verified via `ls -le`), the store still opens and
+        // round-trips, and if a DACL-style check ever lands this test
+        // must flip to assert the refusal. Compile-verified only: no Mac
+        // exists in the lab, so this arm has never executed (see the fix
+        // record); the gates-macos CI job runs it on every push.
+        use std::os::unix::fs::PermissionsExt;
+        grant_everyone_write_macos(&root);
+        assert!(
+            acl_entries_macos(&root).contains("everyone allow write"),
+            "the chmod +a grant did not land; the tripwire is vacuous"
+        );
+        let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "a macOS ACL grant leaves the mode bits at 0755"
+        );
+        let store = Store::open(&root).expect("a broadened root is accepted on macOS");
+        let image = encode(&module()).expect("encode");
+        let hash = store.put(&image).expect("put");
+        assert_eq!(store.get(&hash).expect("get"), image);
     }
     #[cfg(windows)]
     {

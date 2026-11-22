@@ -1400,11 +1400,14 @@ fn layout_spec_states_the_fragment_scan_budget() {
 /// R2-INF-CLI-03 rework 2 (F1): `docs/spec/store.md` records the Windows
 /// gap as a documented residual -- on Windows `Store::open` accepts a root
 /// any local user can write, because the group- or world-writable check is
-/// a Unix mode-bit test and Windows inherits the parent ACL. The Unix pin
+/// a mode-bit test and Windows inherits the parent ACL. The Unix pin
 /// lives in `tests/marathon_store_tests.rs`
 /// (`a_group_or_world_writable_root_is_refused`, Unix arm: a `0o777` root
 /// is refused with `infinity/store`); this gate pins the spec side, so the
 /// residual cannot drift out of the documentation silently.
+/// (CAND-R2-INF-CLI03-R3-F3: the broader residual -- macOS/NFSv4/SMB
+/// ACLs and a writable destination parent -- is pinned by
+/// `store_spec_and_cli_comment_state_the_non_posix_acl_residual` below.)
 #[test]
 fn store_spec_documents_the_windows_writable_root_gap() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1419,6 +1422,76 @@ fn store_spec_documents_the_windows_writable_root_gap() {
     assert!(
         spec.contains("documented residual"),
         "store spec must mark the Windows gap as a documented residual"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F3: the re-check's "closes the window on Unix"
+/// claim was false, and the spec carried it. The mode-bit test cannot see
+/// non-POSIX ACLs (macOS, NFSv4/SMB) or a writable destination parent, so
+/// the residual is broader than Windows -- and the `lib.rs` comment said
+/// the POSIX-ACL example backwards (a `0755` root with a POSIX ACL
+/// granting another user `rwx` is refused on Linux: the grant forces the
+/// mask to `rwx`, `stat` shows `0775`). This gate pins the corrected
+/// wording on both sides: the spec states the broader residual and scopes
+/// the closure to Linux, and the CLI comment states the corrected POSIX
+/// rule. The macOS execution pin lives in `tests/marathon_store_tests.rs`
+/// (`a_group_or_world_writable_root_is_refused`, macOS arm).
+#[test]
+fn store_spec_and_cli_comment_state_the_non_posix_acl_residual() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("mode-bit test only"),
+        "store spec must state that the writable-root check is a mode-bit test only"
+    );
+    assert!(
+        spec.contains("closes on Linux"),
+        "store spec must scope the re-check's closure to Linux, not Unix"
+    );
+    assert!(
+        !spec.contains("closes on Unix"),
+        "store spec must not keep the false 'closes on Unix' claim"
+    );
+    assert!(
+        spec.contains("macOS"),
+        "store spec must name macOS among the mode-bit blind spots"
+    );
+    assert!(
+        spec.contains("NFSv4"),
+        "store spec must name NFSv4 mounts among the mode-bit blind spots"
+    );
+    assert!(
+        spec.contains("writable parent directory"),
+        "store spec must name a writable destination parent among the mode-bit blind spots"
+    );
+    assert!(
+        spec.contains("policy choice"),
+        "store spec must state that declining the DACL read is a policy choice, not a technical block"
+    );
+    assert!(
+        !spec.contains("forbid(unsafe_code)"),
+        "store spec must not present the unsafe ban as a technical block on the DACL read"
+    );
+    let lib = fs::read_to_string(repo_path("cli/active-infinity-cli/src/lib.rs"))
+        .expect("cli lib.rs exists");
+    assert!(
+        lib.contains("is refused on Linux, not passed"),
+        "cli comment must state the corrected POSIX-ACL rule (rwx grant is refused, not passed)"
+    );
+    assert!(
+        lib.contains("non-POSIX ACLs"),
+        "cli comment must name non-POSIX ACLs as the mode-bit blind spot"
+    );
+    assert!(
+        lib.contains("chmod +a \"everyone allow write\""),
+        "cli comment must name the macOS ACL grant that leaves 0755"
+    );
+    assert!(
+        !lib.contains("That closes the window on Unix"),
+        "cli comment must not keep the false 'closes the window on Unix' claim"
+    );
+    assert!(
+        !lib.contains("`rwx`\n/// passes it)"),
+        "cli comment must not keep the inverted POSIX-ACL example"
     );
 }
 

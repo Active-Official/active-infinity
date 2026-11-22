@@ -709,6 +709,93 @@ fn store_get_refuses_output_that_is_a_link_to_a_stored_object() {
     assert_eq!(fs::read(&object).expect("stored object"), bytes);
 }
 
+/// R2-INF-CLI-03 rework 2 (F2): a `store get --output` under a
+/// case-variant spelling of the root is refused (exit 2) and writes
+/// nothing. The refusal contract holds for case-variant spellings, not
+/// just exact ones: `--root <dir>/NewStore` with
+/// `--output <dir>/newstore/restored.ainf`.
+///
+/// Which layer refuses it, stated honestly: the PRE-check catches this
+/// spelling today. `resolve_output_path` canonicalizes the longest
+/// existing ancestor, and the root exists by the time `get` runs, so the
+/// case is repaired before the comparison -- the re-check-neutered
+/// control in the checks log still refuses with exit 2. This test
+/// therefore pins the refusal contract for case-variant spellings, not
+/// the re-check; the re-check pin is the `store_get_output` unit test
+/// in `src/lib.rs`, which fails if the helper stops passing the root or
+/// the re-check is removed. (The review's `..` twin does not exist as a
+/// deterministic re-check test on either platform: `create_dir_all`
+/// collapses `a/b/../c` to `a/c` -- probed, checks-log runs 02/05c --
+/// so a `get` that can reach the write already has its root
+/// canonicalized at the pre-check; the re-check's remaining value is
+/// anti-race, which no deterministic test can pin.)
+#[test]
+#[cfg(windows)]
+fn store_get_refuses_case_variant_output_into_the_store_root() {
+    let dir = sandbox("store-get-output-case");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(85);
+    write(&image_path, &bytes);
+    let store = dir.join("NewStore");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    // A fresh name under the case-variant spelling of the root. The
+    // name is fresh so nothing on disk pre-repairs the case at the
+    // file level; the directory itself exists (it IS the store, seen
+    // case-insensitively), so the pre-check's canonicalization of the
+    // longest existing ancestor repairs the case and refuses.
+    let out = dir.join("newstore").join("restored.ainf");
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        out.to_str().expect("out path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // Nothing was written: the fresh name does not exist, and the store
+    // still holds the object byte-identical.
+    assert!(
+        !out.exists(),
+        "the refused write must not create the output file"
+    );
+    assert_eq!(
+        fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
+        bytes
+    );
+
+    // Control: the same bytes to a genuinely outside path succeed.
+    let restored = dir.join("restored.ainf");
+    let get = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
 #[test]
 fn proof_issue_and_verify_round_trip() {
     let dir = sandbox("proof");

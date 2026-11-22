@@ -304,7 +304,7 @@ fn store_command(args: &[String]) -> Result<(), String> {
             let root = store_root(&flags)?;
             ensure_output_outside_store(&root, flags.get("--output").map(String::as_str))?;
             // Borrowed, not moved: the root is still needed below, where
-            // the `get` call site passes it to `write_output` for the
+            // the `get` call site passes it to `store_get_output` for the
             // rework-1 containment re-check.
             let store = Store::open(root.as_str())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
@@ -343,13 +343,14 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     .get(&hash)
                     .map_err(|error| format!("{}: {error}", error.code()))?
             };
-            // R2-INF-CLI-03 rework 1 (F1): pass the root so `write_output`
-            // re-checks containment against the temp file's real parent --
-            // the pre-write check above ran before the store read.
-            write_output(
+            // R2-INF-CLI-03 rework 2 (F2): route through `store_get_output`
+            // so the root is structurally forced into `write_output`'s
+            // re-check -- the pre-write check above ran before the store
+            // read, and it resolves the not-yet-created root lexically.
+            store_get_output(
+                root.as_str(),
                 flags.get("--output").map(String::as_str),
                 &image,
-                Some(root.as_str()),
             )
         }
         "signature" => {
@@ -1127,6 +1128,17 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The `store get` write path (R2-INF-CLI-03 rework 2, F2): route the
+/// write through this helper so the forbidden root is structurally forced
+/// into `write_output` -- no `store get` call site can pass `None` and
+/// silently drop the re-check. The re-check is the authoritative
+/// containment gate: the pre-write check resolves the not-yet-created root
+/// lexically and a mistyped spelling can pass it, while the re-check
+/// re-resolves the root after `Store::open`, when the root exists.
+fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    write_output(output, bytes, Some(root))
+}
+
 /// Write `bytes` to `--output`, or to stdout when no output is given.
 ///
 /// The write goes through a temp file plus an atomic rename, so a crash
@@ -1139,11 +1151,19 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// with the retrieved image. So once the temp file is created, its real
 /// parent directory is canonicalized and compared against the canonical
 /// root; if it resolves inside the root the temp is removed and the write
-/// is refused. That closes the window: a swap before creation is caught by
-/// the canonical parent, and a swap after creation leaves the rename with
-/// no source (the temp name cannot be planted in a root no other local
-/// user can write -- `Store::open` refuses a group- or world-writable
-/// root). All other call sites pass `None`: no store is in play there.
+/// is refused. That closes the window on Unix: a swap before creation is
+/// caught by the canonical parent, and a swap after creation leaves the
+/// rename with no source (the temp name cannot be planted in a root no
+/// other local user can write -- on Unix `Store::open` refuses a
+/// group- or world-writable root, and that refusal is a mode-bit test
+/// only: a `0755` root with a POSIX ACL granting another user `rwx`
+/// passes it). On Windows the refusal does not exist (R2-INF-CLI-03
+/// rework 2, F1): `Store::open` accepts any root, and the directory
+/// inherits the parent ACL, so a shared Windows root leaves the
+/// post-creation swap open as a documented residual (see
+/// `docs/spec/store.md`); the damage is bounded, because a substituted
+/// object fails the content-hash check and `get` reports it as absent or
+/// unreadable. All other call sites pass `None`: no store is in play there.
 fn write_output(
     output: Option<&str>,
     bytes: &[u8],
@@ -1270,6 +1290,10 @@ fn ensure_distinct(input: &str, output: Option<&str>) -> Result<(), String> {
 /// refusal leaves no partial state behind -- not even `write_output`'s temp
 /// file, and not even a store directory. A path that cannot be resolved
 /// fails closed: the read is refused rather than risking the store.
+/// This is an early, best-effort refusal that creates no state: it
+/// resolves the not-yet-created root lexically, so a mistyped spelling
+/// can pass it, and the re-check in `write_output` is the gate
+/// (R2-INF-CLI-03 rework 2, F2).
 fn ensure_output_outside_store(root: &str, output: Option<&str>) -> Result<(), String> {
     let Some(output) = output else {
         return Ok(());
@@ -1613,6 +1637,59 @@ mod tests {
             Some(control.to_str().expect("control path")),
             b"retrieved image",
             Some(root.to_str().expect("root path")),
+        )
+        .expect("control write");
+        assert_eq!(
+            fs::read(&control).expect("control read"),
+            b"retrieved image".to_vec()
+        );
+    }
+
+    /// R2-INF-CLI-03 rework 2 (F2): the `store get` write path goes
+    /// through `store_get_output`, so the forbidden root is structurally
+    /// forced into `write_output`'s re-check. This pins the wiring
+    /// the review found unpinned: if the helper stopped passing the
+    /// root (or the re-check were removed), the write through the link
+    /// would succeed and this test would fail at the refusal
+    /// assertion. The link is the deterministic stand-in for a
+    /// destination directory swapped into the root after the
+    /// pre-write check, exactly as in the rework-1 unit test -- the
+    /// difference is the call under test: the helper `store get`
+    /// actually uses, not `write_output` called directly.
+    #[test]
+    fn store_get_output_refuses_a_write_through_a_link_into_the_root() {
+        let dir = temp_dir("store-get-output-forbidden-root");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("forbidden root");
+        let outside = dir.path.join("export");
+        fs::create_dir_all(&outside).expect("export dir");
+        link_dir(&root, &outside.join("link"));
+
+        let through_link = outside.join("link").join("out.ainf");
+        let refused = store_get_output(
+            root.to_str().expect("root path"),
+            Some(through_link.to_str().expect("output path")),
+            b"retrieved image",
+        );
+        let Err(error) = refused else {
+            panic!("store_get_output through a link into the root must refuse");
+        };
+        assert!(
+            error.contains("must not be inside the store root"),
+            "unexpected refusal: {error}"
+        );
+        assert!(
+            fs::read_dir(&root).expect("read root").next().is_none(),
+            "the refused write must leave the root empty"
+        );
+
+        // Control: the same bytes to a genuinely outside path, through
+        // the same helper, succeed -- the helper does not over-refuse.
+        let control = outside.join("out.ainf");
+        store_get_output(
+            root.to_str().expect("root path"),
+            Some(control.to_str().expect("control path")),
+            b"retrieved image",
         )
         .expect("control write");
         assert_eq!(

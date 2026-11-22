@@ -1340,3 +1340,28 @@ fn layout_spec_states_the_fragment_veto_rule() {
         "layout spec section 3.1 must not keep the stale claim that fragments are still removed from the public string heap"
     );
 }
+
+/// R2-INF-CLI-03 rework 2 (F1): `docs/spec/store.md` records the Windows
+/// gap as a documented residual -- on Windows `Store::open` accepts a root
+/// any local user can write, because the group- or world-writable check is
+/// a Unix mode-bit test and Windows inherits the parent ACL. The Unix pin
+/// lives in `tests/marathon_store_tests.rs`
+/// (`a_group_or_world_writable_root_is_refused`, Unix arm: a `0o777` root
+/// is refused with `infinity/store`); this gate pins the spec side, so the
+/// residual cannot drift out of the documentation silently.
+#[test]
+fn store_spec_documents_the_windows_writable_root_gap() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("On Windows the group- or world-writable check does not exist"),
+        "store spec must record that the writable-root check does not exist on Windows"
+    );
+    assert!(
+        spec.contains("inherits its parent ACL"),
+        "store spec must state that a Windows directory inherits its parent ACL"
+    );
+    assert!(
+        spec.contains("documented residual"),
+        "store spec must mark the Windows gap as a documented residual"
+    );
+}

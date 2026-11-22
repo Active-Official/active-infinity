@@ -2239,15 +2239,22 @@ fn closed_stdout_validate_exits_zero_without_panic() {
 /// R2-INF-CLI-04 rework 1 (CAND-R2-INF-CLI04-R1-F3): only EPIPE is a quiet
 /// success -- any other stdout write error is still reported. `/dev/full`
 /// fails every write with ENOSPC ("No space left on device"), so `validate`
-/// must exit 1 with no panic. A fail-open `Err(_) => Ok(())` in `print_line`
-/// (lib.rs:62) would exit 0 here and this test would catch it, while the
+/// must exit 1 with no panic. A fail-open `Err(_) => Ok(())` in `write_stdout`
+/// (lib.rs:70) would exit 0 here and this test would catch it, while the
 /// three EPIPE tests above would stay green under that edit -- this test is
 /// the pin for the fail-closed half of the helper.
 ///
 /// Unix-only: `/dev/full` does not exist on Windows, and the test is
 /// verified on a Linux leg (see the rework record), not on this host. The
 /// device must be opened for *writing*: a read-only open would fail writes
-/// with EBADF instead of ENOSPC and pin the wrong error.
+/// with EBADF instead of ENOSPC and pin the wrong error -- for the ENOSPC
+/// claim this test makes. That is not a ban on read-only handles: the
+/// portable `read_only_stdout_exits_one_without_panic` test below hands the
+/// child a read-only file on purpose, because there the property under test
+/// is "any non-EPIPE error is reported", and on Windows ERROR_ACCESS_DENIED
+/// is exactly such an error (R2-INF-CLI-04 rework 2, F2). On Unix the same
+/// handle pins nothing -- std swallows EBADF on the stdout path -- so that
+/// test is Windows-only; the `/dev/full` legs pin the property on Linux.
 #[cfg(unix)]
 #[test]
 fn validate_to_full_stdout_exits_one_without_panic() {
@@ -2280,4 +2287,122 @@ fn validate_to_full_stdout_exits_one_without_panic() {
         err.contains("No space left on device"),
         "stderr must report the write error, got: {err}"
     );
+}
+
+/// R2-INF-CLI-04 rework 2 (CAND-R2-INF-CLI04-R2-F1): the sibling fail-closed
+/// path in `write_output` is pinned the same way as `print_line`. `encode`
+/// with no `--output` writes the image bytes to stdout through `write_output`
+/// (via the shared `write_stdout` helper); `/dev/full` fails every write with
+/// ENOSPC, so it must exit 1 with no panic. A fail-open `Err(_) => Ok(())`
+/// in the shared helper would exit 0 here and this test would catch it, while
+/// the three EPIPE tests above would stay green under that edit -- this test
+/// is the pin for the fail-closed half of the binary-output path.
+///
+/// Unix-only: `/dev/full` does not exist on Windows, and the test is
+/// verified on a Linux leg (see the rework record), not on this host. The
+/// device must be opened for *writing*: a read-only open would fail writes
+/// with EBADF instead of ENOSPC and pin the wrong error for the ENOSPC claim.
+#[cfg(unix)]
+#[test]
+fn encode_to_full_stdout_exits_one_without_panic() {
+    let dir = sandbox("encode-dev-full");
+    let path = dir.join("small.active");
+    let source =
+        "[app]\nname = \"service-full\"\nhost = \"node-full.internal\"\nport = 8002\nratio = 7%\n";
+    write(&path, source.as_bytes());
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for writing");
+    let output = cli()
+        .args(["encode", path.to_str().expect("utf8 path")])
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "encode to /dev/full must exit 1, got {} (stderr: {})",
+        output.status,
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        !err.contains("panicked"),
+        "stderr must not contain a panic: {err}"
+    );
+    assert!(
+        err.contains("No space left on device"),
+        "stderr must report the write error, got: {err}"
+    );
+}
+
+/// R2-INF-CLI-04 rework 2 (CAND-R2-INF-CLI04-R2-F2): the fail-closed pin
+/// must exist off Linux too. On Windows a read-only file handed to the child
+/// as stdout fails every write with ERROR_ACCESS_DENIED, so both `validate`
+/// (the `print_line` path) and `encode` (the `write_output` path) must exit
+/// 1 with no panic. This pins the property under test ("any non-EPIPE
+/// stdout write error is reported") on Windows, where the error surfaces
+/// (AGENTS.md: "Do not disable invariant tests" -- keep an equivalent gate
+/// in CI; the `cli-windows` job runs this test).
+///
+/// Windows-only, deliberately -- NOT a portable leg, and the rework record
+/// proves why the review's portable leg cannot exist: on Unix the same
+/// read-only handle does NOT fail. Rust std swallows EBADF on the stdout
+/// path (`io::stdout().lock().write_all(..).and_then(flush)` returns Ok
+/// for a read-only fd 1, while a raw-fd write fails EBADF and `echo` to the
+/// same fd fails EBADF), so the child exits 0 and no test through std
+/// stdout can observe the error. The `/dev/full` legs above pin the same
+/// property on Linux with ENOSPC, which std does report. See the rework
+/// record for the probe transcripts (linux-probe-rust-stdout-2/4).
+#[cfg(windows)]
+#[test]
+fn read_only_stdout_exits_one_without_panic() {
+    let dir = sandbox("read-only-stdout");
+    let path = dir.join("canon.ainf");
+    write(&path, &image(0));
+    let source_path = dir.join("small.active");
+    let source =
+        "[app]\nname = \"service-ro\"\nhost = \"node-ro.internal\"\nport = 8001\nratio = 5%\n";
+    write(&source_path, source.as_bytes());
+    let readable = dir.join("readable.txt");
+    write(&readable, b"readable");
+    for args in [
+        ["validate", path.to_str().expect("utf8 path")],
+        ["encode", source_path.to_str().expect("utf8 path")],
+    ] {
+        let stdout_file = std::fs::File::open(&readable).expect("open readable for reading");
+        let output = cli()
+            .args(args)
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn cli");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{} with a read-only stdout must exit 1, got {} (stderr: {})",
+            args[0],
+            output.status,
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            !err.contains("panicked"),
+            "stderr must not contain a panic: {err}"
+        );
+        assert!(
+            err.contains("error:"),
+            "stderr must report the write error, got: {err}"
+        );
+        // The os-error code proves the exit 1 comes from the read-only
+        // stdout write itself, not from a setup failure (a parse error
+        // would also exit 1 with an `error:` line, but never with
+        // ERROR_ACCESS_DENIED).
+        assert!(
+            err.contains("(os error 5)"),
+            "stderr must report ERROR_ACCESS_DENIED, got: {err}"
+        );
+    }
 }

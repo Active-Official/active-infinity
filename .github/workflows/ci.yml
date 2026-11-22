@@ -729,6 +729,29 @@ jobs:
         working-directory: cli/active-infinity-cli
         run: cargo clippy --locked --all-targets -- -D warnings
 
+  cli-windows:
+    # R2-INF-CLI-04 rework 2 (F2): the CLI suite is platform-sensitive
+    # (closed-pipe semantics differ per OS), but the `cli` job runs only on
+    # ubuntu-latest and the workspace-excluded crate never reaches the
+    # `gates-windows` job. This job runs the same two steps on Windows so a
+    # Windows-only regression -- or a rewrite that also swallows
+    # ERROR_ACCESS_DENIED -- fails CI instead of passing silently
+    # (AGENTS.md: "Do not disable invariant tests" -- keep an equivalent
+    # gate in CI).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      # End-to-end CLI contract, Windows leg: same steps as `cli`.
+      - name: CLI tests
+        working-directory: cli/active-infinity-cli
+        run: cargo test --locked
+      - name: CLI lint
+        working-directory: cli/active-infinity-cli
+        run: cargo clippy --locked --all-targets -- -D warnings
+
   conformance-manifest:
     # R2-INF-CF-03: the shipped conformance/manifest.json is the shared
     # oracle for the polyglot lanes, but no CI job executed the one runner

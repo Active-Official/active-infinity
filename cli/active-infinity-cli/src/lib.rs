@@ -43,7 +43,7 @@ const MAX_CONFORMANCE_BYTES: u64 = 1 << 30;
 /// Total bytes one bench invocation may process (iterations x input size).
 const MAX_BENCH_BYTES: u64 = 8 << 30;
 
-/// Write one line to stdout, treating a closed pipe as a quiet success.
+/// Write `bytes` to stdout, treating a closed pipe as a quiet success.
 ///
 /// `println!` panics on a write error (R2-INF-CLI-04): Rust ignores SIGPIPE,
 /// so a consumer that closes the pipe early (`decode x | head -c 20`) ended
@@ -54,13 +54,26 @@ const MAX_BENCH_BYTES: u64 = 8 << 30;
 /// alternative is not used: this codebase forbids unsafe code (AGENTS.md,
 /// `#![forbid(unsafe_code)]`), and the handler would need `unsafe` plus a
 /// `libc` dependency and a `#[cfg(unix)]` gate; the helper is portable.
-fn print_line(line: &str) -> Result<(), String> {
+///
+/// One helper serves both stdout writers (R2-INF-CLI-04 rework 2, F1):
+/// `print_line` and `write_output`'s stdout branch. The EPIPE policy lived
+/// in two places and the `write_output` copy had no fail-closed pin, so a
+/// fail-open there passed every test. The write and the flush are both
+/// inside the helper: a non-newline write that is only buffered would be
+/// flushed by std at exit with the error discarded -- a fail-open by
+/// construction.
+fn write_stdout(bytes: &[u8]) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
-    match writeln!(stdout, "{line}") {
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Write one line to stdout; see `write_stdout` for the closed-pipe policy.
+fn print_line(line: &str) -> Result<(), String> {
+    write_stdout(format!("{line}\n").as_bytes())
 }
 
 /// Parse and run one CLI invocation.
@@ -1173,13 +1186,9 @@ fn write_output(
         // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
         // `print_line` -- a consumer that closed the pipe (`encode x | head`)
         // must exit 0, not 1 with "Broken pipe". Any other write error is
-        // still reported.
-        let mut stdout = io::stdout().lock();
-        return match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            Err(error) => Err(error.to_string()),
-        };
+        // still reported. Both writers share `write_stdout` (rework 2, F1),
+        // so the policy cannot drift between them.
+        return write_stdout(bytes);
     };
     let path = Path::new(path);
     let directory = path

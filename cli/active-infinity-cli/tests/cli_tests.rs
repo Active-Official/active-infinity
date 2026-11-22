@@ -1,6 +1,7 @@
 //! End-to-end tests for the CLI surface: exit codes, the dictionary helpers,
 //! the microbench, the store and the conformance scorecard.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -2069,6 +2070,98 @@ fn store_put_validates_the_seed_before_opening_the_store() {
     ]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(!root.exists(), "an empty sign-file created the store root");
+}
+
+/// CAND-R2-INF-CLI02-R1-F5-R1-F1: a set-but-non-Unicode
+/// `ACTIVE_INFINITY_SIGN_SEED` is a usage error, not "unset".
+/// `std::env::var` returns `VarError::NotUnicode` for a value that is not
+/// valid UTF-8 (Unix) / valid Unicode (Windows); the old wildcard `Err(_)`
+/// treated it exactly like "not set", so `store put` exited 0 and stored
+/// an unsigned object. The fix matches `NotPresent` and `NotUnicode`
+/// separately in `signing_seed`, which runs before the image is read or
+/// the store is opened -- so the refusal must exit 2 and the store root
+/// must not be created. The bad value is 63 hex chars plus one
+/// non-Unicode unit: a seed that would be a valid 64-hex seed if it were
+/// Unicode.
+#[test]
+fn a_non_unicode_sign_seed_env_is_refused_before_opening_the_store() {
+    let dir = sandbox("store-non-unicode-seed");
+    let path = dir.join("image.ainf");
+    write(&path, &image(6));
+    let root = dir.join("never");
+    #[cfg(unix)]
+    let bad_seed: OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = vec![b'0'; 63];
+        bytes.push(0x80);
+        OsString::from_vec(bytes)
+    };
+    #[cfg(windows)]
+    let bad_seed: OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = vec![0x0030; 63];
+        wide.push(0xD800);
+        OsString::from_wide(&wide)
+    };
+    let output = cli()
+        .args([
+            "store",
+            "put",
+            path.to_str().expect("utf8"),
+            "--root",
+            root.to_str().expect("utf8"),
+        ])
+        .env("ACTIVE_INFINITY_SIGN_SEED", &bad_seed)
+        .output()
+        .expect("spawn cli");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("is set but is not valid Unicode"),
+        "the refusal must name the non-Unicode value, got: {}",
+        stderr(&output)
+    );
+    assert!(!root.exists(), "a non-Unicode seed created the store root");
+}
+
+/// CAND-R2-INF-CLI02-R1-F5-R1-F1 (positive leg): a valid Unicode seed in
+/// `ACTIVE_INFINITY_SIGN_SEED` signs, and `store signature` proves it.
+/// The env legs added by the F5 fix only assert "object stored", which an
+/// unsigned put also satisfies; this test asserts `store signature <hash>`
+/// exits 0 and prints the signer key, so a silent unsigned store cannot
+/// pass it.
+#[test]
+fn a_valid_env_seed_signs_and_store_signature_exits_zero() {
+    let dir = sandbox("store-env-seed-signs");
+    let path = dir.join("image.ainf");
+    write(&path, &image(6));
+    let root = dir.join("store");
+    let root_arg = root.to_str().expect("utf8").to_string();
+    let seed = "01".repeat(32);
+    let put = run_env(
+        &[
+            "store",
+            "put",
+            path.to_str().expect("utf8"),
+            "--root",
+            root_arg.as_str(),
+        ],
+        &[("ACTIVE_INFINITY_SIGN_SEED", seed.as_str())],
+    );
+    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    let signature = run(&["store", "signature", &hash, "--root", root_arg.as_str()]);
+    assert!(
+        signature.status.success(),
+        "store signature must exit 0 for an env-signed object, got {}: {}",
+        signature.status,
+        stderr(&signature)
+    );
+    assert!(
+        stdout(&signature).starts_with("key "),
+        "store signature must print the signer key, got: {}",
+        stdout(&signature)
+    );
 }
 
 /// A seed on argv is refused unless the leak is acknowledged, and the refusal

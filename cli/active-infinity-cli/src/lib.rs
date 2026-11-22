@@ -1545,7 +1545,15 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
             note_stderr("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
             parse_seed(&seed).map(Some)
         }
-        Err(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // A set-but-non-Unicode value is not "unset": silently storing
+        // an unsigned object would contradict the empty-value refusal
+        // above and COPILOT-MARATHON.md:943
+        // (CAND-R2-INF-CLI02-R1-F5-R1-F1).
+        Err(std::env::VarError::NotUnicode(_)) => Err(
+            "usage: ACTIVE_INFINITY_SIGN_SEED is set but is not valid Unicode; unset it or provide a 64-hex seed"
+                .to_string(),
+        ),
     }
 }
 

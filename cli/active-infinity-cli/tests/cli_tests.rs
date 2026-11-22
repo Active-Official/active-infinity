@@ -133,6 +133,38 @@ fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).expect("write");
 }
 
+/// Create a directory link pointing at `target`: a symlink on Unix, a
+/// junction on Windows. Junctions need no privilege (`mklink /J` is a
+/// Windows built-in, like the `fsutil`/`icacls` this suite already shells
+/// out to); a directory symlink would need `SeCreateSymbolicLinkPrivilege`.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink dir");
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().expect("link path"),
+                target.to_str().expect("target path"),
+            ])
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "mklink /J failed");
+    }
+}
+
+/// Create a file link pointing at `target`: a symlink on both platforms
+/// (a file has no junction equivalent on Windows).
+fn link_file(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("symlink file");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, link).expect("symlink file");
+}
+
 /// Grant Everyone read on a seed file (Windows only). Uses the SID form
 /// (`*S-1-1-0`), which is locale-independent — the account name
 /// "Everyone" is localized (e.g. "Todos" on a Spanish install).
@@ -560,6 +592,121 @@ fn store_get_output_path_resolution_edges() {
         !fresh_root.exists(),
         "a refused get must not create the store directory"
     );
+}
+
+/// R2-INF-CLI-03 rework 1 (F2): the symlink guarantee is now pinned -- an
+/// `--output` reached through a symlink or junction into the store root is
+/// refused (exit 2), and the stored object is left byte-identical. Before
+/// this test, a refactor to `cwd.join` plus a lexical compare would have
+/// passed the whole suite.
+#[test]
+fn store_get_refuses_output_through_a_link_into_the_store_root() {
+    let dir = sandbox("store-get-output-link");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(83);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let export = dir.join("export");
+    fs::create_dir_all(&export).expect("export dir");
+    link_dir(&store, &export.join("link"));
+    let out = export.join("link").join("restored.ainf");
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        out.to_str().expect("out path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // The object is byte-identical, and still reads back through the CLI.
+    assert_eq!(
+        fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
+        bytes
+    );
+    let restored = dir.join("restored.ainf");
+    let get = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ]);
+    assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
+/// R2-INF-CLI-03 rework 1 (F2): an `--output` that IS an existing symlink
+/// file pointing at a stored object is refused (exit 2) -- the check
+/// canonicalizes the final component, so the link cannot smuggle the write
+/// into the store -- and the object is left byte-identical.
+#[test]
+fn store_get_refuses_output_that_is_a_link_to_a_stored_object() {
+    let dir = sandbox("store-get-output-link-file");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(84);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let object = store.join(format!("{hash}.ainf"));
+    let link = dir.join("out.ainf");
+    link_file(&object, &link);
+    let refused = run(&[
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        link.to_str().expect("link path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(
+        stderr(&refused).contains("must not be inside the store root"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // The refusal replaced nothing: the link still points at the object,
+    // and the object is byte-identical.
+    assert!(
+        fs::symlink_metadata(&link)
+            .expect("link metadata")
+            .file_type()
+            .is_symlink(),
+        "refusal must not replace the link"
+    );
+    assert_eq!(fs::read(&object).expect("stored object"), bytes);
 }
 
 #[test]

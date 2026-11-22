@@ -147,7 +147,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
             let image = encode(&module).map_err(|error| format!("{}: {}", error.code(), error))?;
             ensure_distinct(&positional[0], flags.get("--output").map(String::as_str))?;
-            write_output(flags.get("--output").map(String::as_str), &image)?;
+            write_output(flags.get("--output").map(String::as_str), &image, None)?;
             if let Some(output) = flags.get("--output") {
                 eprintln!("wrote {output} ({} bytes)", image.len());
             }
@@ -303,8 +303,11 @@ fn store_command(args: &[String]) -> Result<(), String> {
             // Checking here also means a refusal creates no store directory.
             let root = store_root(&flags)?;
             ensure_output_outside_store(&root, flags.get("--output").map(String::as_str))?;
-            let store =
-                Store::open(root).map_err(|error| format!("{}: {}", error.code(), error))?;
+            // Borrowed, not moved: the root is still needed below, where
+            // the `get` call site passes it to `write_output` for the
+            // rework-1 containment re-check.
+            let store = Store::open(root.as_str())
+                .map_err(|error| format!("{}: {}", error.code(), error))?;
             let image = if verifying {
                 match trusted {
                     Some(public) => store
@@ -340,7 +343,14 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     .get(&hash)
                     .map_err(|error| format!("{}: {error}", error.code()))?
             };
-            write_output(flags.get("--output").map(String::as_str), &image)
+            // R2-INF-CLI-03 rework 1 (F1): pass the root so `write_output`
+            // re-checks containment against the temp file's real parent --
+            // the pre-write check above ran before the store read.
+            write_output(
+                flags.get("--output").map(String::as_str),
+                &image,
+                Some(root.as_str()),
+            )
         }
         "signature" => {
             check_flags(&flags, &["--root"], usage)?;
@@ -481,7 +491,11 @@ fn proof_command(args: &[String]) -> Result<(), String> {
             let proof = Proof::issue_with_schema(&image, schema.as_deref())
                 .map_err(|error| format!("{}: {error}", error.code()))?;
             let json = proof.to_json();
-            write_output(flags.get("--output").map(String::as_str), json.as_bytes())
+            write_output(
+                flags.get("--output").map(String::as_str),
+                json.as_bytes(),
+                None,
+            )
         }
         "verify" => {
             check_flags(&flags, &["--schema"], usage)?;
@@ -598,7 +612,7 @@ fn dict_command(args: &[String]) -> Result<(), String> {
             for sample in &positional[1..] {
                 ensure_distinct(sample, Some(output))?;
             }
-            write_output(Some(output), &dictionary)?;
+            write_output(Some(output), &dictionary, None)?;
             eprintln!(
                 "trained {} bytes from {} samples",
                 dictionary.len(),
@@ -664,7 +678,7 @@ fn dict_command(args: &[String]) -> Result<(), String> {
                 compress_with_dictionary(&bytes, level, &dictionary)
             }
             .map_err(|error| format!("{}: {error}", error.code()))?;
-            write_output(flags.get("--output").map(String::as_str), &output)
+            write_output(flags.get("--output").map(String::as_str), &output, None)
         }
         other => Err(format!("usage: unknown dict action {other:?}\n{usage}")),
     }
@@ -1113,7 +1127,28 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+/// Write `bytes` to `--output`, or to stdout when no output is given.
+///
+/// The write goes through a temp file plus an atomic rename, so a crash
+/// leaves the old file intact. `forbidden_root` is `Some` only for
+/// `store get` (R2-INF-CLI-03 rework 1): the pre-write containment check
+/// (`ensure_output_outside_store`) runs before the store is read, and a
+/// large `get` leaves a wide window for the destination directory to be
+/// swapped for a symlink or junction into the store root after that check.
+/// The rename would then replace a stored object or signature envelope
+/// with the retrieved image. So once the temp file is created, its real
+/// parent directory is canonicalized and compared against the canonical
+/// root; if it resolves inside the root the temp is removed and the write
+/// is refused. That closes the window: a swap before creation is caught by
+/// the canonical parent, and a swap after creation leaves the rename with
+/// no source (the temp name cannot be planted in a root no other local
+/// user can write -- `Store::open` refuses a group- or world-writable
+/// root). All other call sites pass `None`: no store is in play there.
+fn write_output(
+    output: Option<&str>,
+    bytes: &[u8],
+    forbidden_root: Option<&str>,
+) -> Result<(), String> {
     let Some(path) = output else {
         // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
         // `print_line` -- a consumer that closed the pipe (`encode x | head`)
@@ -1166,6 +1201,36 @@ fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     let Some(mut file) = file else {
         return Err("cannot create a temporary output file".to_string());
     };
+    // R2-INF-CLI-03 rework 1 (F1): re-check containment now that the temp
+    // file exists, against the directory the filesystem actually resolved
+    // -- the pre-write check ran before the (potentially long) store read,
+    // and the destination directory may have been swapped for a symlink or
+    // junction into the forbidden root since. The temp is still empty here,
+    // so refusing costs nothing; drop the handle first (Windows cannot
+    // remove an open file), then remove the temp. Any resolution failure
+    // fails closed: the write is refused rather than risking the store.
+    if let Some(root) = forbidden_root {
+        let inside = (|| {
+            let Ok(canonical_root) = resolve_output_path(root) else {
+                return true;
+            };
+            let Some(parent) = temp.parent() else {
+                return true;
+            };
+            let Ok(canonical_parent) = fs::canonicalize(parent) else {
+                return true;
+            };
+            canonical_parent.starts_with(&canonical_root)
+        })();
+        if inside {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(
+                "usage: --output must not be inside the store root (--root); it would overwrite a stored object or signature"
+                    .to_string(),
+            );
+        }
+    }
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
@@ -1441,4 +1506,118 @@ Compression is transport and storage only; the content hash is always computed
 over the uncompressed canonical image.",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory under `%TEMP%` that deletes itself when the test
+    /// ends, so a unit test never leaves `write-output-*` dirs behind.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "active-infinity-cli-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("temp dir");
+        TempDir { path }
+    }
+
+    /// Create a directory link pointing at `target`: a symlink on Unix, a
+    /// junction on Windows (junctions need no privilege; `mklink /J` is a
+    /// Windows built-in, like the `fsutil` the e2e suite already shells out
+    /// to).
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink dir");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link.to_str().expect("link path"),
+                    target.to_str().expect("target path"),
+                ])
+                .status()
+                .expect("spawn mklink");
+            assert!(status.success(), "mklink /J failed");
+        }
+    }
+
+    /// R2-INF-CLI-03 rework 1 (F1): `write_output` re-checks containment
+    /// after the temp file is created. A destination directory that is a
+    /// symlink or junction into the forbidden root -- the deterministic
+    /// stand-in for the directory being swapped after the pre-write check
+    /// -- is refused, the temp file is removed, and nothing lands in the
+    /// root. The control next door proves the check does not over-refuse:
+    /// the same call with a genuinely outside destination writes the file.
+    #[test]
+    fn write_output_refuses_a_temp_whose_real_parent_is_the_forbidden_root() {
+        let dir = temp_dir("write-output-forbidden-root");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("forbidden root");
+        let outside = dir.path.join("export");
+        fs::create_dir_all(&outside).expect("export dir");
+        link_dir(&root, &outside.join("link"));
+
+        let through_link = outside.join("link").join("out.ainf");
+        let refused = write_output(
+            Some(through_link.to_str().expect("output path")),
+            b"retrieved image",
+            Some(root.to_str().expect("root path")),
+        );
+        let Err(error) = refused else {
+            panic!("write through a link into the root must refuse");
+        };
+        assert!(
+            error.contains("must not be inside the store root"),
+            "unexpected refusal: {error}"
+        );
+        // Nothing landed in the root: no object, and the temp file the
+        // write created there was removed again.
+        assert!(
+            fs::read_dir(&root).expect("read root").next().is_none(),
+            "the refused write must leave the root empty"
+        );
+        // The export directory holds only the link itself: no temp file
+        // leaked outside the root either.
+        let mut entries: Vec<_> = fs::read_dir(&outside)
+            .expect("read export")
+            .map(|entry| entry.expect("export entry").file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("link")],
+            "the refused write must leave no temp file behind"
+        );
+
+        // Control: the same bytes to a genuinely outside path succeed.
+        let control = outside.join("out.ainf");
+        write_output(
+            Some(control.to_str().expect("control path")),
+            b"retrieved image",
+            Some(root.to_str().expect("root path")),
+        )
+        .expect("control write");
+        assert_eq!(
+            fs::read(&control).expect("control read"),
+            b"retrieved image".to_vec()
+        );
+    }
 }

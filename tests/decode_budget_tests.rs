@@ -620,6 +620,88 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
 }
 
 #[test]
+fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
+    // R2-INF-DEC-03 rework 2 review finding F1 (HIGH), filed as
+    // CAND-R2-INF-DEC-03-R3-F1: 65,536 extensions with empty payloads.
+    // Before the fix `check_decoded_budget` charged only the payload
+    // lengths, so the pre-pass charged 0 and `decode_with` returned Ok
+    // while materialising a 2,097,152-byte Vec<(u64, Vec<u8>)> (65,536 x
+    // 32 bytes at size_of::<(u64, Vec<u8>)>()) under a 1 MiB budget. The
+    // fix charges one tuple per extension, so the 1 MiB budget refuses
+    // and the exact boundary pins the charge: 65,536 x 32 = 2,097,152.
+    //
+    // NOTE on the profile: the extension count leg (`validate_counts`,
+    // `count > max_extensions`, default 65,536) admits exactly 65,536
+    // entries, and there is no section-byte cap for extensions (unlike
+    // `max_prov_bytes`), so the plain 1 MiB profile reaches the
+    // decoded-budget leg directly -- no limit has to be raised. The
+    // fixture charges nothing else: one Null root costs 0, there are no
+    // bindings, no annotations and no provenance.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    for tag in 0..65_536u64 {
+        module.add_extension(tag, Vec::new());
+    }
+    let image = encode(&module).expect("encode extension flood module");
+    assert!(
+        image.len() < 2_500_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge
+    // lives in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 2,097,152 bytes of extension tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 2,097,152 bytes of extension tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 x 32 = 2,097,152 bytes decodes (the
+    // charge trips only when the total EXCEEDS the budget), one byte less
+    // refuses.
+    let decoded = decode_with(&image, with_budget(2_097_152))
+        .expect("a 2,097,152-byte budget must admit exactly 65,536 x 32 bytes");
+    assert_eq!(decoded.extensions().len(), 65_536);
+    assert!(
+        decoded.extensions().iter().all(|(_, p)| p.is_empty()),
+        "every extension payload must be empty"
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(2_097_151)),
+        "a 2,097,151-byte budget must refuse 2,097,152 bytes of extension tuples",
+    ));
+    // ... and the no-opts/default path still succeeds: 2,097,152 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    assert_eq!(decoded.extensions().len(), 65_536);
+}
+
+#[test]
 fn r2_dec03r2_provenance_projection_includes_producer_model_tool() {
     // R2-INF-DEC-03 rework 2 (F2, MEDIUM): one 64 MiB string, provenance
     // producer = model = tool = that string, zero entries. Before the fix

@@ -152,12 +152,15 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// exactly once, by the interned type entry, while decode clones it once
 /// per referencing node). Annotation strings, binding names, extension
 /// payloads and provenance strings are charged the same way. On top of the
-/// payload bytes, each annotation charges `size_of::<Annotation>()` and
-/// each provenance entry charges `size_of::<ProvEntry>()`: a record with no
-/// string payload (`AiImmutable`, `Int`/`Flag`/`Hash`) still allocates a
-/// full struct on push, and charging only payload bytes let 50,000
-/// zero-payload annotations (2,000,000 bytes of structs) pass a 1 MiB
-/// budget (R2-INF-DEC-03 rework 2, F1). This intentionally diverges from
+/// payload bytes, each annotation charges `size_of::<Annotation>()`, each
+/// provenance entry charges `size_of::<ProvEntry>()`, and each extension
+/// charges `size_of::<(u64, Vec<u8>)>()`: a record with no string payload
+/// (`AiImmutable`, `Int`/`Flag`/`Hash`, an empty extension payload) still
+/// allocates a full struct on push, and charging only payload bytes let
+/// 50,000 zero-payload annotations (2,000,000 bytes of structs) pass a
+/// 1 MiB budget (R2-INF-DEC-03 rework 2, F1) -- and 65,536 zero-payload
+/// extensions (2,097,152 bytes of tuples) the same until
+/// CAND-R2-INF-DEC-03-R3-F1. This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
 /// record structs, while `decoded_payload_bytes` measures payload per
@@ -323,6 +326,13 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     )?;
     for index in 0..validated.span(crate::layout::Section::Extensions).count {
         let (_tag, _offset, len) = validated.extension_entry(index)?;
+        // CAND-R2-INF-DEC-03-R3-F1 (HIGH): every extension materialises
+        // one `(u64, Vec<u8>)` tuple (32 bytes measured) even when its
+        // payload is empty, so the tuple cost is charged per extension on
+        // top of the payload bytes. Charging only the lengths let 65,536
+        // zero-payload extensions (2,097,152 bytes of tuples) pass a
+        // 1 MiB budget.
+        charge(&mut total, size_of::<(u64, Vec<u8>)>() as u64)?;
         charge(&mut total, len as u64)?;
     }
     Ok(())

@@ -1498,13 +1498,13 @@ impl Redactor {
     /// The node set is untouched, so an id resolved against the source module
     /// still names the same node. Two field or binding names that redact to
     /// the same key are disambiguated deterministically instead of refused
-    /// (see [`disambiguate_redacted_names`]): the documented recovery must
+    /// (see `disambiguate_redacted_names`): the documented recovery must
     /// stay total over the sixth no-migration class.
     pub fn redact(&self, module: &mut InfinityModule) -> Result<()> {
         self.redact_with(module, false)
     }
 
-    /// Redact `module` in place for a projection: like [`redact`], except
+    /// Redact `module` in place for a projection: like [`Self::redact`], except
     /// secret nodes and their locator subtrees are left untouched.
     ///
     /// A projection redacts in memory first (R2-INF-CANON-02, Option A) and
@@ -1513,7 +1513,7 @@ impl Redactor {
     /// be there when it runs, and the projection itself needs the secret
     /// nodes: an interpolation that resolves to a secret collapses to the
     /// marker only while the secret node is there to taint it. Every other
-    /// surface is redacted exactly as [`redact`] redacts it, so no
+    /// surface is redacted exactly as [`Self::redact`] redacts it, so no
     /// whole-secret heap string survives to the encode.
     pub fn redact_for_projection(&self, module: &mut InfinityModule) -> Result<()> {
         self.redact_with(module, true)

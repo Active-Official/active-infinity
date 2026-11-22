@@ -2148,3 +2148,49 @@ fn closed_stdout_validate_exits_zero_without_panic() {
         );
     }
 }
+
+/// R2-INF-CLI-04 rework 1 (CAND-R2-INF-CLI04-R1-F3): only EPIPE is a quiet
+/// success -- any other stdout write error is still reported. `/dev/full`
+/// fails every write with ENOSPC ("No space left on device"), so `validate`
+/// must exit 1 with no panic. A fail-open `Err(_) => Ok(())` in `print_line`
+/// (lib.rs:62) would exit 0 here and this test would catch it, while the
+/// three EPIPE tests above would stay green under that edit -- this test is
+/// the pin for the fail-closed half of the helper.
+///
+/// Unix-only: `/dev/full` does not exist on Windows, and the test is
+/// verified on a Linux leg (see the rework record), not on this host. The
+/// device must be opened for *writing*: a read-only open would fail writes
+/// with EBADF instead of ENOSPC and pin the wrong error.
+#[cfg(unix)]
+#[test]
+fn validate_to_full_stdout_exits_one_without_panic() {
+    let dir = sandbox("validate-dev-full");
+    let path = dir.join("canon.ainf");
+    write(&path, &image(0));
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full for writing");
+    let output = cli()
+        .args(["validate", path.to_str().expect("utf8 path")])
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "validate to /dev/full must exit 1, got {} (stderr: {})",
+        output.status,
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        !err.contains("panicked"),
+        "stderr must not contain a panic: {err}"
+    );
+    assert!(
+        err.contains("No space left on device"),
+        "stderr must report the write error, got: {err}"
+    );
+}

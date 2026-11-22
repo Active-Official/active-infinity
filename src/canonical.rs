@@ -273,14 +273,17 @@ fn annotation_expr_csr(
 
 /// Refuse, at encode, the combined content-plus-annotation depth shapes
 /// the wire validator refuses (R2-INF-CANON-01 dialect-bump follow-up 3
-/// F1, HIGH): `validate_structure` checks content depth only, and it runs
-/// BEFORE secret-locator promotion, so two shapes encoded to images the
-/// default decoder refused with `infinity/depth`:
+/// F1, HIGH): `validate_structure` checks combined depth, but it runs
+/// BEFORE secret-locator promotion, so a shape whose depth grows in
+/// promotion still encoded to an image the default decoder refused with
+/// `infinity/depth`:
 ///
 /// * Shape A -- a module at content depth 4096 whose deepest node carries
 ///   a `Constraint { expr }` to an off-path node is depth 4097 in the
 ///   combined graph (the validator's `check_depth` counts content AND
-///   annotation-expression edges).
+///   annotation-expression edges). Since CAND-R2-INF-DEC02-OPT-C,
+///   `validate_structure` refuses this shape pre-promotion too; this
+///   sweep still refuses it on the post-promotion graph.
 /// * Shape B -- a depth-4096 chain ending in a `SecretRef` to a
 ///   literal-only `Interpolate` gains a promoted `Secret` child, making
 ///   the encoded content depth 4097. No limit setting can make such an
@@ -379,9 +382,11 @@ fn check_combined_depth(nodes: &[Inode], annotations: &[Annotation], max_depth: 
 /// content+annotation-expression graph, or a weighted annotation-edge
 /// path longer than `MAX_ANNOTATION_SIGNATURE_DEPTH`.
 ///
-/// `validate_structure` checks content acyclicity and depth only, so
-/// without this sweep an untied cycle (p14) or an untied >128-edge
-/// chain (p17/p19) encoded to an image both decode modes refused --
+/// `validate_structure` now refuses annotation cycles and counts
+/// annotation edges against the caller's depth ceiling
+/// (CAND-R2-INF-DEC02-OPT-C), but it does not enforce the absolute 128
+/// annotation-edge ceiling, so without this sweep an untied >128-edge
+/// chain (p17/p19) still encoded to an image both decode modes refused --
 /// and a foreign conforming encoder's such image was unreadable here.
 /// The two sweeps below mirror the validator's order and errors
 /// (`validate::check_acyclic`, then `check_annotation_depth`): first a
@@ -707,24 +712,26 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // node id, which is deterministic here.
     let deduped_annotations = sorted_annotations(redacted_annotations, &HashMap::new());
     // Rework 8 finding #2 (HIGH): refuse at encode what the decoder
-    // refuses. `validate_structure` above checks content acyclicity and
-    // depth only, so an untied annotation-expression cycle or a
-    // >128-edge annotation chain used to encode to an image both decode
-    // modes refused. This sweep runs on the exact nodes and annotations
-    // the order is derived from, before the order is derived, and
-    // returns the same errors the wire validator returns
-    // (`Error::Cycle`, `Error::Limit { kind: "annotation depth" }`).
+    // refuses. `validate_structure` above now refuses annotation cycles
+    // and counts annotation edges against the default depth ceiling
+    // (CAND-R2-INF-DEC02-OPT-C), but it does not enforce the absolute
+    // 128 annotation-edge ceiling, so a >128-edge annotation chain used
+    // to encode to an image both decode modes refused. This sweep runs
+    // on the exact nodes and annotations the order is derived from,
+    // before the order is derived, and returns the same errors the wire
+    // validator returns (`Error::Cycle`, `Error::Limit { kind:
+    // "annotation depth" }`).
     check_annotation_graph(&canonical_nodes, &deduped_annotations)?;
     // Follow-up 3 F1 (HIGH): refuse at encode the combined-depth shapes
-    // the decoder refuses. `validate_structure` above checks content
-    // depth only, and it ran before promotion, so a 4096-deep module
-    // with a constraint edge to an off-path node (Shape A) and a
-    // 4096-deep chain whose deepest node gains a promoted `Secret`
-    // child (Shape B) both encoded to images the default decoder
-    // refused with `infinity/depth`. This sweep runs on the exact
-    // nodes and annotations the order is derived from, after promotion
-    // and the annotation-graph check, and returns `Error::Depth`
-    // before the order is derived.
+    // the decoder refuses. `validate_structure` above checks combined
+    // depth, but it ran before promotion, so a 4096-deep module with a
+    // constraint edge to an off-path node (Shape A) and a 4096-deep
+    // chain whose deepest node gains a promoted `Secret` child (Shape B)
+    // both encoded to images the default decoder refused with
+    // `infinity/depth`. This sweep runs on the exact nodes and
+    // annotations the order is derived from, after promotion and the
+    // annotation-graph check, and returns `Error::Depth` before the order
+    // is derived.
     check_combined_depth(
         &canonical_nodes,
         &deduped_annotations,
@@ -4784,10 +4791,11 @@ fn break_key_ties(
 /// back to the arena id. An annotation-edge cycle -- an expression edge
 /// back onto a node whose annotation digest is already being computed
 /// (`visiting`) -- is refused with `Error::Cycle`; `validate_structure`
-/// does not reject such cycles, so this is the encode-time policy,
-/// recorded in the record (only tied subjects reach this path -- untied
-/// cyclic shapes are refused by `prepare`'s combined-graph check,
-/// rework 8 finding #2).
+/// rejects such cycles as well since CAND-R2-INF-DEC02-OPT-C, so this
+/// guard is defence-in-depth for the digest machine, recorded in the
+/// record (only tied subjects reach this path -- untied cyclic shapes
+/// are refused by `prepare`'s combined-graph check, rework 8
+/// finding #2).
 ///
 /// Evaluation is iterative (rework 8 finding #1, CRITICAL): this
 /// function is a thin wrapper over `run_sig_digest_machine`, an
@@ -5114,10 +5122,12 @@ fn step_sig_frame(
         // frame that reached it through a constraint expression). An
         // expression edge back onto that chain is a cycle in the
         // combined content+annotation graph -- `validate_structure`
-        // does not reject such cycles, so the encode-time policy is to
-        // refuse them with `Error::Cycle`. The id is removed on the Ok
-        // completion below; Err returns abort the whole ordering pass,
-        // so a dirty set on those paths is never observed.
+        // rejects such cycles as well since CAND-R2-INF-DEC02-OPT-C,
+        // so the encode-time policy is to refuse them with `Error::Cycle`
+        // here too, as defence-in-depth for the digest machine. The id
+        // is removed on the Ok completion below; Err returns abort the
+        // whole ordering pass, so a dirty set on those paths is never
+        // observed.
         if !visiting.insert(frame.id) {
             return Err(Error::Cycle { node: frame.id.0 });
         }
@@ -7773,12 +7783,16 @@ mod framed_secret_digest_memo_tests {
     /// at encode time. E1 Constraint{expr: E2}, E2 Constraint{expr:
     /// E1}, two tied subjects annotated Constraint{expr: E1}; and a
     /// self-referential variant (twin subjects annotated
-    /// Constraint{expr: themselves}). `validate_structure` does not
-    /// reject such cycles -- the shapes encode, decode and validate
-    /// pre-fix (probe: cyclic image hash 9663763d..., fixed point
-    /// holds) -- so the encode-time `Error::Cycle` refusal is the
-    /// policy, and this test pins it. Only tied subjects reach this
-    /// path: untied cyclic shapes still encode.
+    /// Constraint{expr: themselves}). `validate_structure` did not
+    /// reject such cycles before CAND-R2-INF-DEC02-OPT-C -- the shapes
+    /// encode, decode and validate pre-fix (probe: cyclic image hash
+    /// 9663763d..., fixed point holds) -- so the encode-time
+    /// `Error::Cycle` refusal is the policy, and this test pins it.
+    /// (This test calls `canonical_order` directly, so it still pins
+    /// the digest machine's own guard; `validate_structure` refuses
+    /// the same cycles earlier on the encode path now.) Only tied
+    /// subjects reach this path in this direct call: untied cyclic
+    /// shapes are refused earlier on the encode path.
     #[test]
     fn annotation_expression_cycle_is_refused() {
         // Two-node cycle E1 <-> E2.

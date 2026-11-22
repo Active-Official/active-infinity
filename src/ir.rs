@@ -10,9 +10,10 @@
 //!
 //! - every referenced node id exists (no dangling references);
 //! - table fields, binding names and array nodes are unique where required;
-//! - the dependency graph is acyclic (Active rejects cycles before any value
-//!   exists);
-//! - nesting depth stays within the caller's budget.
+//! - the combined content-plus-annotation dependency graph is acyclic
+//!   (Active rejects cycles before any value exists);
+//! - nesting depth stays within the caller's budget, counting an
+//!   annotation-expression edge exactly as a content edge does.
 //!
 //! Secret material is held in [`SecretBytes`], which has no `Display`,
 //! `Serialize` or equality path that can reveal it; its `Debug` prints only
@@ -1860,7 +1861,11 @@ impl InfinityModule {
     ///
     /// A Constraint annotation's expression is NOT a structural edge: the
     /// wire edge table is derived from node references only, and an
-    /// annotation edge does not participate in acyclicity. The full
+    /// annotation edge does not participate in the acyclicity of the
+    /// structural graph. It DOES participate in `validate_structure`'s
+    /// acyclicity and depth sweeps, which run over the combined graph
+    /// (CAND-R2-INF-DEC02-OPT-C) -- `edges()` not containing the edge is
+    /// not a licence to hold a cyclic annotation graph. The full
     /// dependency set, annotation-expression edges included, is
     /// [`Self::edges_including_annotations`].
     pub fn edges(&self) -> Vec<(NodeId, NodeId)> {
@@ -1882,9 +1887,10 @@ impl InfinityModule {
     /// `(expr, subject)` per Constraint annotation: a constraint annotation
     /// on a subject depends on its expression, and a graph query that
     /// omitted it would report an incomplete dependency set. These extra
-    /// edges are not structural -- the wire edge table omits them and they
-    /// do not participate in acyclicity -- so a consumer that needs the
-    /// graph the wire sees must use [`Self::edges`].
+    /// edges are not structural -- the wire edge table omits them, so a
+    /// consumer that needs the graph the wire sees must use [`Self::edges`].
+    /// They DO participate in `validate_structure`'s acyclicity and depth
+    /// sweeps (CAND-R2-INF-DEC02-OPT-C), which run over this combined set.
     pub fn edges_including_annotations(&self) -> Vec<(NodeId, NodeId)> {
         let mut edges = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -1962,6 +1968,18 @@ impl InfinityModule {
     /// hard ceiling: `0` is rejected with `Error::InvalidArgument`, not
     /// read as "unlimited" (INF-09) — the same value `Limits::check`
     /// rejects, so the two can never disagree about what `0` means.
+    ///
+    /// Acyclicity and depth run over the COMBINED graph -- node children
+    /// plus one `(expr, subject)` edge per Constraint annotation, exactly
+    /// as `validate::Validated` checks the wire image
+    /// (CAND-R2-INF-DEC02-OPT-C): a hand-built module with an annotation
+    /// cycle is refused with `Error::Cycle`, and an annotation chain
+    /// counts against `max_depth` exactly as a content chain does. The
+    /// absolute 128 annotation-edge ceiling is NOT enforced here -- it is
+    /// enforced at encode (`prepare` / `check_annotation_graph`) and at
+    /// decode (`Validated::check_annotation_depth`) -- so a >128-edge
+    /// chain still passes this function when the caller's `max_depth`
+    /// exceeds its combined depth.
     pub fn validate_structure(&self, max_nodes: u64, max_depth: u32) -> Result<(), super::Error> {
         use super::Error;
         if self.nodes.len() as u64 > max_nodes {
@@ -2234,7 +2252,63 @@ impl InfinityModule {
         Ok(removed)
     }
 
+    /// Annotation-expression targets per subject, as a compressed sparse
+    /// row: `targets[offsets[n]..offsets[n + 1]]` are the constraint
+    /// expressions of node `n`'s annotations.
+    ///
+    /// CAND-R2-INF-DEC02-OPT-C: `check_acyclic` / `check_depth` used to
+    /// walk node children only, so a hand-built module with an annotation
+    /// cycle or a >128-edge annotation chain passed `validate_structure`.
+    /// The annotation edges join the content edges in both sweeps, mirroring
+    /// `validate::Validated` (`annotation_expr_csr`, `check_acyclic`,
+    /// `check_depth`) and the encoder's `canonical::annotation_expr_csr`.
+    /// A subject or expression at or past `count` is `Error::NodeRef`,
+    /// like an out-of-range child (`validate_structure` already
+    /// range-checks annotations before calling the sweeps, so this is
+    /// belt-and-braces for a direct caller).
+    fn annotation_expr_csr(&self, count: u32) -> Result<(Vec<u32>, Vec<u32>), super::Error> {
+        use super::Error;
+        let mut offsets = vec![0u32; count as usize + 1];
+        for annotation in &self.annotations {
+            if let AnnotationKind::Constraint { .. } = &annotation.kind {
+                if annotation.node.0 >= count {
+                    return Err(Error::NodeRef(annotation.node.0));
+                }
+                let slot = &mut offsets[annotation.node.index()];
+                *slot = slot.saturating_add(1);
+            }
+        }
+        let mut running = 0u32;
+        for slot in offsets.iter_mut() {
+            let here = *slot;
+            *slot = running;
+            running = running.saturating_add(here);
+        }
+        let mut targets = vec![0u32; running as usize];
+        let mut cursor = offsets.clone();
+        for annotation in &self.annotations {
+            if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                if annotation.node.0 >= count {
+                    return Err(Error::NodeRef(annotation.node.0));
+                }
+                if expr.0 >= count {
+                    return Err(Error::NodeRef(expr.0));
+                }
+                let slot = &mut cursor[annotation.node.index()];
+                targets[*slot as usize] = expr.0;
+                *slot = slot.saturating_add(1);
+            }
+        }
+        Ok((offsets, targets))
+    }
+
     /// Cycle detection over the derived dependency graph (Kahn sweep).
+    ///
+    /// The graph is the COMBINED graph: node children plus one
+    /// `(expr, subject)` edge per Constraint annotation
+    /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
+    /// a cycle through an annotation expression is a cycle here, even
+    /// though `edges()` does not contain the edge.
     ///
     /// One child-list derivation per node, so a wide table stays linear; the
     /// sweep is iterative by construction, because a hostile 4M-node chain must
@@ -2242,6 +2316,7 @@ impl InfinityModule {
     /// this is a hard invariant, not a hint).
     pub fn check_acyclic(&self, count: u32) -> Result<(), super::Error> {
         use super::Error;
+        let (offsets, targets) = self.annotation_expr_csr(count)?;
         let mut incoming = vec![0u32; count as usize];
         for node in &self.nodes {
             for child in node.children() {
@@ -2251,6 +2326,10 @@ impl InfinityModule {
                 let slot = &mut incoming[child.index()];
                 *slot = slot.saturating_add(1);
             }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
         }
         let mut queue: std::collections::VecDeque<u32> = incoming
             .iter()
@@ -2268,6 +2347,20 @@ impl InfinityModule {
                     queue.push_back(child.0);
                 }
             }
+            // The annotation edges of this subject peel with its content
+            // edges: every increment above has exactly one decrement here,
+            // so a duplicate annotation (two identical edges) stays
+            // balanced. `node` comes from the queue, so it is below
+            // `count` and the CSR slice is in range.
+            let start = offsets[node as usize] as usize;
+            let end = offsets[node as usize + 1] as usize;
+            for target in &targets[start..end] {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
         }
         if processed != count {
             // A node that could not be ordered depends on a cycle; report the
@@ -2279,6 +2372,13 @@ impl InfinityModule {
     }
 
     /// Depth check over the derived dependency graph (topological sweep).
+    ///
+    /// The graph is the COMBINED graph: node children plus one
+    /// `(expr, subject)` edge per Constraint annotation
+    /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
+    /// a node's depth is its depth in the combined graph, so a long
+    /// annotation chain counts against `max_depth` exactly as a long
+    /// content chain does.
     ///
     /// Each edge is examined exactly once, so a wide or diamond-shaped graph is
     /// linear rather than polynomial.
@@ -2309,6 +2409,7 @@ impl InfinityModule {
         if count == 0 {
             return Ok(());
         }
+        let (offsets, targets) = self.annotation_expr_csr(count as u32)?;
         let mut incoming = vec![0u32; count];
         for node in &self.nodes {
             for child in node.children() {
@@ -2317,6 +2418,10 @@ impl InfinityModule {
                 }
                 incoming[child.index()] = incoming[child.index()].saturating_add(1);
             }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
         }
         let mut depth = vec![1u32; count];
         let mut queue: std::collections::VecDeque<u32> = incoming
@@ -2347,6 +2452,24 @@ impl InfinityModule {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(child.0);
+                }
+            }
+            // An annotation edge counts exactly as a content edge here:
+            // the target's depth grows by one and the ceiling refuses it,
+            // mirroring `validate::check_depth`.
+            let start = offsets[node as usize] as usize;
+            let end = offsets[node as usize + 1] as usize;
+            for target in &targets[start..end] {
+                if next > max_depth {
+                    return Err(Error::Depth { limit: max_depth });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }

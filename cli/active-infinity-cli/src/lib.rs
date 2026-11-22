@@ -401,9 +401,13 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     .map_err(|error| format!("{}: {error}", error.code()))?
             };
             // R2-INF-CLI-03 rework 2 (F2): route through `store_get_output`
-            // so the root is structurally forced into `write_output`'s
-            // re-check -- the pre-write check above ran before the store
-            // read, and it resolves the not-yet-created root lexically.
+            // so the root is passed into `write_output`'s re-check -- the
+            // pre-write check above ran before the store read, and it
+            // resolves the not-yet-created root lexically.
+            // (CAND-R2-INF-CLI03-R3-F1: this routing is NOT structurally
+            // forced -- a refactor can pass `None` here and every existing
+            // test still passes. The wiring is pinned by the run()-level
+            // seam test in tests/cli_tests.rs, not by this call.)
             store_get_output(
                 root.as_str(),
                 flags.get("--output").map(String::as_str),
@@ -1196,14 +1200,43 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 /// The `store get` write path (R2-INF-CLI-03 rework 2, F2): route the
-/// write through this helper so the forbidden root is structurally forced
-/// into `write_output` -- no `store get` call site can pass `None` and
-/// silently drop the re-check. The re-check is the authoritative
-/// containment gate: the pre-write check resolves the not-yet-created root
-/// lexically and a mistyped spelling can pass it, while the re-check
-/// re-resolves the root after `Store::open`, when the root exists.
+/// write through this helper so the forbidden root is passed into
+/// `write_output`. The re-check is the authoritative containment gate:
+/// the pre-write check resolves the not-yet-created root lexically and a
+/// mistyped spelling can pass it, while the re-check re-resolves the root
+/// after `Store::open`, when the root exists.
+///
+/// CAND-R2-INF-CLI03-R3-F1: the rework-2 comment used to claim the root
+/// was "structurally forced" into `write_output` by this helper. That is
+/// not true in Rust, and the probe disproves it: a call site can call
+/// `write_output` directly with `None`, or this helper can stop passing
+/// the root, and no test fails (checks-log runs 03/05/06). The helper is
+/// the convention, not the enforcement; the enforcement is the debug-only
+/// seam in `write_output` (see `require_store_root`) plus the run()-level
+/// e2e test that arms it.
 fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     write_output(output, bytes, Some(root))
+}
+
+/// Whether the debug-only test seam for the `store get` root pin is
+/// armed (CAND-R2-INF-CLI03-R3-F1).
+///
+/// When `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is set to a non-empty
+/// value, `write_output` refuses a call that carries no forbidden root.
+/// The seam is consulted only in debug builds (`cfg!(debug_assertions)`
+/// at the call site in `write_output`): a release binary ignores the
+/// variable entirely, so shipped behaviour cannot change under it. Its
+/// only purpose is to let the run()-level e2e test prove that `store
+/// get`'s write path carries the root through the production path -- the
+/// helper unit test alone cannot, because a refactor can drop the root at
+/// the call site (or bypass `store_get_output`) and every existing test
+/// still passes (probe: checks-log runs 03/05/06). Other commands pass
+/// `None` legitimately (no store is in play there); the seam is armed
+/// only for the one `store get` invocation in the pin test, as an
+/// environment variable on that child process -- never process-wide, so
+/// it cannot leak into any other test.
+fn require_store_root() -> bool {
+    std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT").is_ok_and(|value| !value.is_empty())
 }
 
 /// Write `bytes` to `--output`, or to stdout when no output is given.
@@ -1236,6 +1269,21 @@ fn write_output(
     bytes: &[u8],
     forbidden_root: Option<&str>,
 ) -> Result<(), String> {
+    // CAND-R2-INF-CLI03-R3-F1 (debug-only test seam): fail closed when
+    // the caller carries no forbidden root while the seam is armed. The
+    // re-check below can only run when it knows the root; a `store get`
+    // that silently passes `None` re-opens the post-precheck destination
+    // swap the re-check exists to close, and no test caught it until this
+    // seam. Placed before the stdout branch on purpose: the pin is about
+    // the wiring (the root reaching `write_output`), not the destination.
+    if cfg!(debug_assertions) && forbidden_root.is_none() && require_store_root() {
+        return Err(concat!(
+            "internal error: store get reached write_output without the store root ",
+            "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
+            "re-check cannot run without the root",
+        )
+        .to_string());
+    }
     let Some(path) = output else {
         // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
         // `print_line` -- a consumer that closed the pipe (`encode x | head`)
@@ -1714,16 +1762,20 @@ mod tests {
     }
 
     /// R2-INF-CLI-03 rework 2 (F2): the `store get` write path goes
-    /// through `store_get_output`, so the forbidden root is structurally
-    /// forced into `write_output`'s re-check. This pins the wiring
-    /// the review found unpinned: if the helper stopped passing the
-    /// root (or the re-check were removed), the write through the link
-    /// would succeed and this test would fail at the refusal
-    /// assertion. The link is the deterministic stand-in for a
-    /// destination directory swapped into the root after the
-    /// pre-write check, exactly as in the rework-1 unit test -- the
-    /// difference is the call under test: the helper `store get`
-    /// actually uses, not `write_output` called directly.
+    /// through `store_get_output`, so the forbidden root is passed into
+    /// `write_output`'s re-check. This pins the HELPER: if the helper
+    /// stopped passing the root (or the re-check were removed), the write
+    /// through the link would succeed and this test would fail at the
+    /// refusal assertion. It does NOT pin the call site -- a refactor
+    /// that bypasses the helper, or passes `None` at the `store get`
+    /// arm, still passes this test (CAND-R2-INF-CLI03-R3-F1; probe:
+    /// checks-log runs 03/05/06). The call-site pin is the run()-level
+    /// e2e test in tests/cli_tests.rs that arms the
+    /// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` seam. The link is the
+    /// deterministic stand-in for a destination directory swapped into
+    /// the root after the pre-write check, exactly as in the rework-1
+    /// unit test -- the difference is the call under test: the helper
+    /// `store get` actually uses, not `write_output` called directly.
     #[test]
     fn store_get_output_refuses_a_write_through_a_link_into_the_root() {
         let dir = temp_dir("store-get-output-forbidden-root");

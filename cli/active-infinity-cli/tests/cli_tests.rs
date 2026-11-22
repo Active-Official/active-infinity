@@ -111,6 +111,19 @@ fn run(args: &[&str]) -> Output {
     cli().args(args).output().expect("spawn cli")
 }
 
+/// Like `run`, but with extra environment variables on the child process
+/// only (CAND-R2-INF-CLI03-R3-F1): the parent test process's environment
+/// is untouched, so arming a test seam for one invocation cannot leak
+/// into any other test.
+fn run_env(args: &[&str], vars: &[(&str, &str)]) -> Output {
+    let mut command = cli();
+    command.args(args);
+    for (key, value) in vars {
+        command.env(key, value);
+    }
+    command.output().expect("spawn cli")
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -796,6 +809,70 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
         restored.to_str().expect("restored path"),
     ]);
     assert!(get.status.success(), "{}", stderr(&get));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
+/// CAND-R2-INF-CLI03-R3-F1: a `store get --output` through the
+/// production path carries the store root into `write_output`.
+///
+/// The rework-2 claim that the root was "structurally forced" into the
+/// re-check is false: the probe (checks-log runs 03/05/06) dropped the
+/// root at the `get` arm and the whole suite still passed. What pins the
+/// wiring is this test plus the debug-only seam it arms: with
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` set, `write_output` refuses
+/// any call that carries no forbidden root, so a `store get` that passes
+/// `None` -- or bypasses `store_get_output` with `None` -- fails this
+/// test at the success assertion instead of silently writing. The same
+/// `get` without the variable is the control: it must succeed too, which
+/// proves the seam changes nothing when it is not armed.
+///
+/// What this test does NOT pin, stated honestly: the re-check's refusal
+/// itself (that is the `store_get_output` unit test in `src/lib.rs`),
+/// and no deterministic reproduction of a post-precheck destination
+/// swap -- the swap is a race, and no deterministic test can pin it (see
+/// the case-variant test above). It pins the wiring: the root reaches
+/// `write_output` on the production path.
+#[test]
+fn store_get_carries_the_store_root_into_write_output_when_the_seam_is_armed() {
+    let dir = sandbox("store-get-output-require-root");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(86);
+    write(&image_path, &bytes);
+    let store = dir.join("Store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let restored = dir.join("restored.ainf");
+    let get_args: [&str; 7] = [
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ];
+    // Control: the same get with the seam not armed succeeds.
+    let unarmed = run(&get_args);
+    assert!(unarmed.status.success(), "{}", stderr(&unarmed));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
+
+    // The pin: the same get with the seam armed succeeds only because
+    // the call site passes the root into `write_output`.
+    let _ = fs::remove_file(&restored);
+    let armed = run_env(
+        &get_args,
+        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", "1")],
+    );
+    assert!(armed.status.success(), "{}", stderr(&armed));
     assert_eq!(fs::read(&restored).expect("restored"), bytes);
 }
 

@@ -2525,3 +2525,281 @@ fn read_only_stdout_exits_one_without_panic() {
         );
     }
 }
+
+/// Shared fixture for the rework-1 stderr tests: one signed object (seed
+/// `01` x 32) and one unsigned object in one store, mirroring
+/// `store_verify_exit_codes_distinguish_pinned_unpinned_and_failed` (which
+/// uses `image(73)` / `image(74)`). Returns the sandbox, the signed image
+/// bytes, the signed hash, the signer key, and the unsigned hash.
+fn verify_stderr_fixture() -> (Sandbox, Vec<u8>, String, String, String) {
+    let dir = sandbox("verify-stderr");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(73);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path").to_string();
+    let seed = "01".repeat(32);
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        &store_arg,
+        "--sign",
+        &seed,
+        "--i-accept-argv-key-leak",
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    let signature = run(&["store", "signature", &hash, "--root", &store_arg]);
+    assert!(signature.status.success(), "{}", stderr(&signature));
+    let key = stdout(&signature)
+        .lines()
+        .find_map(|line| line.strip_prefix("key "))
+        .expect("key line")
+        .to_string();
+    let plain_path = dir.join("plain.ainf");
+    write(&plain_path, &image(74));
+    let plain = run(&[
+        "store",
+        "put",
+        plain_path.to_str().expect("plain path"),
+        "--root",
+        &store_arg,
+    ]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let plain_hash = stdout(&plain).trim().to_string();
+    (dir, bytes, hash, key, plain_hash)
+}
+
+/// R2-INF-CLI-02-F3 rework 1 (CAND-R2-INF-CLI02-F3-R1-F1): the `store get`
+/// notes must not panic on an unwritable stderr. Mirrors
+/// `read_only_stdout_exits_one_without_panic`: the child gets a read-only
+/// file as stderr, so every `eprintln!` in the path would panic (exit 101,
+/// 0 bytes on stdout). Post-fix the notes are best-effort (`note_stderr`):
+/// unpinned -> 3 + image on stdout, pinned -> 0, plain `store get` of a
+/// signed object -> 0, failed verification -> 1 with empty stdout (the
+/// `main.rs` error line is swallowed, not panicked). The exit codes ARE the
+/// no-panic pin: a panic exits 101, and stderr cannot be read back (it is
+/// the read-only file, not a pipe). The unchanged `readable.txt` content
+/// proves the handle really rejected the writes -- without it, a writable
+/// handle would let the test pass pre-fix too.
+///
+/// Windows-only: on Unix, std swallows EBADF on the stderr path (probed in
+/// the rework record: a read-only fd 2 gives the correct codes pre-fix), so
+/// only /dev/full (ENOSPC) can pin the property there -- see the Unix test
+/// below.
+#[cfg(windows)]
+#[test]
+fn read_only_stderr_keeps_verify_exit_codes_without_panic() {
+    let (dir, bytes, hash, key, plain_hash) = verify_stderr_fixture();
+    let store_arg = dir.join("store").to_str().expect("store path").to_string();
+    let readable = dir.join("readable.txt");
+    write(&readable, b"readable");
+    // (a) Unpinned verification: exit 3 (not 101), image still delivered.
+    let ro = std::fs::File::open(&readable).expect("open readable for reading");
+    let unpinned = cli()
+        .args([
+            "store",
+            "get",
+            hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        unpinned.status.code(),
+        Some(3),
+        "unpinned --verify with a read-only stderr must exit 3, got {}",
+        unpinned.status
+    );
+    assert_eq!(unpinned.stdout.as_slice(), bytes.as_slice());
+    // (b) Pinned verification: exit 0, image on stdout (no note is printed).
+    let ro = std::fs::File::open(&readable).expect("open readable for reading");
+    let pinned = cli()
+        .args([
+            "store",
+            "get",
+            hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+            "--key",
+            key.as_str(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        pinned.status.code(),
+        Some(0),
+        "pinned --verify with a read-only stderr must exit 0, got {}",
+        pinned.status
+    );
+    assert_eq!(pinned.stdout.as_slice(), bytes.as_slice());
+    // (c) Plain `store get` of a signed object: exit 0, image on stdout
+    // (the :371 signature note is swallowed, not panicked).
+    let ro = std::fs::File::open(&readable).expect("open readable for reading");
+    let plain = cli()
+        .args(["store", "get", hash.as_str(), "--root", store_arg.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "plain store get with a read-only stderr must exit 0, got {}",
+        plain.status
+    );
+    assert_eq!(plain.stdout.as_slice(), bytes.as_slice());
+    // (d) Failed verification: exit 1 with empty stdout (the `main.rs`
+    // error line is swallowed, not panicked).
+    let ro = std::fs::File::open(&readable).expect("open readable for reading");
+    let failed = cli()
+        .args([
+            "store",
+            "get",
+            plain_hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        failed.status.code(),
+        Some(1),
+        "failed --verify with a read-only stderr must exit 1, got {}",
+        failed.status
+    );
+    assert!(
+        failed.stdout.is_empty(),
+        "failed --verify must deliver nothing, got {} bytes",
+        failed.stdout.len()
+    );
+    // The handle really rejected the writes: nothing landed in the file.
+    assert_eq!(
+        fs::read(&readable).expect("read back"),
+        b"readable",
+        "the read-only stderr file must be unchanged"
+    );
+}
+
+/// R2-INF-CLI-02-F3 rework 1 (CAND-R2-INF-CLI02-F3-R1-F1): the same property
+/// on Unix, via /dev/full. Every write fails with ENOSPC ("No space left on
+/// device"), so the pre-fix `eprintln!` panics (exit 101, 0 bytes on stdout)
+/// and the post-fix helper discards the failure: unpinned -> 3 + image,
+/// pinned -> 0, plain `store get` -> 0, failed verification -> 1 with empty
+/// stdout. A read-only fd 2 cannot pin this on Unix -- std swallows EBADF
+/// on the stderr path (probed in the rework record), so the pre-fix binary
+/// already exits 3/0/0/1 there. The device must be opened for *writing*: a
+/// read-only open would fail writes with EBADF and pin nothing. Stderr is
+/// /dev/full, not a pipe, so no stderr text is asserted here; the note text
+/// is pinned by `store_verify_exit_codes_distinguish_pinned_unpinned_and_failed`.
+///
+/// Unix-only: /dev/full does not exist on Windows, and the read-only-handle
+/// leg above pins the property there instead.
+#[cfg(unix)]
+#[test]
+fn full_stderr_keeps_verify_exit_codes_without_panic() {
+    let (dir, bytes, hash, key, plain_hash) = verify_stderr_fixture();
+    let store_arg = dir.join("store").to_str().expect("store path").to_string();
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full for writing")
+    };
+    // (a) Unpinned verification: exit 3 (not 101), image still delivered.
+    let unpinned = cli()
+        .args([
+            "store",
+            "get",
+            hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        unpinned.status.code(),
+        Some(3),
+        "unpinned --verify with a full stderr must exit 3, got {}",
+        unpinned.status
+    );
+    assert_eq!(unpinned.stdout.as_slice(), bytes.as_slice());
+    // (b) Pinned verification: exit 0, image on stdout (no note is printed).
+    let pinned = cli()
+        .args([
+            "store",
+            "get",
+            hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+            "--key",
+            key.as_str(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        pinned.status.code(),
+        Some(0),
+        "pinned --verify with a full stderr must exit 0, got {}",
+        pinned.status
+    );
+    assert_eq!(pinned.stdout.as_slice(), bytes.as_slice());
+    // (c) Plain `store get` of a signed object: exit 0, image on stdout.
+    let plain = cli()
+        .args(["store", "get", hash.as_str(), "--root", store_arg.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        plain.status.code(),
+        Some(0),
+        "plain store get with a full stderr must exit 0, got {}",
+        plain.status
+    );
+    assert_eq!(plain.stdout.as_slice(), bytes.as_slice());
+    // (d) Failed verification: exit 1 with empty stdout.
+    let failed = cli()
+        .args([
+            "store",
+            "get",
+            plain_hash.as_str(),
+            "--root",
+            store_arg.as_str(),
+            "--verify",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        failed.status.code(),
+        Some(1),
+        "failed --verify with a full stderr must exit 1, got {}",
+        failed.status
+    );
+    assert!(
+        failed.stdout.is_empty(),
+        "failed --verify must deliver nothing, got {} bytes",
+        failed.stdout.len()
+    );
+}

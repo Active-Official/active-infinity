@@ -76,10 +76,28 @@ fn print_line(line: &str) -> Result<(), String> {
     write_stdout(format!("{line}\n").as_bytes())
 }
 
+/// Write an advisory note to stderr, best-effort: a failed write is swallowed.
+///
+/// `eprintln!` panics if the write fails (R2-INF-CLI-02-F3 rework 1,
+/// CAND-R2-INF-CLI02-F3-R1-F1): with stderr passed as a read-only handle, the
+/// unpinned `store get --verify` note panicked, so exit 3 was unreachable and
+/// the image was not delivered (exit 101, 0 bytes on stdout). An advisory
+/// note must not change the outcome, so the write error is discarded here --
+/// the exit code still says what happened (3 unpinned, 0 pinned, 1 failed).
+/// This covers only the notes on the F3 fix's own paths (`store get`'s three
+/// notes) plus the binary's error line in `main.rs`; the other `eprintln!`
+/// sites are the same defect class under CAND-R2-INF-CLI02-R1-F5 and are
+/// fixed there, not here.
+pub fn note_stderr(line: &str) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
 /// Marker error string for an unpinned `store get --verify` (R2-INF-CLI-02-F3).
 ///
 /// `run()` returns `Err(UNPINNED_VERIFY)` for it: the image has already
-/// been delivered and the advisory note is already on stderr. The string
+/// been delivered and the advisory note is already on stderr (best-effort:
+/// `note_stderr` swallows a failed write, so an unwritable stderr never
+/// changes the exit code). The string
 /// itself is never printed -- the binary maps it to exit code 3, so a
 /// release gate checking only `$?` can tell unpinned verification from a
 /// pinned-key check (exit 0). It is an `Err` rather than a widened success
@@ -355,11 +373,14 @@ fn store_command(args: &[String]) -> Result<(), String> {
                         // unpinned verification exits 3, not 0, so a release
                         // gate checking only `$?` cannot mistake it for a
                         // pinned-key authenticity check. The note goes to
-                        // stderr so the image on stdout stays clean.
+                        // stderr so the image on stdout stays clean. The note
+                        // is best-effort (`note_stderr`, R2-INF-CLI-02-F3 rework 1):
+                        // an unwritable stderr must not turn a delivered image
+                        // into a panic.
                         let image = store
                             .get_verified(&hash, None)
                             .map_err(|error| format!("{}: {error}", error.code()))?;
-                        eprintln!("note: verified self-consistent signature; signer NOT pinned — pass --key to pin the signer");
+                        note_stderr("note: verified self-consistent signature; signer NOT pinned — pass --key to pin the signer");
                         image
                     }
                 }
@@ -368,11 +389,11 @@ fn store_command(args: &[String]) -> Result<(), String> {
                 // exists: fail open only after saying so.
                 match store.get_signature(&hash) {
                     Ok(Some(_)) => {
-                        eprintln!("note: this object has a signature; pass --verify to require it");
+                        note_stderr("note: this object has a signature; pass --verify to require it");
                     }
                     Ok(None) => {}
-                    Err(_) => eprintln!(
-                        "warning: a stored signature for this object cannot be read; pass --verify to check it"
+                    Err(_) => note_stderr(
+                        "warning: a stored signature for this object cannot be read; pass --verify to check it",
                     ),
                 }
                 store
@@ -389,7 +410,7 @@ fn store_command(args: &[String]) -> Result<(), String> {
                 &image,
             )?;
             // R2-INF-CLI-02-F3: the image is delivered and the note is on
-            // stderr, but exit 0 would let a gate checking only `$?`
+            // stderr (best-effort), but exit 0 would let a gate checking only `$?`
             // mistake this for a pinned-key check, so report the weaker
             // guarantee with the distinct exit code (3, `UNPINNED_VERIFY`).
             // Pinned verification still exits 0; a failed verification

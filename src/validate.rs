@@ -18,7 +18,7 @@
 
 use crate::encode::{hash_image, NodeRec};
 use crate::error::{Error, Result};
-use crate::ir::{NodeId, ProvValue, Provenance};
+use crate::ir::{NodeId, ProvEntry, ProvValue, Provenance};
 use crate::layout::{
     align8, is_accepted_dialect, read_u32, read_u64, Header, Limits, Meta, Section,
     BLOB_ENTRY_SIZE, EXT_DIR_SIZE, FIELD_SIZE, FLAG_ANNOTATIONS, FLAG_EXTENSIONS, FLAG_PROVENANCE,
@@ -26,6 +26,8 @@ use crate::layout::{
     PROV_ENTRY_SIZE, PROV_HEADER_SIZE, SECTION_COUNT,
 };
 use crate::unit::{UnitTag, UNIT_NAMED};
+
+use std::mem::size_of;
 
 /// A validated image plus zero-copy accessors.
 #[derive(Clone, Copy)]
@@ -854,6 +856,30 @@ impl<'a> Validated<'a> {
             }
         }
         Ok(total)
+    }
+
+    /// Entry count of the provenance block, without materialising it: the
+    /// decoded-bytes budget (INF-01) charges one `ProvEntry` struct per
+    /// entry (R2-INF-DEC-03 rework 2, F1), so `check_decoded_budget` needs
+    /// the count from the header alone. The walk mirrors the header checks
+    /// of `provenance_string_bytes` (same offsets, same error mapping) so
+    /// the count and the string charge can never disagree about which
+    /// block exists.
+    pub(crate) fn provenance_entry_count(&self) -> Result<u64> {
+        let len = self.header.span(Section::Provenance).count as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let start = self.header.span(Section::Provenance).offset as usize;
+        if len < PROV_HEADER_SIZE {
+            return Err(Error::Provenance("block shorter than its header"));
+        }
+        let block = &self.buf[start..start + len];
+        let version = read_u32(block, 0)?;
+        if version != 1 {
+            return Err(Error::Provenance("unsupported provenance version"));
+        }
+        Ok(read_u32(block, 4)? as u64)
     }
 
     /// Module root recorded in the bindings index (row 0), if any.
@@ -2317,6 +2343,29 @@ impl<'a> Validated<'a> {
         // string in the heap, and cloning it per entry is quadratic memory from a
         // small image.
         let mut projected: u64 = 0;
+        // R2-INF-DEC-03 rework 2 (F2, MEDIUM): `provenance()` also clones
+        // producer, model and tool, which may all reference one long string;
+        // the projection used to sum only entry keys and `Text` values, so
+        // three clones of one 64 MiB string projected 0 and materialised
+        // 192 MiB under a 1 MiB working budget. Charge the three SID lengths
+        // (header words [16, 20, 24], skipping `u32::MAX` = absent) up
+        // front, and refuse here, so a zero-entry provenance is covered too.
+        for offset in [16, 20, 24] {
+            let id = read_u32(self.buf, start + offset)?;
+            if id != u32::MAX {
+                projected = projected.saturating_add(
+                    self.string(id)
+                        .map_err(|_| Error::Provenance("dangling provenance string"))?
+                        .len() as u64,
+                );
+            }
+        }
+        if projected > limits.max_working_bytes {
+            return Err(Error::Limit {
+                kind: "provenance projection bytes",
+                limit: limits.max_working_bytes,
+            });
+        }
         for index in 0..count as usize {
             let entry = index
                 .checked_mul(PROV_ENTRY_SIZE)
@@ -2336,7 +2385,12 @@ impl<'a> Validated<'a> {
             };
             projected = projected
                 .saturating_add(key.len() as u64)
-                .saturating_add(value_len);
+                .saturating_add(value_len)
+                // R2-INF-DEC-03 rework 2 (F2): each entry also materialises
+                // one `ProvEntry` struct (64 bytes) on push, so a flood of
+                // zero-text entries (`Int`/`Flag`/`Hash`) projects its
+                // structs too, not just its keys.
+                .saturating_add(size_of::<ProvEntry>() as u64);
             // The ceiling is the working budget, not the total-bytes ceiling
             // (INF-06): this materialisation happens inside validation, so it
             // is part of the validator's transient — a projection between the

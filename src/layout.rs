@@ -468,7 +468,10 @@ pub struct Limits {
     /// Cap on the bytes `decode_validated` may materialise as owned data
     /// (INF-01): every string, blob payload, secret, extension payload,
     /// provenance string, annotation string, binding name, table field name
-    /// and type-enum member the decoder clones, charged per use — a string
+    /// and type-enum member the decoder clones, charged per use, plus one
+    /// `Annotation` struct per annotation and one `ProvEntry` struct per
+    /// provenance entry (R2-INF-DEC-03 rework 2, F1: a record with no string
+    /// payload still allocates a full struct on push) — a string
     /// referenced by N nodes is charged N times, and a type-enum member is
     /// charged once per `SchemaField` that names the type (R2-INF-DEC-01).
     /// The check runs before any cloning, so decoded output is bounded by

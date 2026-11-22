@@ -40,6 +40,19 @@ fn assert_limit(err: &active_infinity::Error) {
     );
 }
 
+/// Unwrap the Err side of a decode result without Debug-printing the Ok side:
+/// a flood fixture's Ok value is megabytes of annotations/provenance, and
+/// `expect_err` would dump all of it into the test output on failure.
+fn assert_refuses<T>(
+    result: Result<T, active_infinity::Error>,
+    what: &str,
+) -> active_infinity::Error {
+    match result {
+        Ok(_) => panic!("{what}"),
+        Err(err) => err,
+    }
+}
+
 /// One 64 KiB string referenced by `n` `Str` nodes under one array root.
 /// The encoder interns the string once, so the image stays small while the
 /// decoded form is `n * 64 KiB`.
@@ -431,4 +444,273 @@ fn r2_dec03r1_provenance_with_enforces_decoded_budget() {
         .expect("default decode_provenance still succeeds")
         .expect("provenance present");
     assert_eq!(prov.entries.len(), 100);
+}
+
+#[test]
+fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
+    // R2-INF-DEC-03 rework 2 (F1, HIGH): 25,000 Null children under an array
+    // root, each annotated AiImmutable(false) + AiImmutable(true) = 50,000
+    // annotations carrying zero string bytes. Before the fix
+    // `check_decoded_budget` charged only annotation string lengths, so the
+    // pre-pass charged 0 and `decode_annotations_with` returned Ok with
+    // 50,000 Annotation records (2,000,000 bytes at the measured
+    // size_of::<Annotation>() = 40) under a 1 MiB budget. The fix charges
+    // one Annotation struct per annotation, so the 1 MiB budget refuses and
+    // the exact boundary pins the charge: 50,000 x 40 = 2,000,000 bytes.
+    let mut module = InfinityModule::new();
+    let mut elems = Vec::with_capacity(25_000);
+    let mut ids = Vec::with_capacity(25_000);
+    for _ in 0..25_000 {
+        let id = module.push(Inode::Null);
+        ids.push(id);
+        elems.push(id);
+    }
+    for &id in &ids {
+        module.annotate(id, active_infinity::AnnotationKind::AiImmutable(false));
+        module.annotate(id, active_infinity::AnnotationKind::AiImmutable(true));
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode annotation flood module");
+    assert!(
+        image.len() < 2_500_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge lives
+    // in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 2,000,000 bytes of Annotation structs",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The fix: the accessor refuses the same structs under the same budget.
+    let err = assert_refuses(
+        decode_annotations_with(&image, with_budget(1 << 20)),
+        "decode_annotations_with(1 MiB) must refuse 2,000,000 bytes of Annotation structs",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 50,000 x 40 = 2,000,000 bytes decodes (the
+    // charge trips only when the total EXCEEDS the budget), one byte less
+    // refuses. The fixture charges nothing else: Null nodes cost 0, there
+    // are no bindings, no provenance and no extensions.
+    let anns = decode_annotations_with(&image, with_budget(2_000_000))
+        .expect("a 2,000,000-byte budget must admit exactly 50,000 x 40 bytes");
+    assert_eq!(anns.len(), 50_000);
+    assert_limit(&assert_refuses(
+        decode_annotations_with(&image, with_budget(1_999_999)),
+        "a 1,999,999-byte budget must refuse 2,000,000 bytes of Annotation structs",
+    ));
+    // ... and the no-opts/default path still succeeds: 2,000,000 bytes is
+    // far under the 256 MiB default budget.
+    let anns = decode_annotations(&image).expect("default decode_annotations still succeeds");
+    assert_eq!(anns.len(), 50_000);
+}
+
+#[test]
+fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
+    // R2-INF-DEC-03 rework 2 (F1, HIGH, provenance analogue): 65,536
+    // ProvValue::Flag entries with short unique keys. Before the fix
+    // `check_decoded_budget` charged only provenance string bytes (the keys,
+    // 6 bytes each = 393,216 bytes), so the pre-pass admitted the image
+    // under a 1 MiB budget and `decode_provenance_with` returned Ok with
+    // 65,536 ProvEntry records (4,194,304 bytes at size_of::<ProvEntry>()
+    // = 64). The fix charges one ProvEntry struct per entry, so the total
+    // charge is 393,216 + 4,194,304 = 4,587,520 bytes and the 1 MiB budget
+    // refuses; the exact boundary pins the charge.
+    //
+    // NOTE on the profile: the wire provenance block is 96 + 65536*16 =
+    // 1,048,672 bytes, over the default max_prov_bytes (64 KiB), so the
+    // literal with_budget(1MiB) profile is refused at Validated::new by the
+    // section-size leg (validate.rs ~2930, kind "provenance") -- the WRONG
+    // leg. The decoded-budget leg is only discriminating once the block is
+    // admissible, so this test raises max_prov_bytes to 2 MiB and keeps
+    // max_decoded_bytes at 1 MiB.
+    let opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            max_prov_bytes: 2 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: None,
+        timestamp_ms: 1,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: (0..65_536)
+            .map(|i| ProvEntry {
+                key: format!("k{i:05}"),
+                value: ProvValue::Flag(i % 2 == 0),
+            })
+            .collect(),
+    }));
+    let image = encode(&module).expect("encode provenance flood module");
+    assert!(
+        image.len() < 2_500_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate_with(&image, opts)
+        .expect("the image is structurally valid under raised max_prov_bytes");
+    // Setup: the full decode refuses under the same budget.
+    let err = assert_refuses(
+        decode_with(&image, opts),
+        "a 1 MiB budget must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The fix: the accessor refuses the same structs under the same budget.
+    let err = assert_refuses(
+        decode_provenance_with(&image, opts),
+        "decode_provenance_with(1 MiB) must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 393,216 + 4,194,304 = 4,587,520 bytes decodes,
+    // one byte less refuses. The fixture charges nothing else: one Null
+    // node costs 0, there are no bindings and no extensions.
+    let ok_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 4_587_520,
+            max_prov_bytes: 2 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    let prov = decode_provenance_with(&image, ok_opts)
+        .expect("a 4,587,520-byte budget must admit exactly 393,216 + 4,194,304 bytes")
+        .expect("provenance present");
+    assert_eq!(prov.entries.len(), 65_536);
+    let low_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 4_587_519,
+            max_prov_bytes: 2 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    assert_limit(&assert_refuses(
+        decode_provenance_with(&image, low_opts),
+        "a 4,587,519-byte budget must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+    ));
+}
+
+#[test]
+fn r2_dec03r2_provenance_projection_includes_producer_model_tool() {
+    // R2-INF-DEC-03 rework 2 (F2, MEDIUM): one 64 MiB string, provenance
+    // producer = model = tool = that string, zero entries. Before the fix
+    // `check_provenance` projected only entry keys and Text values (0 here),
+    // then `self.provenance()?` cloned 3 x 64 MiB = 192 MiB under a 1 MiB
+    // max_working_bytes, and the accessor's decoded charge (192 MiB) still
+    // fit the 256 MiB max_decoded_bytes, so `decode_provenance_with`
+    // returned Ok with 192 MiB under a 1 MiB working budget. The fix adds
+    // the three SID lengths to the projection before materialising, so the
+    // projection is 192 MiB and the 1 MiB working budget refuses with kind
+    // "provenance projection bytes".
+    let big = "s".repeat(64 << 20);
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: Some(big.clone()),
+        timestamp_ms: 1,
+        model: Some(big.clone()),
+        tool: Some(big.clone()),
+        parent: None,
+        entries: Vec::new(),
+    }));
+    let image = encode(&module).expect("encode F2 module");
+    let opts = DecodeOpts {
+        limits: Limits {
+            max_working_bytes: 1 << 20,
+            max_string_bytes: 64 << 20,
+            max_decoded_bytes: 256 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    // The projection runs inside Validated::new, so even validation refuses.
+    let err = assert_refuses(
+        validate_with(&image, opts),
+        "a 1 MiB working budget must refuse a 192 MiB provenance projection",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("provenance projection bytes"),
+        "the refusal must name the provenance-projection leg, got {err}"
+    );
+    let err = assert_refuses(
+        decode_provenance_with(&image, opts),
+        "decode_provenance_with(1 MiB working) must refuse a 192 MiB provenance projection",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("provenance projection bytes"),
+        "the refusal must name the provenance-projection leg, got {err}"
+    );
+    // Boundary pin: the projection is exactly 3 x 64 MiB = 192 MiB (each SID
+    // counted once), so a 192 MiB working budget admits it and one byte less
+    // refuses. The raised-budget path also proves the fix does not over-refuse
+    // legitimate large provenance: the decoded charge (192 MiB) fits the
+    // 256 MiB max_decoded_bytes.
+    let ok_opts = DecodeOpts {
+        limits: Limits {
+            max_working_bytes: 3 * (64 << 20),
+            max_string_bytes: 64 << 20,
+            max_decoded_bytes: 256 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    let prov = decode_provenance_with(&image, ok_opts)
+        .expect("a 192 MiB working budget must admit exactly 3 x 64 MiB of SIDs")
+        .expect("provenance present");
+    assert_eq!(prov.producer.as_deref(), Some(big.as_str()));
+    assert_eq!(prov.model.as_deref(), Some(big.as_str()));
+    assert_eq!(prov.tool.as_deref(), Some(big.as_str()));
+    let low_opts = DecodeOpts {
+        limits: Limits {
+            max_working_bytes: 3 * (64 << 20) - 1,
+            max_string_bytes: 64 << 20,
+            max_decoded_bytes: 256 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    let err = assert_refuses(
+        decode_provenance_with(&image, low_opts),
+        "a 192 MiB - 1 working budget must refuse a 192 MiB provenance projection",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("provenance projection bytes"),
+        "the refusal must name the provenance-projection leg, got {err}"
+    );
 }

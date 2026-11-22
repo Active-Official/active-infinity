@@ -2419,6 +2419,15 @@ impl InfinityModule {
     /// untrusted fragments in the stream delta charge (INF-05) and must not
     /// allocate proportional to the payload it measures.
     ///
+    /// Deliberate divergence from `decode::check_decoded_budget`: this counts
+    /// payload bytes only, while the budget additionally charges one
+    /// `Annotation` struct per annotation and one `ProvEntry` struct per
+    /// provenance entry (R2-INF-DEC-03 rework 2, F1) — a record
+    /// with no string payload still allocates a full struct, so the budget
+    /// bounds materialised memory and this function measures payload. Do not
+    /// "fix" the difference by adding struct costs here: the stream delta
+    /// charge needs a pure length sum.
+    ///
     /// The string-carrying arms mirror `Inode::strings` plus the cases it
     /// does not cover (`Quantity` units, `Secret` bytes, `Blob` payloads,
     /// extension payloads); keep the two in sync when a payload-carrying

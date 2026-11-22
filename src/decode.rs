@@ -22,6 +22,8 @@ use crate::layout::{
 };
 use crate::validate::Validated;
 
+use std::mem::size_of;
+
 /// Defence-in-depth (INF-L01): every cast and range in this file is safe
 /// *conditional* on the `Validated` invariant -- the validator range-checks
 /// each record before any decoder runs -- but nothing in this file checked
@@ -149,12 +151,22 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// per-string count cannot see — the member string is directly referenced
 /// exactly once, by the interned type entry, while decode clones it once
 /// per referencing node). Annotation strings, binding names, extension
-/// payloads and provenance strings are charged the same way. The running
-/// total uses checked `u64` arithmetic and trips the budget the moment it
-/// exceeds it, so the pre-pass itself allocates nothing but the per-type
-/// member table (bounded by `max_types` entries) and refuses before the
-/// clone loop runs. An image that passes has decoded output bounded by the
-/// ceiling plus the node arena (`max_nodes` entries); `validate()` and the
+/// payloads and provenance strings are charged the same way. On top of the
+/// payload bytes, each annotation charges `size_of::<Annotation>()` and
+/// each provenance entry charges `size_of::<ProvEntry>()`: a record with no
+/// string payload (`AiImmutable`, `Int`/`Flag`/`Hash`) still allocates a
+/// full struct on push, and charging only payload bytes let 50,000
+/// zero-payload annotations (2,000,000 bytes of structs) pass a 1 MiB
+/// budget (R2-INF-DEC-03 rework 2, F1). This intentionally diverges from
+/// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
+/// payload bytes only: the budget bounds materialised memory including
+/// record structs, while `decoded_payload_bytes` measures payload per
+/// reference for the stream delta charge (INF-05). The running total uses
+/// checked `u64` arithmetic and trips the budget the moment it exceeds it,
+/// so the pre-pass itself allocates nothing but the per-type member table
+/// (bounded by `max_types` entries) and refuses before the clone loop
+/// runs. An image that passes has decoded output bounded by the ceiling
+/// plus the node arena (`max_nodes` entries); `validate()` and the
 /// zero-copy `view` path do not call this and are unaffected.
 fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     let budget = validated.limits_snapshot().max_decoded_bytes;
@@ -279,6 +291,13 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     }
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (_node, kind, a, _b) = validated.annotation(index)?;
+        // R2-INF-DEC-03 rework 2 (F1, HIGH): every annotation materialises
+        // one `Annotation` struct (40 bytes measured) even when its kind
+        // carries no string (`AiImmutable`), so the struct cost is charged
+        // per annotation on top of the payload string. Charging only the
+        // string let 50,000 zero-payload annotations (2,000,000 bytes of
+        // structs) pass a 1 MiB budget.
+        charge(&mut total, size_of::<Annotation>() as u64)?;
         if kind == ANN_KIND_INTENT || kind == ANN_KIND_CONSTRAINT {
             charge(&mut total, validated.string(a)?.len() as u64)?;
         }
@@ -287,6 +306,21 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
         charge(&mut total, name.len() as u64)?;
     }
     charge(&mut total, validated.provenance_string_bytes()?)?;
+    // R2-INF-DEC-03 rework 2 (F1, HIGH, provenance analogue): every entry
+    // materialises one `ProvEntry` struct (64 bytes measured) even when its
+    // value carries no string (`Int`/`Flag`/`Hash`), so the struct cost is
+    // charged per entry on top of the key and `Text` lengths. Charging only
+    // the strings let 65,536 zero-text `Flag` entries (4,194,304 bytes of
+    // structs, 393,216 bytes of keys) pass a 1 MiB budget.
+    charge(
+        &mut total,
+        (validated.provenance_entry_count()?)
+            .checked_mul(size_of::<ProvEntry>() as u64)
+            .ok_or(Error::Limit {
+                kind: "decoded bytes",
+                limit: budget,
+            })?,
+    )?;
     for index in 0..validated.span(crate::layout::Section::Extensions).count {
         let (_tag, _offset, len) = validated.extension_entry(index)?;
         charge(&mut total, len as u64)?;
@@ -714,7 +748,12 @@ pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Ann
     // on the default path it only repeats a cheap pre-pass next to the
     // proof's full materialisation + re-encode.
     check_decoded_budget(&validated)?;
-    let mut out = Vec::new();
+    // R2-INF-DEC-03 rework 2 (F1): the budget now covers the structs, so
+    // reserve exactly the validated count up front (as `decode_validated`
+    // does) instead of growing the Vec one push at a time. The count is
+    // bounded by `max_annotations`, which the validator already enforced.
+    let mut out =
+        Vec::with_capacity(validated.span(crate::layout::Section::Annotations).count as usize);
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (node, kind, a, b) = validated.annotation(index)?;
         let kind = match kind {

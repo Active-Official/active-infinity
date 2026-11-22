@@ -2803,3 +2803,514 @@ fn full_stderr_keeps_verify_exit_codes_without_panic() {
         failed.stdout.len()
     );
 }
+/// Shared fixture for the CAND-R2-INF-CLI02-R1-F5 stderr tests: one encoded
+/// image, twelve trainable sample images, a broken image, and a seed file.
+/// Mirrors `verify_stderr_fixture` (which covers `store get`) and
+/// `dict_train_and_apply_round_trip` (twelve `image(seed)` samples,
+/// `--size 512`). Returns the sandbox, the image bytes, the sample paths,
+/// and the seed (`01` x 32); the other paths are fixed names under the
+/// sandbox (`app.active`, `app.ainf`, `broken.ainf`, `seed.txt`, `store`).
+fn stderr_note_paths_fixture() -> (Sandbox, Vec<u8>, Vec<String>, String) {
+    let dir = sandbox("stderr-note-paths");
+    let source_path = dir.join("app.active");
+    write(
+        &source_path,
+        b"[app]\nname = \"service-note\"\nhost = \"node-note.internal\"\nport = 8001\nratio = 6%\n",
+    );
+    let image_path = dir.join("app.ainf");
+    let encoded = run(&[
+        "encode",
+        source_path.to_str().expect("utf8 path"),
+        "--name",
+        "app.active",
+        "--output",
+        image_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(encoded.status.success(), "{}", stderr(&encoded));
+    let bytes = fs::read(&image_path).expect("image");
+    let mut samples = Vec::new();
+    for seed in 0..12 {
+        let path = dir.join(format!("sample-{seed}.ainf"));
+        write(&path, &image(seed));
+        samples.push(path.to_string_lossy().into_owned());
+    }
+    let broken = dir.join("broken.ainf");
+    write(&broken, b"not an infinity image at all, just garbage bytes");
+    let seed = "01".repeat(32);
+    let seed_file = dir.join("seed.txt");
+    let seed_text = format!("{seed}\n");
+    write(&seed_file, seed_text.as_bytes());
+    (dir, bytes, samples, seed)
+}
+
+/// CAND-R2-INF-CLI02-R1-F5: the remaining `eprintln!` sites must not panic
+/// on an unwritable stderr. Mirrors
+/// `read_only_stderr_keeps_verify_exit_codes_without_panic`: the child gets
+/// a read-only file as stderr, so every `eprintln!` in the path would panic
+/// (exit 101). Post-fix the notes are best-effort (`note_stderr`):
+/// (a) encode --output -> 0, file written and byte-identical to the control
+///     image (the note prints AFTER the rename -- a committed side effect
+///     that a `set -e` gate must not report as failure);
+/// (b) dict train --output -> 0, dictionary written and byte-identical to
+///     the control train (the same committed-side-effect shape);
+/// (c) bench validate -> 0, result line on stdout (the note prints after it);
+/// (d) store put --sign (argv seed) -> 0, object stored (the warning prints
+///     in `signing_seed`, before signing -- pre-fix the put failed closed
+///     with 101 and stored nothing);
+/// (e) store put with ACTIVE_INFINITY_SIGN_SEED -> 0, object stored;
+/// (f) store put --sign-file --allow-insecure-seed -> 0, object stored;
+/// (g) validate a broken image -> 1 (the diagnostic goes through the
+///     binary's best-effort error line since CLI-02-F3 rework 1; pinned here
+///     as this finding's validate claim);
+/// (h) validate a missing file -> 1.
+/// The exit codes ARE the no-panic pin: a panic exits 101, and stderr cannot
+/// be read back (it is the read-only file, not a pipe). The unchanged
+/// `readable.txt` content proves the handle really rejected the writes --
+/// without it, a writable handle would let the test pass pre-fix too.
+///
+/// Windows-only: on Unix, std swallows EBADF on the stderr path (probed in
+/// the F3 rework-1 record: a read-only fd 2 gives the correct codes
+/// pre-fix), so only /dev/full (ENOSPC) can pin the property there -- see
+/// the Unix test below.
+#[cfg(windows)]
+#[test]
+fn read_only_stderr_keeps_note_paths_without_panic() {
+    let (dir, bytes, samples, seed) = stderr_note_paths_fixture();
+    let image_path = dir.join("app.ainf");
+    let source_path = dir.join("app.active");
+    let broken = dir.join("broken.ainf");
+    let seed_file = dir.join("seed.txt");
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path").to_string();
+    let readable = dir.join("readable.txt");
+    write(&readable, b"readable");
+    let ro = || std::fs::File::open(&readable).expect("open readable for reading");
+    let stored = |hash: &str| {
+        let got = run(&["store", "get", hash, "--root", store_arg.as_str()]);
+        got.status.success() && got.stdout.as_slice() == bytes.as_slice()
+    };
+    // Control train (normal stderr): the dictionary the read-only-stderr
+    // train must match byte for byte.
+    let control_dict = dir.join("control.dict");
+    let mut control_args = vec![
+        "dict".to_string(),
+        "train".to_string(),
+        "--output".to_string(),
+        control_dict.to_string_lossy().into_owned(),
+        "--size".to_string(),
+        "512".to_string(),
+    ];
+    control_args.extend(samples.iter().cloned());
+    let control_ref: Vec<&str> = control_args.iter().map(String::as_str).collect();
+    let control = run(&control_ref);
+    assert!(control.status.success(), "{}", stderr(&control));
+    let control_bytes = fs::read(&control_dict).expect("control dict");
+    // (a) encode --output with a read-only stderr: exit 0, file present.
+    let out2 = dir.join("app2.ainf");
+    let encoded = cli()
+        .args([
+            "encode",
+            source_path.to_str().expect("utf8 path"),
+            "--name",
+            "app.active",
+            "--output",
+            out2.to_str().expect("utf8 path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        encoded.status.code(),
+        Some(0),
+        "encode --output with a read-only stderr must exit 0, got {}",
+        encoded.status
+    );
+    assert_eq!(fs::read(&out2).expect("output image"), bytes);
+    // (b) dict train with a read-only stderr: exit 0, dictionary present.
+    let dict2 = dir.join("dict2.bin");
+    let mut train_args = vec![
+        "dict".to_string(),
+        "train".to_string(),
+        "--output".to_string(),
+        dict2.to_string_lossy().into_owned(),
+        "--size".to_string(),
+        "512".to_string(),
+    ];
+    train_args.extend(samples.iter().cloned());
+    let train_ref: Vec<&str> = train_args.iter().map(String::as_str).collect();
+    let trained = cli()
+        .args(train_ref)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        trained.status.code(),
+        Some(0),
+        "dict train with a read-only stderr must exit 0, got {}",
+        trained.status
+    );
+    assert_eq!(fs::read(&dict2).expect("dictionary"), control_bytes);
+    // (c) bench with a read-only stderr: exit 0, result line on stdout.
+    let benched = cli()
+        .args([
+            "bench",
+            "validate",
+            image_path.to_str().expect("utf8 path"),
+            "--iterations",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        benched.status.code(),
+        Some(0),
+        "bench with a read-only stderr must exit 0, got {}",
+        benched.status
+    );
+    assert!(
+        stdout(&benched).starts_with("op=validate"),
+        "bench must print its result line, got: {}",
+        stdout(&benched)
+    );
+    // (d) store put --sign (argv seed) with a read-only stderr: exit 0,
+    // object stored.
+    let put = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+            "--sign",
+            seed.as_str(),
+            "--i-accept-argv-key-leak",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put.status.code(),
+        Some(0),
+        "signed store put with a read-only stderr must exit 0, got {}",
+        put.status
+    );
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    assert!(stored(&hash), "argv-seed put must store the object");
+    // (e) store put with the env seed with a read-only stderr: exit 0,
+    // object stored.
+    let put_env = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+        ])
+        .env("ACTIVE_INFINITY_SIGN_SEED", seed.as_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put_env.status.code(),
+        Some(0),
+        "env-seed store put with a read-only stderr must exit 0, got {}",
+        put_env.status
+    );
+    let hash_env = stdout(&put_env).trim().to_string();
+    assert_eq!(hash_env.len(), 64);
+    assert!(stored(&hash_env), "env-seed put must store the object");
+    // (f) store put --sign-file --allow-insecure-seed with a read-only
+    // stderr: exit 0, object stored.
+    let put_file = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+            "--sign-file",
+            seed_file.to_str().expect("utf8 path"),
+            "--allow-insecure-seed",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put_file.status.code(),
+        Some(0),
+        "sign-file store put with a read-only stderr must exit 0, got {}",
+        put_file.status
+    );
+    let hash_file = stdout(&put_file).trim().to_string();
+    assert_eq!(hash_file.len(), 64);
+    assert!(stored(&hash_file), "sign-file put must store the object");
+    // (g) validate a broken image with a read-only stderr: exit 1.
+    let bad = cli()
+        .args(["validate", broken.to_str().expect("utf8 path")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        bad.status.code(),
+        Some(1),
+        "validate of a broken image with a read-only stderr must exit 1, got {}",
+        bad.status
+    );
+    // (h) validate a missing file with a read-only stderr: exit 1.
+    let missing = cli()
+        .args([
+            "validate",
+            dir.join("no-such-file.ainf").to_str().expect("utf8 path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(ro()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "validate of a missing file with a read-only stderr must exit 1, got {}",
+        missing.status
+    );
+    // The handle really rejected the writes: nothing landed in the file.
+    assert_eq!(
+        fs::read(&readable).expect("read back"),
+        b"readable",
+        "the read-only stderr file must be unchanged"
+    );
+}
+
+/// CAND-R2-INF-CLI02-R1-F5: the same property on Unix, via /dev/full.
+/// Every write fails with ENOSPC ("No space left on device"), so the
+/// pre-fix `eprintln!` panics (exit 101) and the post-fix helper discards
+/// the failure: encode --output -> 0 + file, dict train -> 0 + file, bench
+/// -> 0, signed store puts -> 0 + stored, validate broken/missing -> 1. A
+/// read-only fd 2 cannot pin this on Unix -- std swallows EBADF on the
+/// stderr path (probed in the F3 rework-1 record), so the pre-fix binary
+/// already exits 0/0/0/1 there. The device must be opened for *writing*: a
+/// read-only open would fail writes with EBADF and pin nothing. Stderr is
+/// /dev/full, not a pipe, so no stderr text is asserted here; the note text
+/// is pinned by the tests that read stderr on a normal handle.
+///
+/// Unix-only: /dev/full does not exist on Windows, and the read-only-handle
+/// leg above pins the property there instead.
+#[cfg(unix)]
+#[test]
+fn full_stderr_keeps_note_paths_without_panic() {
+    let (dir, bytes, samples, seed) = stderr_note_paths_fixture();
+    let image_path = dir.join("app.ainf");
+    let source_path = dir.join("app.active");
+    let broken = dir.join("broken.ainf");
+    let seed_file = dir.join("seed.txt");
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path").to_string();
+    let full = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full for writing")
+    };
+    let stored = |hash: &str| {
+        let got = run(&["store", "get", hash, "--root", store_arg.as_str()]);
+        got.status.success() && got.stdout.as_slice() == bytes.as_slice()
+    };
+    // Control train (normal stderr): the dictionary the full-stderr train
+    // must match byte for byte.
+    let control_dict = dir.join("control.dict");
+    let mut control_args = vec![
+        "dict".to_string(),
+        "train".to_string(),
+        "--output".to_string(),
+        control_dict.to_string_lossy().into_owned(),
+        "--size".to_string(),
+        "512".to_string(),
+    ];
+    control_args.extend(samples.iter().cloned());
+    let control_ref: Vec<&str> = control_args.iter().map(String::as_str).collect();
+    let control = run(&control_ref);
+    assert!(control.status.success(), "{}", stderr(&control));
+    let control_bytes = fs::read(&control_dict).expect("control dict");
+    // (a) encode --output with a full stderr: exit 0, file present.
+    let out2 = dir.join("app2.ainf");
+    let encoded = cli()
+        .args([
+            "encode",
+            source_path.to_str().expect("utf8 path"),
+            "--name",
+            "app.active",
+            "--output",
+            out2.to_str().expect("utf8 path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        encoded.status.code(),
+        Some(0),
+        "encode --output with a full stderr must exit 0, got {}",
+        encoded.status
+    );
+    assert_eq!(fs::read(&out2).expect("output image"), bytes);
+    // (b) dict train with a full stderr: exit 0, dictionary present.
+    let dict2 = dir.join("dict2.bin");
+    let mut train_args = vec![
+        "dict".to_string(),
+        "train".to_string(),
+        "--output".to_string(),
+        dict2.to_string_lossy().into_owned(),
+        "--size".to_string(),
+        "512".to_string(),
+    ];
+    train_args.extend(samples.iter().cloned());
+    let train_ref: Vec<&str> = train_args.iter().map(String::as_str).collect();
+    let trained = cli()
+        .args(train_ref)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        trained.status.code(),
+        Some(0),
+        "dict train with a full stderr must exit 0, got {}",
+        trained.status
+    );
+    assert_eq!(fs::read(&dict2).expect("dictionary"), control_bytes);
+    // (c) bench with a full stderr: exit 0, result line on stdout.
+    let benched = cli()
+        .args([
+            "bench",
+            "validate",
+            image_path.to_str().expect("utf8 path"),
+            "--iterations",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        benched.status.code(),
+        Some(0),
+        "bench with a full stderr must exit 0, got {}",
+        benched.status
+    );
+    assert!(
+        stdout(&benched).starts_with("op=validate"),
+        "bench must print its result line, got: {}",
+        stdout(&benched)
+    );
+    // (d) store put --sign (argv seed) with a full stderr: exit 0, stored.
+    let put = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+            "--sign",
+            seed.as_str(),
+            "--i-accept-argv-key-leak",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put.status.code(),
+        Some(0),
+        "signed store put with a full stderr must exit 0, got {}",
+        put.status
+    );
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    assert!(stored(&hash), "argv-seed put must store the object");
+    // (e) store put with the env seed with a full stderr: exit 0, stored.
+    let put_env = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+        ])
+        .env("ACTIVE_INFINITY_SIGN_SEED", seed.as_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put_env.status.code(),
+        Some(0),
+        "env-seed store put with a full stderr must exit 0, got {}",
+        put_env.status
+    );
+    let hash_env = stdout(&put_env).trim().to_string();
+    assert_eq!(hash_env.len(), 64);
+    assert!(stored(&hash_env), "env-seed put must store the object");
+    // (f) store put --sign-file --allow-insecure-seed with a full stderr:
+    // exit 0, object stored.
+    let put_file = cli()
+        .args([
+            "store",
+            "put",
+            image_path.to_str().expect("utf8 path"),
+            "--root",
+            store_arg.as_str(),
+            "--sign-file",
+            seed_file.to_str().expect("utf8 path"),
+            "--allow-insecure-seed",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        put_file.status.code(),
+        Some(0),
+        "sign-file store put with a full stderr must exit 0, got {}",
+        put_file.status
+    );
+    let hash_file = stdout(&put_file).trim().to_string();
+    assert_eq!(hash_file.len(), 64);
+    assert!(stored(&hash_file), "sign-file put must store the object");
+    // (g) validate a broken image with a full stderr: exit 1.
+    let bad = cli()
+        .args(["validate", broken.to_str().expect("utf8 path")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        bad.status.code(),
+        Some(1),
+        "validate of a broken image with a full stderr must exit 1, got {}",
+        bad.status
+    );
+    // (h) validate a missing file with a full stderr: exit 1.
+    let missing = cli()
+        .args([
+            "validate",
+            dir.join("no-such-file.ainf").to_str().expect("utf8 path"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(full()))
+        .output()
+        .expect("spawn cli");
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "validate of a missing file with a full stderr must exit 1, got {}",
+        missing.status
+    );
+}

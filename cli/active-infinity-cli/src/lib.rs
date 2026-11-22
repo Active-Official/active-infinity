@@ -84,10 +84,10 @@ fn print_line(line: &str) -> Result<(), String> {
 /// the image was not delivered (exit 101, 0 bytes on stdout). An advisory
 /// note must not change the outcome, so the write error is discarded here --
 /// the exit code still says what happened (3 unpinned, 0 pinned, 1 failed).
-/// This covers only the notes on the F3 fix's own paths (`store get`'s three
-/// notes) plus the binary's error line in `main.rs`; the other `eprintln!`
-/// sites are the same defect class under CAND-R2-INF-CLI02-R1-F5 and are
-/// fixed there, not here.
+/// Every stderr note in the CLI goes through this helper: the `store get`
+/// notes and the binary's error line in `main.rs` (R2-INF-CLI-02-F3 rework 1)
+/// plus the encode / dict-train / bench notes and the three signing warnings
+/// (CAND-R2-INF-CLI02-R1-F5, this fix). No `eprintln!` remains in the CLI.
 pub fn note_stderr(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
 }
@@ -196,7 +196,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             ensure_distinct(&positional[0], flags.get("--output").map(String::as_str))?;
             write_output(flags.get("--output").map(String::as_str), &image, None)?;
             if let Some(output) = flags.get("--output") {
-                eprintln!("wrote {output} ({} bytes)", image.len());
+                note_stderr(&format!("wrote {output} ({} bytes)", image.len()));
             }
             Ok(())
         }
@@ -681,11 +681,11 @@ fn dict_command(args: &[String]) -> Result<(), String> {
                 ensure_distinct(sample, Some(output))?;
             }
             write_output(Some(output), &dictionary, None)?;
-            eprintln!(
+            note_stderr(&format!(
                 "trained {} bytes from {} samples",
                 dictionary.len(),
                 samples.len()
-            );
+            ));
             Ok(())
         }
         "apply" => {
@@ -800,7 +800,7 @@ fn bench_command(args: &[String]) -> Result<(), String> {
         percentile(&samples, 95),
         percentile(&samples, 99)
     ))?;
-    eprintln!("benched {path}");
+    note_stderr(&format!("benched {path}"));
     Ok(())
 }
 
@@ -1423,7 +1423,7 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
             // The caller accepts the exposure explicitly (the same shape
             // as --i-accept-argv-key-leak): say so on stderr, or the
             // signed object hides that its seed was exposed.
-            eprintln!("warning: --allow-insecure-seed was passed; the seed file may be readable by other users");
+            note_stderr("warning: --allow-insecure-seed was passed; the seed file may be readable by other users");
         } else {
             #[cfg(unix)]
             {
@@ -1470,7 +1470,9 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
                     .to_string(),
             );
         }
-        eprintln!("warning: the signing seed was passed on argv and may be visible to other users");
+        note_stderr(
+            "warning: the signing seed was passed on argv and may be visible to other users",
+        );
         return parse_seed(seed).map(Some);
     }
     match std::env::var("ACTIVE_INFINITY_SIGN_SEED") {
@@ -1481,7 +1483,7 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
         Ok(seed) => {
             // Signing from the environment is still signing: say so, or an
             // operator cannot tell a signed object from an unsigned one.
-            eprintln!("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
+            note_stderr("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
             parse_seed(&seed).map(Some)
         }
         Err(_) => Ok(None),

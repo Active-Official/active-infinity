@@ -3307,7 +3307,8 @@ fn read_only_stderr_keeps_note_paths_without_panic() {
 /// already exits 0/0/0/1 there. The device must be opened for *writing*: a
 /// read-only open would fail writes with EBADF and pin nothing. Stderr is
 /// /dev/full, not a pipe, so no stderr text is asserted here; the note text
-/// is pinned by the tests that read stderr on a normal handle.
+/// is pinned by `stderr_notes_are_pinned_on_a_normal_handle`, which reads
+/// stderr on a normal handle (CAND-R2-INF-CLI02-R1-F5-R1-L4).
 ///
 /// Unix-only: /dev/full does not exist on Windows, and the read-only-handle
 /// leg above pins the property there instead.
@@ -3520,5 +3521,152 @@ fn full_stderr_keeps_note_paths_without_panic() {
         Some(1),
         "validate of a missing file with a full stderr must exit 1, got {}",
         missing.status
+    );
+}
+
+/// CAND-R2-INF-CLI02-R1-F5-R1-L4: the notes converted by the F5 fix are
+/// text-pinned on a normal stderr handle. The F5 tests only observe exit
+/// codes under an unwritable stderr, and the comment above
+/// `full_stderr_keeps_note_paths_without_panic` claimed the note text was
+/// pinned by the tests that read stderr on a normal handle -- true for the
+/// `store get` notes and the `--allow-insecure-seed` warning, but not for
+/// the notes this commit converted, so a regression deleting or rewording
+/// one of them passed both suites. This test runs each path with a normal
+/// (piped) stderr and asserts the exact note text:
+/// (a) encode --output -> `wrote {output} ({n} bytes)`;
+/// (b) dict train --output -> `trained {n} bytes from 12 samples`;
+/// (c) bench validate -> `benched {path}`;
+/// (d) store put --sign (argv seed) -> the argv warning;
+/// (e) store put with ACTIVE_INFINITY_SIGN_SEED -> the env note;
+/// (f) plain `store get` of a signed object whose envelope was replaced
+///     with garbage -> the unreadable-signature warning (lib.rs:395), exit
+///     0, the image delivered, and NOT the `pass --verify to require it`
+///     note (which would mean the readable-signature arm fired instead).
+/// The fixture is `stderr_note_paths_fixture`, shared with the F5 tests.
+#[test]
+fn stderr_notes_are_pinned_on_a_normal_handle() {
+    let (dir, bytes, samples, seed) = stderr_note_paths_fixture();
+    let image_path = dir.join("app.ainf");
+    let image_str = image_path.to_str().expect("utf8 path");
+    let source_path = dir.join("app.active");
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path").to_string();
+    let stored = |hash: &str| {
+        let got = run(&["store", "get", hash, "--root", store_arg.as_str()]);
+        got.status.success() && got.stdout.as_slice() == bytes.as_slice()
+    };
+    // (a) encode --output: exit 0, file written, exact wrote note.
+    let out2 = dir.join("app2.ainf");
+    let out2_str = out2.to_str().expect("utf8 path");
+    let encoded = run(&[
+        "encode",
+        source_path.to_str().expect("utf8 path"),
+        "--name",
+        "app.active",
+        "--output",
+        out2_str,
+    ]);
+    assert_eq!(encoded.status.code(), Some(0), "{}", stderr(&encoded));
+    assert_eq!(fs::read(&out2).expect("output image"), bytes);
+    assert!(
+        stderr(&encoded).contains(&format!("wrote {out2_str} ({} bytes)", bytes.len())),
+        "encode must print the wrote note, got: {}",
+        stderr(&encoded)
+    );
+    // (b) dict train --output: exit 0, dictionary written, exact trained note.
+    let dict2 = dir.join("dict2.bin");
+    let mut train_args = vec![
+        "dict".to_string(),
+        "train".to_string(),
+        "--output".to_string(),
+        dict2.to_string_lossy().into_owned(),
+        "--size".to_string(),
+        "512".to_string(),
+    ];
+    train_args.extend(samples.iter().cloned());
+    let train_ref: Vec<&str> = train_args.iter().map(String::as_str).collect();
+    let trained = run(&train_ref);
+    assert_eq!(trained.status.code(), Some(0), "{}", stderr(&trained));
+    let dict_len = fs::read(&dict2).expect("dictionary").len();
+    assert!(
+        stderr(&trained).contains(&format!(
+            "trained {dict_len} bytes from {} samples",
+            samples.len()
+        )),
+        "dict train must print the trained note, got: {}",
+        stderr(&trained)
+    );
+    // (c) bench validate: exit 0, result line on stdout, exact benched note.
+    let benched = run(&["bench", "validate", image_str, "--iterations", "1"]);
+    assert_eq!(benched.status.code(), Some(0), "{}", stderr(&benched));
+    assert!(
+        stdout(&benched).starts_with("op=validate"),
+        "bench must print its result line, got: {}",
+        stdout(&benched)
+    );
+    assert!(
+        stderr(&benched).contains(&format!("benched {image_str}")),
+        "bench must print the benched note, got: {}",
+        stderr(&benched)
+    );
+    // (d) store put --sign (argv seed): exit 0, object stored, argv warning.
+    let put = run(&[
+        "store",
+        "put",
+        image_str,
+        "--root",
+        store_arg.as_str(),
+        "--sign",
+        seed.as_str(),
+        "--i-accept-argv-key-leak",
+    ]);
+    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    assert!(stored(&hash), "argv-seed put must store the object");
+    assert!(
+        stderr(&put).contains(
+            "warning: the signing seed was passed on argv and may be visible to other users"
+        ),
+        "argv-seed put must print the argv warning, got: {}",
+        stderr(&put)
+    );
+    // (e) store put with the env seed: exit 0, object stored, env note.
+    let put_env = run_env(
+        &["store", "put", image_str, "--root", store_arg.as_str()],
+        &[("ACTIVE_INFINITY_SIGN_SEED", seed.as_str())],
+    );
+    assert_eq!(put_env.status.code(), Some(0), "{}", stderr(&put_env));
+    let hash_env = stdout(&put_env).trim().to_string();
+    assert_eq!(hash_env.len(), 64);
+    assert!(stored(&hash_env), "env-seed put must store the object");
+    assert!(
+        stderr(&put_env).contains("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED"),
+        "env-seed put must print the env note, got: {}",
+        stderr(&put_env)
+    );
+    // (f) plain `store get` of a signed object whose envelope is unreadable:
+    // exit 0, image delivered, the lib.rs:395 warning -- and not the
+    // readable-signature note, which would mean the wrong arm fired. The
+    // warning is asserted in two halves so neither source line is long.
+    let sig_path = store.join(format!("{hash}.sig"));
+    write(&sig_path, b"not a signature envelope, just garbage bytes");
+    let plain = run(&["store", "get", &hash, "--root", store_arg.as_str()]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    assert_eq!(plain.stdout.as_slice(), bytes.as_slice());
+    assert!(
+        stderr(&plain).contains("warning: a stored signature for this object cannot be read"),
+        "plain store get with an unreadable signature must warn, got: {}",
+        stderr(&plain)
+    );
+    assert!(
+        stderr(&plain).contains("pass --verify to check it"),
+        "the warning must point at --verify, got: {}",
+        stderr(&plain)
+    );
+    assert!(
+        !stderr(&plain).contains("pass --verify to require it"),
+        "the unreadable-signature warning must not be the readable-signature note, got: {}",
+        stderr(&plain)
     );
 }

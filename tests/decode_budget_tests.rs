@@ -701,6 +701,177 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     assert_eq!(decoded.extensions().len(), 65_536);
 }
 
+/// `tables` Table (or SchemaTable, when `schema`) nodes, each with the same
+/// `names` as field names, all pointing at one Null, under an Array root.
+fn table_field_flood_image(tables: u32, names: &[&str], schema: bool) -> Vec<u8> {
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let mut elems = Vec::with_capacity(tables as usize);
+    for _ in 0..tables {
+        let fields: Vec<_> = names.iter().map(|name| (name.to_string(), null)).collect();
+        let node = if schema {
+            Inode::SchemaTable {
+                fields,
+                closed: false,
+            }
+        } else {
+            Inode::Table { fields }
+        };
+        elems.push(module.push(node));
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    encode(&module).expect("encode table field flood module")
+}
+
+/// (tables, table fields, schema tables, schema fields) in a decoded module.
+fn count_table_fields(module: &InfinityModule) -> (usize, usize, usize, usize) {
+    let mut tables = 0usize;
+    let mut table_fields = 0usize;
+    let mut schema_tables = 0usize;
+    let mut schema_fields = 0usize;
+    for node in module.nodes() {
+        match node {
+            Inode::Table { fields } => {
+                tables += 1;
+                table_fields += fields.len();
+            }
+            Inode::SchemaTable { fields, .. } => {
+                schema_tables += 1;
+                schema_fields += fields.len();
+            }
+            _ => {}
+        }
+    }
+    (tables, table_fields, schema_tables, schema_fields)
+}
+
+#[test]
+fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
+    // R2-INF-DEC-03 rework 2 review finding F2 (HIGH), filed as
+    // CAND-R2-INF-DEC-03-R3-F2: 262,144 Table nodes x 4 one-letter fields
+    // ('a'..'d'), all pointing at one Null, under an Array root. Before the
+    // fix `check_decoded_budget` charged only the field-name lengths, so the
+    // pre-pass charged 1,048,576 bytes -- exactly the 1 MiB budget, which
+    // trips only when the total EXCEEDS it -- and `decode_with` returned Ok
+    // while materialising 1,048,576 x 32 = 33,554,432 bytes of field Vecs.
+    // The fix charges one (String, NodeId) tuple per field, so the total
+    // charge is 1,048,576 + 33,554,432 = 34,603,008 bytes and the 1 MiB
+    // budget refuses; the exact boundary pins the charge with empty-name
+    // fields, one per table (four empty names in one table are
+    // DuplicateField, encode-side and validate.rs:1601).
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the
+    // field count leg (max_fields 1<<24) both admit the fixture, so the
+    // plain 1 MiB profile reaches the decoded-budget leg directly -- no
+    // limit has to be raised. The fixture charges nothing else: one Null
+    // costs 0, the Array root (kind 7) is uncharged -- see the children
+    // decision in the fix record -- there are no bindings, no annotations,
+    // no provenance and no extensions.
+    let image = table_field_flood_image(262_144, &["a", "b", "c", "d"], false);
+    assert!(
+        image.len() < 35_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge lives
+    // in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 34,603,008 bytes of field tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 34,603,008 bytes of field tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin with empty-name fields, one per table: 32,768 tables x
+    // 1 empty field x 32 bytes = 1,048,576 bytes decodes (the charge trips
+    // only when the total EXCEEDS the budget), one byte less refuses.
+    let boundary = table_field_flood_image(32_768, &[""], false);
+    assert!(
+        boundary.len() < 10_000_000,
+        "boundary image must stay small: {}",
+        boundary.len()
+    );
+    validate(&boundary).expect("the boundary image is structurally valid");
+    let decoded = decode_with(&boundary, with_budget(1 << 20))
+        .expect("a 1,048,576-byte budget must admit exactly 32,768 x 32 bytes");
+    let (tables, fields, _, _) = count_table_fields(&decoded);
+    assert_eq!(tables, 32_768);
+    assert_eq!(fields, 32_768);
+    let all_empty = decoded.nodes().iter().all(|node| match node {
+        Inode::Table { fields } => fields.iter().all(|(name, _)| name.is_empty()),
+        _ => true,
+    });
+    assert!(all_empty, "every boundary field name must be empty");
+    assert_limit(&assert_refuses(
+        decode_with(&boundary, with_budget((1 << 20) - 1)),
+        "a 1,048,575-byte budget must refuse 1,048,576 bytes of field tuples",
+    ));
+    // ... and the no-opts/default path still succeeds: 34,603,008 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let (tables, fields, _, _) = count_table_fields(&decoded);
+    assert_eq!(tables, 262_144);
+    assert_eq!(fields, 1_048_576);
+}
+
+#[test]
+fn r2_dec03r2_schema_table_fields_charged_like_table() {
+    // The same loop (kind 8 | 20) charges SchemaTable fields: 8,192
+    // SchemaTable nodes x 1 empty field each = 8,192 x 32 = 262,144 bytes.
+    // The 262,144-byte budget admits exactly that (the charge trips only
+    // when the total EXCEEDS it); one byte less refuses; the 1 MiB budget
+    // admits it too, and the default path still succeeds.
+    let image = table_field_flood_image(8_192, &[""], true);
+    assert!(
+        image.len() < 5_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    let decoded = decode_with(&image, with_budget(262_144))
+        .expect("a 262,144-byte budget must admit exactly 8,192 x 32 bytes");
+    let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
+    assert_eq!(schema_tables, 8_192);
+    assert_eq!(schema_fields, 8_192);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(262_143)),
+        "a 262,143-byte budget must refuse 262,144 bytes of schema-table field tuples",
+    ));
+    let decoded = decode_with(&image, with_budget(1 << 20))
+        .expect("a 1 MiB budget must admit 262,144 bytes of schema-table field tuples");
+    let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
+    assert_eq!(schema_tables, 8_192);
+    assert_eq!(schema_fields, 8_192);
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
+    assert_eq!(schema_tables, 8_192);
+    assert_eq!(schema_fields, 8_192);
+}
+
 #[test]
 fn r2_dec03r2_provenance_projection_includes_producer_model_tool() {
     // R2-INF-DEC-03 rework 2 (F2, MEDIUM): one 64 MiB string, provenance

@@ -55,7 +55,15 @@ pub(crate) type TypeKey = (u32, Vec<(u32, u32)>);
 /// declared size, and keying it by size would emit one duplicate record
 /// per distinct size, which the validator refuses as unsorted. The
 /// declared size lives on the node records, not in the table, so
-/// collapsing loses no information. A materialised payload must
+/// collapsing loses no information. The stored `BlobPayload::size` is a
+/// different matter (R2-INF-ENC-01 rework 1, option (a)): it keeps the
+/// representative node's declared size, so the sort by `(hash, size)`
+/// emits the pre-fix order -- a payload-less entry sorts by its declared
+/// size, not by its emitted length. The `blob_index` below is built from
+/// the same `BlobKey` shape but with 0 in the size position for a
+/// payload-less entry, so the node-side lookup in `encode.rs` (which
+/// keys a payload-less node by `(hash, 0, false)`) finds it. A
+/// materialised payload must
 /// Blake3-hash to its entry hash (checked in `prepare`), so two payloads
 /// under one key are byte-equal up to a Blake3 collision — exactly the
 /// same collision assumption the format already makes for content
@@ -78,15 +86,19 @@ pub(crate) type BlobKey = ([u8; 32], u64, bool);
 #[derive(Debug, Clone, Eq)]
 pub(crate) struct BlobPayload {
     pub hash: [u8; 32],
-    /// Declared size of the entry's payload; 0 when `has_payload` is
-    /// false (R2-INF-ENC-01). A payload-less entry emits `(hash, 0, 0)`,
-    /// so its declared size is not table content -- it lives on the
-    /// nodes -- and the sort and the index below read this field, so
-    /// it must hold the emitted length (0), not the declared size:
-    /// sorting by the declared size would order a detached entry
-    /// after a same-hash payload entry with a smaller length, which
-    /// is the wrong emission order (test 4). Equal to `payload_len`
-    /// when `has_payload` is true.
+    /// Declared size of the entry's payload; the representative node's
+    /// declared size when `has_payload` is false (R2-INF-ENC-01 rework 1,
+    /// option (a)). A payload-less entry emits `(hash, 0, 0)`, so its
+    /// declared size is not table content -- it lives on the nodes --
+    /// but the SORT reads this field, so it holds the representative
+    /// declared size, not the emitted length (0): sorting by the
+    /// declared size reproduces the pre-fix order -- a detached entry
+    /// sorts after a same-hash payload entry with a smaller length,
+    /// before one with a larger length, and ties keep the canonical
+    /// first-occurrence order (test 4, test 6). The INDEX does not read
+    /// this field for a payload-less entry: `blob_index` keys it by
+    /// `(hash, 0, false)` (see the index build below). Equal to
+    /// `payload_len` when `has_payload` is true.
     pub size: u64,
     /// True when a materialised, non-empty payload exists for this entry.
     /// An empty payload and a detached blob both map to `false`: they
@@ -940,17 +952,20 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
 
     // Blobs: deduplicate by (hash, size, payload presence) for entries
     // that carry a payload; a payload-less entry deduplicates by hash
-    // alone (R2-INF-ENC-01) -- its stored `size` is 0, so the dedup key,
-    // the sort and the index all see (hash, 0, false) for it. The table
-    // record is only (hash, heap offset, payload length), so two
+    // alone (R2-INF-ENC-01) -- its dedup key is (hash, 0, false). The
+    // table record is only (hash, heap offset, payload length), so two
     // detached blobs sharing one hash but with different declared sizes
     // used to emit two identical (hash, 0, 0) records, which
     // `check_blobs` refuses as "not sorted". The declared size lives on
     // the node records, not in the table, so collapsing loses no
-    // information; the sort by (hash, size) then orders entries by the
-    // emitted (hash, offset, length) tuple -- a payload-less entry
-    // (length 0) before a same-hash payload entry -- so emission and
-    // validation order agree by construction.
+    // information. The stored `size` keeps the representative node's
+    // declared size (R2-INF-ENC-01 rework 1, option (a)), so the sort
+    // by (hash, size) emits the pre-fix order: a payload-less entry
+    // sorts by its declared size against a same-hash payload entry's
+    // length, and ties keep the canonical first-occurrence order (the
+    // sort is stable). The `blob_index` below keys a payload-less
+    // entry by (hash, 0, false), matching the node-side lookup in
+    // `encode.rs`.
     //
     // The payload bytes are never cloned here (INF-11). Each distinct
     // payload is verified once — the first occurrence runs the Blake3
@@ -1057,13 +1072,16 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
             blob_seen.insert(key, node_index);
             blobs.push(BlobPayload {
                 hash: *hash,
-                // R2-INF-ENC-01: canonical representative size -- 0 for
-                // a payload-less entry. The sort and the index below
-                // read this field, so it must be the emitted length,
-                // not the first occurrence's declared size: sorting by
-                // the declared size would put a same-hash payload entry
-                // before a detached entry with a larger declared size.
-                size: if has_payload { *size } else { 0 },
+                // R2-INF-ENC-01 rework 1, option (a): the representative
+                // declared size -- the first occurrence's declared size
+                // for a payload-less entry (equal to the payload length
+                // when `has_payload` is true, which `prepare` verifies
+                // above). The sort below reads this field, so it must
+                // be the declared size, not the emitted length (0):
+                // sorting by the declared size reproduces the pre-fix
+                // order. The index below does NOT read this field for
+                // a payload-less entry (it keys it by (hash, 0, false)).
+                size: *size,
                 has_payload,
                 payload_len: if has_payload {
                     payload
@@ -1077,20 +1095,36 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
             });
         }
     }
-    // R2-INF-ENC-01: the sort key is (hash, size), where `size` is 0
-    // for a payload-less entry and the payload length otherwise -- so
-    // this orders entries by the emitted (hash, offset, length) tuple
-    // `check_blobs` requires to be strictly increasing: within one hash
-    // the payload-less entry (length 0) precedes a payload entry, and
-    // across hashes the hash dominates. The key is unique per entry
-    // (same-hash payload entries cannot exist -- Blake3 -- and
-    // same-hash payload-less entries collapse to one above), so the
-    // order is total and arena-order independent.
+    // R2-INF-ENC-01 rework 1, option (a): the sort key is (hash, size),
+    // where `size` is the representative declared size for a payload-less
+    // entry and the payload length otherwise -- so this reproduces the
+    // pre-fix order: within one hash a payload-less entry sorts by its
+    // declared size against the payload length, and equal sizes keep the
+    // canonical first-occurrence order (the sort is stable). The emitted
+    // (hash, offset, length) tuples are still strictly increasing either
+    // way -- a payload entry emitted first leaves the payload-less entry
+    // at a later heap offset -- so emission and validation order agree.
+    // The key is unique per entry (same-hash payload entries cannot exist
+    // -- Blake3 -- and same-hash payload-less entries collapse to one
+    // above), so the order is total and arena-order independent.
     blobs.sort_by_key(|blob| (blob.hash, blob.size));
+    // The index key is (hash, 0, false) for a payload-less entry, NOT
+    // (hash, size, false): the node-side lookup in `encode.rs` keys a
+    // payload-less node by its emitted length (0), whatever its declared
+    // size, and the stored `size` above is the representative declared
+    // size, which would miss. (The 7ed3792 build used `blob.size` here,
+    // which was 0 for payload-less entries then.)
     let blob_index: HashMap<BlobKey, u32> = blobs
         .iter()
         .enumerate()
-        .map(|(index, blob)| ((blob.hash, blob.size, blob.has_payload), index as u32))
+        .map(|(index, blob)| {
+            let key: BlobKey = (
+                blob.hash,
+                if blob.has_payload { blob.size } else { 0 },
+                blob.has_payload,
+            );
+            (key, index as u32)
+        })
         .collect();
 
     // Hashes: provenance hash values.

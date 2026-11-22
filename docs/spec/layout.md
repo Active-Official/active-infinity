@@ -458,6 +458,22 @@ payload length }` followed by the payload heap. Entry `i`'s payload offset is th
 cumulative sum of the preceding lengths (no gaps). Entries are strictly
 increasing by `(hash, offset, length)`.
 
+Table records are unique by `(hash, emitted length)`: a payload-less entry
+(length 0) is unique per hash regardless of the node's declared `size`, which
+is node content, not table content -- two detached `Blob` nodes sharing one
+hash but declaring different sizes collapse to one table entry, and their
+declared sizes survive on the node records. Within one hash, entries sort by
+`(hash, sort size)`, where the sort size is the payload length for an entry
+that carries a payload and the representative node's declared `size` for a
+payload-less entry; a payload-less entry therefore sorts before a same-hash
+payload entry only when its declared size is smaller, and after it when its
+declared size is larger. Equal sort sizes keep the canonical first-occurrence
+order (the sort is stable over the canonical node order of step 3), so a
+same-hash payload entry and a payload-less entry with the same size keep the
+order their nodes first occur in. A second implementation that keys a
+payload-less entry by its declared size, or that always sorts a zero-length
+entry first, emits different canonical bytes for the same module.
+
 A `Blob` node with the payload flag set must have `length == size` and
 `Blake3(payload) == hash` (`infinity/blob`). A blob with the tainted flag must
 not carry a payload: tainted identity travels without bytes.
@@ -697,7 +713,7 @@ canonical image reproduces it byte for byte:
    encode-side enforcement.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
-   blobs (`(hash, size)`), hashes,
+   blobs (`(hash, size)`, where `size` is the payload length for a payload entry and the representative declared size for a payload-less entry, which deduplicates by hash alone -- see §4.3), hashes,
    numbers, annotations, provenance entries, extensions (tag) and edges are
    sorted and deduplicated. Secrets are ordered by node order and not
    deduplicated; node order itself is canonical, but the framed tie-break

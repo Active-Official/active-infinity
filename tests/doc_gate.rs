@@ -1365,3 +1365,40 @@ fn store_spec_documents_the_windows_writable_root_gap() {
         "store spec must mark the Windows gap as a documented residual"
     );
 }
+
+/// R2-INF-ENC-01 rework 1 (F2): `docs/spec/layout.md` states the blob-table
+/// key rule the encoder implements (R2-INF-ENC-01 rework 1, option (a)):
+/// table records are unique by `(hash, emitted length)`, a payload-less
+/// entry is unique per hash regardless of the node's declared `size`, and
+/// within one hash entries sort by `(hash, sort size)` with the sort size
+/// being the payload length for a payload entry and the representative
+/// declared size for a payload-less entry. The pre-fix spec said only that
+/// blobs sort by `(hash, size)` and never said what `size` means for a
+/// payload-less entry, so a peer implementation could key by the declared
+/// size (emitting two duplicate `(H, 0, 0)` records for sizes 100/200) or
+/// always sort a zero-length entry first (emitting the 7ed3792 order for
+/// the equal-size pair) and still claim to follow the spec.
+#[test]
+fn layout_spec_states_the_blob_table_key_rule() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    assert!(
+        spec.contains("Table records are unique by `(hash, emitted length)`"),
+        "layout spec section 4.3 must state that blob table records are unique by (hash, emitted length)"
+    );
+    assert!(
+        spec.contains("unique per hash regardless of the node's declared `size`"),
+        "layout spec section 4.3 must state that a payload-less entry is unique per hash regardless of the node's declared size"
+    );
+    assert!(
+        spec.contains("the representative node's declared `size`"),
+        "layout spec section 4.3 must state that the sort size of a payload-less entry is the representative node's declared size"
+    );
+    assert!(
+        spec.contains("Equal sort sizes keep the canonical first-occurrence"),
+        "layout spec section 4.3 must state the tie rule for equal sort sizes"
+    );
+    assert!(
+        spec.contains("deduplicates by hash alone"),
+        "layout spec section 6 step 4 must state that a payload-less entry deduplicates by hash alone"
+    );
+}

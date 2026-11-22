@@ -56,8 +56,52 @@
 //! entry emitted first leaves the detached entry at a later heap
 //! offset, so the `(hash, off, len)` tuples still increase -- and a
 //! validate-only test would pass pre-fix for the wrong reason.)
+//!
+//! Rework 1 (R2-INF-ENC-01-R1-F1/F2, option (a) -- preserve the old order):
+//! the formal review (2026-11-22) found the 7ed3792 fix silently moved
+//! canonical bytes for a same-hash payload+detached pair -- the pre-fix
+//! image for M = [Blob{H,3,Some("abc")}, Blob{H,3,None}] became
+//! `[(H,0,0),(H,0,3)]` and the old image failed `validate`/`decode`
+//! with `infinity/not-canonical`, although it is structurally valid --
+//! and the spec never stated the key rule. The rework keeps the
+//! representative declared size for payload-less entries, sorts by
+//! `(hash, if has_payload { payload_len } else { declared_size })`, and
+//! builds `blob_index` with the lookup key `(hash, 0, false)`, so the
+//! encoder emits the pre-fix order again. One correction to the review's
+//! exploit sketch, proven on the 206545b worktree (LEG1-BASE206545B-*):
+//! the equal-size pair's pre-fix order depends on the construction --
+//! the sort keys tie at (hash, 3), so the canonical first-occurrence
+//! order decides: Array [payload, detached] is [(H,0,3),(H,3,0)], but
+//! a Table with fields ("payload", "detached") is [(H,0,0),(H,0,3)]
+//! (fields sort by name). The reviewer's [(H,0,3),(H,3,0)] image for
+//! the TABLE shape was never canonical -- not under 206545b either --
+//! and option (a) reproduces the 206545b order for all eleven probed
+//! constructions. Test 4 pins the pre-fix order per declared size
+//! (payload-first for 1000, detached-first for 1), test 6 pins both
+//! equal-size orders (Array payload-first, Table detached-first, with a
+//! byte comparison across arena orders for the Table shape), and test 7
+//! pins that the hand-built legacy-order Array image validates and is a
+//! fixed point again, while the hand-built 7ed3792-order image fails
+//! with `infinity/not-canonical`. Tests 1, 2, 3 and 5 are unchanged: the
+//! 100/200 collapse still holds (the dedup key for a payload-less entry
+//! is still `(hash, 0, false)`).
+//!
+//! Fail-before (measured, LEG2-NEWTESTS-R1-PREFIX2-WIN: 4 passed / 3 failed):
+//! on the 7ed3792 tree (canonical.rs reverted to the HEAD bytes), test 4
+//! fails at the entry-0 assertion for the detached-size-1000 case, test 6
+//! fails at the Array entry assertion, and test 7 fails at the assertion
+//! that the hand-built 7ed3792-order image is `infinity/not-canonical`
+//! (under 7ed3792 it IS the encoder output, so it validates); tests 1, 2,
+//! 3 and 5 pass. (The first version of this note recorded the pre-
+//! correction fail-before leg LEG2-NEWTESTS-R1-PREFIX-WIN, same 4/3 counts
+//! but with test 6/7 failing at the Table-shape assertions, which the
+//! 206545b worktree then proved wrong -- see the correction above.)
 
-use active_infinity::{decode, encode, validate, DecodeOpts, InfinityModule, Inode, Validated};
+use active_infinity::layout::Header;
+use active_infinity::{
+    decode, decode_with, encode, hash_image, validate, DecodeOpts, InfinityModule,
+    Inode, Section, Validated,
+};
 
 /// A detached (payload-less) blob node declaring `size` bytes under `hash`.
 fn detached_blob(hash: [u8; 32], size: u64) -> Inode {
@@ -192,15 +236,18 @@ fn r2_inf_enc01_empty_payload_and_detached_same_hash_share_one_entry() {
 #[test]
 fn r2_inf_enc01_detached_and_payload_same_hash_emit_validator_order() {
     // One payload entry and one detached entry sharing a hash: the
-    // emitted tuples must be (hash, 0, 0) then (hash, 0, 3), so the
-    // detached entry must sort first whatever its declared size. The
-    // old sort by (hash, declared size) put the payload entry first
-    // when the detached size was larger (1000 > 3). The image still
-    // validates in that order -- the detached entry then sits at heap
-    // offset 3, so the (hash, off, len) tuples increase -- which is
-    // why the order is asserted on the table entries themselves, not
-    // on `validate`. The small-size direction (1 < 3) already emitted
-    // the detached entry first and is the control.
+    // emitted order is the PRE-FIX order (R2-INF-ENC-01 rework 1,
+    // option (a)) -- sort by (hash, sort size), where the sort size is
+    // the payload length (3) for the payload entry and the detached
+    // node's declared size. A detached size of 1000 sorts AFTER the
+    // payload entry, so the table is (hash, 0, 3) then (hash, 3, 0);
+    // a detached size of 1 sorts BEFORE it, so the table is
+    // (hash, 0, 0) then (hash, 0, 3). The 7ed3792 fix normalised both
+    // directions to the detached-first order, which moved canonical
+    // bytes for the 1000 case and made the pre-fix image non-canonical
+    // (review finding F1). Both orders validate -- the (hash, off, len)
+    // tuples increase either way -- which is why the order is asserted
+    // on the table entries themselves, not on `validate`.
     let payload_hash = *blake3::hash(b"abc").as_bytes();
     for detached_size in [1000u64, 1] {
         let mut m = InfinityModule::new();
@@ -226,21 +273,27 @@ fn r2_inf_enc01_detached_and_payload_same_hash_emit_validator_order() {
             meta.blobs, 2,
             "R2-INF-ENC-01: one payload entry plus one detached entry sharing a hash is two table entries"
         );
-        // Pin the emission order directly: the payload-less entry must
-        // be entry 0 (hash, offset 0, length 0) and the payload entry
-        // entry 1 (hash, offset 0, length 3). Pre-fix the sort by
-        // (hash, declared size) put the payload entry first when the
-        // detached size was 1000, so entry 0 was (hash, 0, 3).
+        // Pin the emission order directly: the expected order is the
+        // pre-fix order for this declared size -- payload first when
+        // the detached size (1000) exceeds the payload length (3), so
+        // entry 0 is (hash, 0, 3) and entry 1 is (hash, 3, 0);
+        // detached first when the detached size (1) is smaller, so
+        // entry 0 is (hash, 0, 0) and entry 1 is (hash, 0, 3).
+        let expected: [([u8; 32], u32, u32); 2] = if detached_size > 3 {
+            [(payload_hash, 0, 3), (payload_hash, 3, 0)]
+        } else {
+            [(payload_hash, 0, 0), (payload_hash, 0, 3)]
+        };
         let validated = Validated::new(&bytes, DecodeOpts::default()).expect("image must validate");
         assert_eq!(
             validated.blob_entry(0).expect("entry 0 must exist"),
-            (payload_hash, 0, 0),
-            "R2-INF-ENC-01: the payload-less entry must sort before the same-hash payload entry"
+            expected[0],
+            "R2-INF-ENC-01: entry 0 must be the pre-fix order for detached size {detached_size}"
         );
         assert_eq!(
             validated.blob_entry(1).expect("entry 1 must exist"),
-            (payload_hash, 0, 3),
-            "R2-INF-ENC-01: the payload entry is second in the table"
+            expected[1],
+            "R2-INF-ENC-01: entry 1 must be the pre-fix order for detached size {detached_size}"
         );
         let decoded = decode(&bytes).expect("R2-INF-ENC-01: encoder output must decode");
         assert!(
@@ -312,5 +365,267 @@ fn r2_inf_enc01_arena_order_does_not_change_canonical_bytes() {
             .blobs,
         1,
         "R2-INF-ENC-01: the shared entry is one table entry"
+    );
+}
+
+/// Blob table of a structurally validated image: (hash, heap offset,
+/// length) per entry. (Same helper shape as `tests/inf11_blobkey_tests.rs`.)
+fn blob_table(image: &[u8]) -> Vec<([u8; 32], u32, u32)> {
+    let opts = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let validated = Validated::new(image, opts).expect("image validates structurally");
+    let count = validated.span(Section::Blobs).count;
+    (0..count)
+        .map(|id| validated.blob_entry(id).expect("blob entry exists"))
+        .collect()
+}
+
+/// Hand-build an image for the equal-size pair with a GIVEN blob-table
+/// order, from an encoder's output carrying the other order: rewrite the
+/// two table entries to `entries`, swap the node records' blob indices
+/// (0 <-> 1), and recompute the content hash. Layout facts
+/// (docs/spec/layout.md, src/layout.rs Header::parse, src/encode.rs
+/// NodeRec): blob entries are 40 bytes { hash[32], offset u32 LE, length
+/// u32 LE } at span(Section::Blobs); node records are 32 bytes { kind,
+/// flags, pad, aux u32, a u64, b u64, c u64 } at span(Section::Nodes); a
+/// Blob node record has kind 23 and a = blob table index; the content hash
+/// lives at image[16..48] and hash_image() treats it as zero.
+fn reorder_blob_image(current: &[u8], hash: [u8; 32], entries: [(u32, u32); 2]) -> Vec<u8> {
+    let header = Header::parse(current).expect("header parses");
+    let blobs = header.span(Section::Blobs);
+    let nodes = header.span(Section::Nodes);
+    assert_eq!(
+        blobs.count, 2,
+        "image builder: M has two blob table entries"
+    );
+    let mut image = current.to_vec();
+    let base = blobs.offset as usize;
+    for (index, (offset, len)) in entries.into_iter().enumerate() {
+        let at = base + index * 40;
+        image[at..at + 32].copy_from_slice(&hash);
+        image[at + 32..at + 36].copy_from_slice(&offset.to_le_bytes());
+        image[at + 36..at + 40].copy_from_slice(&len.to_le_bytes());
+    }
+    // Swap the node records' blob indices (0 <-> 1); the swap is an
+    // involution, so the same builder maps either order to the other.
+    let mut remapped = 0;
+    for i in 0..nodes.count {
+        let rec = nodes.offset as usize + i as usize * 32;
+        if image[rec] == 23 {
+            let a = u64::from_le_bytes(image[rec + 8..rec + 16].try_into().unwrap());
+            let new_a: u64 = match a {
+                0 => 1,
+                1 => 0,
+                other => panic!("image builder: unexpected blob index {other}"),
+            };
+            image[rec + 8..rec + 16].copy_from_slice(&new_a.to_le_bytes());
+            remapped += 1;
+        }
+    }
+    assert_eq!(
+        remapped, 2,
+        "image builder: exactly two Blob node records remapped"
+    );
+    let new_hash = hash_image(&image).expect("re-hash succeeds");
+    image[16..48].copy_from_slice(&new_hash);
+    image
+}
+
+/// The legacy (pre-fix, 206545b) order for the equal-size pair:
+/// [(H,0,3),(H,3,0)].
+fn legacy_order_image(current: &[u8], hash: [u8; 32]) -> Vec<u8> {
+    reorder_blob_image(current, hash, [(0, 3), (3, 0)])
+}
+
+/// The 7ed3792 order for the equal-size pair: [(H,0,0),(H,0,3)].
+fn normalised_order_image(current: &[u8], hash: [u8; 32]) -> Vec<u8> {
+    reorder_blob_image(current, hash, [(0, 0), (0, 3)])
+}
+
+/// The equal-size materialised+detached pair (review finding F1's shape):
+/// M = [Blob{H,3,Some("abc")}, Blob{H,3,None}] with H = blake3("abc").
+/// The sort keys tie at (hash, 3), so the order is the canonical
+/// first-occurrence order -- and that order depends on the construction:
+/// an Array [payload, detached] keeps the payload entry first, so the
+/// pre-fix order is (hash, 0, 3) then (hash, 3, 0); a Table with fields
+/// ("payload", "detached") orders the detached node first (fields sort by
+/// name), so the pre-fix order there is (hash, 0, 0) then (hash, 0, 3).
+/// The 7ed3792 fix emitted the detached-first order for BOTH shapes, so
+/// it moved canonical bytes for the Array shape. Option (a) reproduces
+/// the 206545b order for both: proven by encoding all eleven probed
+/// constructions on the 206545b worktree (LEG1-BASE206545B-VARIANTS-WIN,
+/// LEG1-BASE206545B-VARIANTS2-WIN) and on the reworked tree
+/// (LEG2-VARIANTS-WIN, LEG2-VARIANTS2-WIN) -- identical tables throughout.
+/// This test pins both orders directly. The Table part also pins that the
+/// two arena push orders encode to byte-identical images (the fields bind
+/// by role, so both orders are the same logical module; the Array shapes
+/// differ in element order, which is content, so they are different
+/// modules and are pinned separately, one per shape).
+#[test]
+fn r2_inf_enc01_equal_size_payload_and_detached_pair_keeps_prefix_order() {
+    let hash = *blake3::hash(b"abc").as_bytes();
+    // Array shape (the reviewer's M): [payload, detached], both nodes
+    // "application/octet-stream" (the audit's probe style). The pre-fix
+    // order is payload first.
+    let mut m = InfinityModule::new();
+    let payload = m.push(Inode::Blob {
+        hash,
+        size: 3,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(b"abc".to_vec()),
+    });
+    let detached = m.push(detached_blob(hash, 3));
+    let root = m.push(Inode::Array {
+        elements: vec![payload, detached],
+    });
+    m.set_root(Some(root));
+    let bytes = encode(&m).expect("encode M (array) must succeed");
+    validate(&bytes).expect("R2-INF-ENC-01: encoder output must validate (array)");
+    assert_eq!(
+        blob_table(&bytes),
+        vec![(hash, 0, 3), (hash, 3, 0)],
+        "R2-INF-ENC-01: the equal-size Array pair must emit the pre-fix order [(H,0,3),(H,3,0)]"
+    );
+    let decoded = decode(&bytes).expect("R2-INF-ENC-01: encoder output must decode (array)");
+    assert!(
+        decoded.structurally_eq(&m),
+        "R2-INF-ENC-01: decoded module must equal the encoded module (array)"
+    );
+    // Table shape: the pre-fix order is detached first. Both arena push
+    // orders are the same logical module (fields bind by role), so the
+    // bytes must be identical.
+    let mut images = Vec::new();
+    for payload_first in [true, false] {
+        let payload_node = Inode::Blob {
+            hash,
+            size: 3,
+            tainted: false,
+            media_type: "text/plain".to_string(),
+            payload: Some(b"abc".to_vec()),
+        };
+        let detached_node = detached_blob(hash, 3);
+        let mut m = InfinityModule::new();
+        // Vary the ARENA PUSH order; bind the fields by ROLE, not by push
+        // order (the audit's sensitivity-probe pattern): both push orders
+        // are then the same logical module, so the bytes must be identical.
+        let (payload, detached) = if payload_first {
+            (m.push(payload_node), m.push(detached_node))
+        } else {
+            let detached = m.push(detached_node);
+            let payload = m.push(payload_node);
+            (payload, detached)
+        };
+        let root = m.push(Inode::Table {
+            fields: vec![
+                ("payload".to_string(), payload),
+                ("detached".to_string(), detached),
+            ],
+        });
+        m.set_root(Some(root));
+        let bytes = encode(&m).expect("encode M (table) must succeed");
+        validate(&bytes).expect("R2-INF-ENC-01: encoder output must validate (table)");
+        assert_eq!(
+            blob_table(&bytes),
+            vec![(hash, 0, 0), (hash, 0, 3)],
+            "R2-INF-ENC-01: the equal-size Table pair must emit the pre-fix order [(H,0,0),(H,0,3)]"
+        );
+        let decoded = decode(&bytes).expect("R2-INF-ENC-01: encoder output must decode (table)");
+        assert!(
+            decoded.structurally_eq(&m),
+            "R2-INF-ENC-01: decoded module must equal the encoded module (table)"
+        );
+        images.push(bytes);
+    }
+    assert_eq!(
+        images[0], images[1],
+        "R2-INF-ENC-01: arena push order must not change the canonical bytes for the equal-size Table pair"
+    );
+}
+
+/// The hand-built legacy-order image (review finding F1's exploit) must
+/// validate and decode again under option (a). The Array shape is used:
+/// M = [Blob{H,3,Some("abc")}, Blob{H,3,None}] as Array [payload,
+/// detached], whose pre-fix order is [(H,0,3),(H,3,0)]. From the
+/// encoder's output the 7ed3792-order image [(H,0,0),(H,0,3)] is
+/// hand-built first and must FAIL `validate`/`decode` with
+/// `infinity/not-canonical` (it is the order 7ed3792 moved the bytes to,
+/// and it was never canonical -- not under 206545b either); rebuilding the
+/// legacy order from it must reproduce the encoder's own bytes exactly,
+/// and that image must validate, decode, and be a fixed point. (For the
+/// Table shape the legacy order is [(H,0,0),(H,0,3)] itself -- test 6
+/// pins it -- so a hand-built [(H,0,3),(H,3,0)] Table image is
+/// non-canonical under 206545b, 7ed3792 and option (a) alike.)
+#[test]
+fn r2_inf_enc01_legacy_order_image_validates_again() {
+    let hash = *blake3::hash(b"abc").as_bytes();
+    let mut m = InfinityModule::new();
+    let payload = m.push(Inode::Blob {
+        hash,
+        size: 3,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(b"abc".to_vec()),
+    });
+    let detached = m.push(detached_blob(hash, 3));
+    let root = m.push(Inode::Array {
+        elements: vec![payload, detached],
+    });
+    m.set_root(Some(root));
+    let current = encode(&m).expect("encode M must succeed");
+    assert_eq!(
+        blob_table(&current),
+        vec![(hash, 0, 3), (hash, 3, 0)],
+        "R2-INF-ENC-01: the encoder must emit the legacy order [(H,0,3),(H,3,0)] for the Array pair"
+    );
+    // The 7ed3792-order image, hand-built from the encoder's output.
+    let normalised = normalised_order_image(&current, hash);
+    assert_eq!(
+        blob_table(&normalised),
+        vec![(hash, 0, 0), (hash, 0, 3)],
+        "R2-INF-ENC-01: the hand-built image must carry the 7ed3792 order [(H,0,0),(H,0,3)]"
+    );
+    let canonical = validate(&normalised);
+    assert!(
+        matches!(canonical, Err(active_infinity::Error::NotCanonical)),
+        "R2-INF-ENC-01: the 7ed3792-order image must fail validate with infinity/not-canonical, got {canonical:?}"
+    );
+    let decoded = decode(&normalised);
+    assert!(
+        matches!(decoded, Err(active_infinity::Error::NotCanonical)),
+        "R2-INF-ENC-01: the 7ed3792-order image must fail decode with infinity/not-canonical, got {decoded:?}"
+    );
+    // Rebuilding the legacy order from it reproduces the encoder output.
+    let legacy = legacy_order_image(&normalised, hash);
+    assert_eq!(
+        legacy, current,
+        "R2-INF-ENC-01: rebuilding the legacy order must reproduce the encoder's own bytes"
+    );
+    validate(&legacy)
+        .expect("R2-INF-ENC-01: the legacy-order image must validate under option (a)");
+    let decoded = decode(&legacy).expect("R2-INF-ENC-01: the legacy-order image must decode");
+    assert!(
+        decoded.structurally_eq(&m),
+        "R2-INF-ENC-01: the legacy-order image must decode to the same module M"
+    );
+    let re_encoded = encode(&decoded).expect("re-encode must succeed");
+    assert_eq!(
+        re_encoded, legacy,
+        "R2-INF-ENC-01: the legacy-order image must be a fixed point under option (a)"
+    );
+    // The legacy image is the same module under lenient options too.
+    let lenient = decode_with(
+        &legacy,
+        DecodeOpts {
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("lenient decode must succeed");
+    assert!(
+        lenient.structurally_eq(&m),
+        "R2-INF-ENC-01: the legacy-order image must decode (lenient) to the same module M"
     );
 }

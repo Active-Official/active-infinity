@@ -77,14 +77,14 @@ changes the dialect:
 units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel
 node-kinds:0..=24
 aux-tags:0,1,2,3,4,10,11,12,20,21,22,23,24,25,26,30,31
-canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted
+canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted;blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence
 ```
 
 The aux-tag list is in ascending order, comma-separated, with no spaces.
 The constants that produce the preimage (`NODE_KIND_MAX`, `AUX_TAGS`,
 `DIALECT_KINDS_TEXT`, `DIALECT_AUX_TAGS_TEXT`, `DIALECT_UNIT_NAMES_TEXT`,
 `DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the golden value
-`0xd88b_ecc2_cd76_e657` are pinned
+`0x680a_e891_0dd6_d098` are pinned
 by `tests/marathon_layout_tests.rs`, which fails if a tag or kind is added
 without updating the preimage. The canonical-form fragment names the rules
 the dialect covers; changing any of them moves the dialect version (see §10).
@@ -458,21 +458,35 @@ payload length }` followed by the payload heap. Entry `i`'s payload offset is th
 cumulative sum of the preceding lengths (no gaps). Entries are strictly
 increasing by `(hash, offset, length)`.
 
-Table records are unique by `(hash, emitted length)`: a payload-less entry
-(length 0) is unique per hash regardless of the node's declared `size`, which
-is node content, not table content -- two detached `Blob` nodes sharing one
-hash but declaring different sizes collapse to one table entry, and their
-declared sizes survive on the node records. Within one hash, entries sort by
+Table records are identified by their full `(hash, offset, length)` tuple:
+the tuples strictly increase, and each entry's offset is the cumulative
+sum of the preceding lengths (no gaps). Records are NOT unique by
+`(hash, emitted length)`: a payload-less entry (length 0) is keyed by its
+declared `size`, so two detached `Blob` nodes sharing one hash but
+declaring different sizes are distinct table entries when a same-hash
+payload entry sorts between them, and their declared sizes survive on the
+node records; only adjacent byte-identical emitted records (same hash,
+same offset, length 0) merge into one. A structurally valid image may
+therefore carry two length-0 records under one hash at different offsets;
+whether such an image is canonical depends on the sort-plus-merge order
+below -- a table that is not that order is `infinity/not-canonical`, not
+malformed (`infinity/blob`). Within one hash, entries sort by
 `(hash, sort size)`, where the sort size is the payload length for an entry
-that carries a payload and the representative node's declared `size` for a
-payload-less entry; a payload-less entry therefore sorts before a same-hash
-payload entry only when its declared size is smaller, and after it when its
-declared size is larger. Equal sort sizes keep the canonical first-occurrence
-order (the sort is stable over the canonical node order of step 3), so a
-same-hash payload entry and a payload-less entry with the same size keep the
-order their nodes first occur in. A second implementation that keys a
-payload-less entry by its declared size, or that always sorts a zero-length
-entry first, emits different canonical bytes for the same module.
+that carries a payload and the declared `size` for a payload-less entry; a
+payload-less entry therefore sorts before a same-hash payload entry only
+when its declared size is smaller, and after it when its declared size is
+larger. Each payload-less entry's representative is the first payload-less
+`Blob` node for that declared size in canonical node order; all nodes for
+one entry declare the same size, so the representative's declared size is
+the entry's size. Adjacent emitted records that are byte-identical (same
+hash, same offset, length 0) merge into one table entry; the surviving
+entry is the first record of the run in emission order. Equal sort sizes
+keep the canonical first-occurrence order (the sort is stable over the
+canonical node order of step 3), so a same-hash payload entry and a
+payload-less entry with the same size keep the order their nodes first
+occur in. A second implementation that keys a payload-less entry by its
+emitted length (0), or that always sorts a zero-length entry first, emits
+different canonical bytes for the same module.
 
 A `Blob` node with the payload flag set must have `length == size` and
 `Blake3(payload) == hash` (`infinity/blob`). A blob with the tainted flag must
@@ -713,7 +727,7 @@ canonical image reproduces it byte for byte:
    encode-side enforcement.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
-   blobs (`(hash, size)`, where `size` is the payload length for a payload entry and the representative declared size for a payload-less entry, which deduplicates by hash alone -- see §4.3), hashes,
+   blobs (`(hash, size)`, where `size` is the payload length for a payload entry and the declared size for a payload-less entry, keyed by `(hash, size, payload presence)` with adjacent byte-identical emitted records merged -- see §4.3), hashes,
    numbers, annotations, provenance entries, extensions (tag) and edges are
    sorted and deduplicated. Secrets are ordered by node order and not
    deduplicated; node order itself is canonical, but the framed tie-break

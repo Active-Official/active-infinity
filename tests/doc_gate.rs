@@ -752,12 +752,32 @@ fn layout_spec_states_the_dialect_2_preimage_verbatim() {
         "layout spec §1.2 must carry the dialect-2 preimage text verbatim, so the prose and the code cannot drift"
     );
     assert!(
-        spec.contains("0xd88b_ecc2_cd76_e657"),
+        spec.contains("0x680a_e891_0dd6_d098"),
         "layout spec §1.2 must state the dialect-2 golden"
     );
     assert!(
         spec.contains("format 1.2"),
         "layout spec must name format 1.2"
+    );
+    // R2-INF-ENC-01 rework 2, F2: the descriptor must name the blob rule --
+    // the marathon golden test only pins the value, so without this pin a
+    // future clause could be dropped from the descriptor while the golden
+    // still moved.
+    assert!(
+        spec.contains("blob-key-hash+size+payload-presence"),
+        "layout spec §1.2 must name the blob-table key rule in the dialect descriptor"
+    );
+    assert!(
+        spec.contains("blob-sort-hash+size"),
+        "layout spec §1.2 must name the blob-table sort rule in the dialect descriptor"
+    );
+    assert!(
+        spec.contains("blob-merge-adjacent-identical-records"),
+        "layout spec §1.2 must name the blob-table merge rule in the dialect descriptor"
+    );
+    assert!(
+        spec.contains("blob-ties-first-occurrence"),
+        "layout spec §1.2 must name the blob-table tie rule in the dialect descriptor"
     );
 }
 
@@ -1366,39 +1386,48 @@ fn store_spec_documents_the_windows_writable_root_gap() {
     );
 }
 
-/// R2-INF-ENC-01 rework 1 (F2): `docs/spec/layout.md` states the blob-table
-/// key rule the encoder implements (R2-INF-ENC-01 rework 1, option (a)):
-/// table records are unique by `(hash, emitted length)`, a payload-less
-/// entry is unique per hash regardless of the node's declared `size`, and
-/// within one hash entries sort by `(hash, sort size)` with the sort size
-/// being the payload length for a payload entry and the representative
-/// declared size for a payload-less entry. The pre-fix spec said only that
-/// blobs sort by `(hash, size)` and never said what `size` means for a
-/// payload-less entry, so a peer implementation could key by the declared
-/// size (emitting two duplicate `(H, 0, 0)` records for sizes 100/200) or
-/// always sort a zero-length entry first (emitting the 7ed3792 order for
-/// the equal-size pair) and still claim to follow the spec.
+/// R2-INF-ENC-01 rework 2 (F3/F4): `docs/spec/layout.md` states the blob-table
+/// rule the encoder implements (rework 2, option A -- the 206545b rule):
+/// records are identified by their full `(hash, offset, length)` tuple and
+/// are NOT unique by `(hash, emitted length)`; a payload-less entry is keyed
+/// by its declared `size`; each payload-less entry's representative is the
+/// first payload-less `Blob` node for that declared size in canonical node
+/// order; adjacent byte-identical emitted records merge, the survivor being
+/// the first record of the run in emission order; and section 6 step 4 keys
+/// blobs by `(hash, size, payload presence)`. The rework-1 pins (unique by
+/// `(hash, emitted length)`, unique per hash regardless of declared size,
+/// "representative node's declared size", "deduplicates by hash alone")
+/// described the rework-1 collapse and are false under option A, where the
+/// three-entry image is canonical again.
 #[test]
 fn layout_spec_states_the_blob_table_key_rule() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
     assert!(
-        spec.contains("Table records are unique by `(hash, emitted length)`"),
-        "layout spec section 4.3 must state that blob table records are unique by (hash, emitted length)"
+        spec.contains("Records are NOT unique by"),
+        "layout spec section 4.3 must state that blob table records are NOT unique by (hash, emitted length)"
     );
     assert!(
-        spec.contains("unique per hash regardless of the node's declared `size`"),
-        "layout spec section 4.3 must state that a payload-less entry is unique per hash regardless of the node's declared size"
+        spec.contains("a payload-less entry (length 0) is keyed by its"),
+        "layout spec section 4.3 must state that a payload-less entry is keyed by its declared size"
     );
     assert!(
-        spec.contains("the representative node's declared `size`"),
-        "layout spec section 4.3 must state that the sort size of a payload-less entry is the representative node's declared size"
+        spec.contains("representative is the first payload-less"),
+        "layout spec section 4.3 must define the representative of a payload-less entry"
     );
     assert!(
-        spec.contains("Equal sort sizes keep the canonical first-occurrence"),
+        spec.contains("for that declared size in canonical node order"),
+        "layout spec section 4.3 must define the representative in canonical node order"
+    );
+    assert!(
+        spec.contains("the first record of the run in emission order"),
+        "layout spec section 4.3 must define the merge survivor"
+    );
+    assert!(
+        spec.contains("keep the canonical first-occurrence order"),
         "layout spec section 4.3 must state the tie rule for equal sort sizes"
     );
     assert!(
-        spec.contains("deduplicates by hash alone"),
-        "layout spec section 6 step 4 must state that a payload-less entry deduplicates by hash alone"
+        spec.contains("keyed by `(hash, size, payload presence)`"),
+        "layout spec section 6 step 4 must state that blob entries are keyed by (hash, size, payload presence)"
     );
 }

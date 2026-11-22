@@ -1086,13 +1086,16 @@ fn build_node_tables(prepared: &Prepared) -> Result<NodeTables> {
                 // The presence rule must match `prepare()` exactly:
                 // tainted never carries a payload, and an empty payload
                 // is the same entry class as a detached blob.
-                // R2-INF-ENC-01: the size rule must match `prepare()`
-                // exactly too -- 0 for a payload-less entry, whatever
-                // its declared size, or the lookup misses the collapsed
-                // entry and encode fails with "blob missing from table".
+                // R2-INF-ENC-01 rework 2, option A: the size rule must
+                // match `prepare()` exactly too -- the node's own
+                // declared size, whatever its payload presence, or the
+                // lookup misses the entry and encode fails with "blob
+                // missing from table". (The 7ed3792 build keyed a
+                // payload-less node by 0, matching its collapsed entry;
+                // the 206545b rule restored here keys by declared size.)
                 let has_payload =
                     !*tainted && payload.as_ref().is_some_and(|bytes| !bytes.is_empty());
-                let key = (*hash, if has_payload { *size } else { 0 }, has_payload);
+                let key = (*hash, *size, has_payload);
                 let index = *prepared
                     .blob_index
                     .get(&key)

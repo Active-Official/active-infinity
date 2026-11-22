@@ -506,11 +506,15 @@ fn p6e_non_tied_secret_subject_keeps_its_primary_key_bytes() {
     // bytes must not move -- and they did not: rewriting the follow-up
     // image's dialect bytes back to the bump golden and re-hashing
     // reproduces the bump golden exactly, so the only change is the
-    // dialect-dependent header. Any further change still needs a dialect
-    // decision (review finding #2).
+    // dialect-dependent header. Re-pinned again at R2-INF-ENC-01 rework 2
+    // (dialect golden 0xd88b_ecc2_cd76_e657 -> 0x680a_e891_0dd6_d098,
+    // blob-key rule restored): rewriting the new image's dialect bytes back
+    // reproduces the bump golden exactly (proven by the temporary
+    // enc01r2_canon01_proof test, deleted after it ran green). Any further
+    // change still needs a dialect decision (review finding #2).
     assert_eq!(
         hash,
-        "77284281153cec093211c1754e4c064bfcd8c2bd835c75d432a4b6ccbc6b3802",
+        "acc1f11e6f9547e52ef0dd1b7a66266d9356e3ed7b659653c3e290d2651625e2",
         "R2-INF-CANON-01 re-review #6(e): a non-tied secret-bearing annotated module changed its primary-key bytes"
     );
 }

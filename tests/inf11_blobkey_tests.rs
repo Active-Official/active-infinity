@@ -295,15 +295,22 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     // golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
     // (16,786,352) and rewriting the follow-up image's dialect bytes back
     // to the bump golden and re-hashing reproduces both bump digests
-    // exactly, so only the dialect-dependent header moved.
+    // exactly, so only the dialect-dependent header moved. Re-pinned again
+    // at R2-INF-ENC-01 rework 2 (dialect golden 0xd88b_ecc2_cd76_e657 ->
+    // 0x680a_e891_0dd6_d098, blob-key rule restored): the image length is
+    // still 16,786,352, rewriting the dialect bytes back reproduces the
+    // bump content hash, and rewriting the dialect bytes plus the stored
+    // content-hash field back reproduces the bump raw digest exactly --
+    // the rewritten image is byte-identical to the bump image (proven by
+    // the temporary enc01r2_inf11_proof test, deleted after it ran green).
     assert_eq!(
         hex32(&content_digest),
-        "905bddba9cbdaa0fb511d4c65ef444e371dee6c908ef848263757a72353a6b8a",
+        "2ca82bebb342ed2dd94e27ae53c467e92ba706bc8580f95519745c825e159bd3",
         "200x16MiB canonical bytes moved — the fix is not allocation-only"
     );
     assert_eq!(
         hex32(&raw_digest),
-        "794e05018fcc7113fc13e2961b2a6ccd16b04925d16b160ced65d0d44a133646",
+        "d3f20669f4f5f863ba242973b8026c067714e864ef2235e04c91a1c0a8d966db",
         "200x16MiB image bytes moved — the fix is not allocation-only"
     );
     assert!(
@@ -464,9 +471,14 @@ fn mixed_blobs_keep_their_canonical_bytes() {
     // table, golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
     // (2808) and rewriting the follow-up image's dialect bytes back to the
     // bump golden and re-hashing reproduces the bump golden exactly, so
-    // only the dialect-dependent header moved.
+    // only the dialect-dependent header moved. Re-pinned again at
+    // R2-INF-ENC-01 rework 2 (dialect golden 0xd88b_ecc2_cd76_e657 ->
+    // 0x680a_e891_0dd6_d098, blob-key rule restored): the image length is
+    // still 2808 and rewriting the dialect bytes back reproduces the bump
+    // golden exactly (proven by the temporary enc01r2_inf11_proof test,
+    // deleted after it ran green).
     assert_eq!(
-        hash_hex, "06d5e2c603c84c881ec3df4a876a31d11947449d40855438039c5fbd6f69b789",
+        hash_hex, "8a02511acb7eab4ad4865b1f7f3277567fc7f0d4202b0f5b4675c198c6eb1651",
         "mixed-blobs canonical bytes moved — the fix is not allocation-only"
     );
     // Five presence classes, five table entries: shared (x2 nodes),

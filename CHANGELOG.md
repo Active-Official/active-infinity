@@ -50,6 +50,29 @@
   to the descriptor and moving the golden is a follow-up (rework 12
   finding F3, MEDIUM), not part of this change.
 
+- **The blob-table canonical-form rule is restored to the pre-fix key and
+  the dialect descriptor now names it (R2-INF-ENC-01 rework 2, option A).**
+  A payload-less blob entry is keyed by `(hash, declared size, false)` and
+  sorts by `(hash, size)` -- the 206545b rule -- instead of collapsing all
+  payload-less entries of one hash to a single entry keyed by
+  `(hash, 0, false)`. Adjacent emitted records that are byte-identical
+  (same hash, same offset, length 0) merge into one, so the encoder still
+  never emits the duplicate records the validator refuses. A module with a
+  payload blob and two detached blobs of one hash (declared sizes 1 and
+  1000, payload length 3) again encodes to the three-entry table
+  `[(H,0,0),(H,0,3),(H,3,0)]` and is a decode/encode fixed point; the
+  rework-1 order collapsed it to two entries and refused the pre-fix image
+  as `infinity/not-canonical`. The descriptor (`DIALECT_CANONICAL_TEXT`)
+  gains the clauses
+  `blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence`
+  and the golden moves from `0xd88b_ecc2_cd76_e657` to
+  `0x680a_e891_0dd6_d098`. Format 1.2 is unreleased, so no shipped image is
+  re-addressed by this move; the 1.1-to-1.2 migration story above is
+  unchanged, and for the three-entry shape a lenient re-encode preserves
+  the 1.1 blob-table bytes. (The descriptor still does not name the
+  incoming-annotation-reference digest; that remains the rework 12 finding
+  F3 follow-up.)
+
 - **The incoming-annotation-reference digest is now framed with u64
   lengths on every target (CAND-CANON01-RW12-F1-R1, HIGH).** The
   digest length-prefixed each pair's source and key with

@@ -99,8 +99,8 @@
 
 use active_infinity::layout::Header;
 use active_infinity::{
-    decode, decode_with, encode, hash_image, validate, DecodeOpts, InfinityModule,
-    Inode, Section, Validated,
+    decode, decode_with, encode, hash_image, validate, DecodeOpts, InfinityModule, Inode, Section,
+    Validated,
 };
 
 /// A detached (payload-less) blob node declaring `size` bytes under `hash`.
@@ -627,5 +627,275 @@ fn r2_inf_enc01_legacy_order_image_validates_again() {
     assert!(
         lenient.structurally_eq(&m),
         "R2-INF-ENC-01: the legacy-order image must decode (lenient) to the same module M"
+    );
+}
+
+/// The 206545b-generated three-entry image (review finding F1's shape),
+/// checked in as a fixture and re-addressed to the current dialect golden
+/// (header-only: the 39 differing bytes are all in [16..56) -- the dialect
+/// field and the content hash; the blob table and every other byte are the
+/// 206545b bytes, 560 B, sha256
+/// 405680cb314a20e528b2895dda5a4bf17e84bcd1ff66d648d82fdacd3e3a571d).
+/// The re-addressing is required because the dialect gate no longer accepts
+/// the old 1.2 golden `0xd88b_ecc2_cd76_e657` (see the COMPATIBILITY.md rule
+/// for regenerating 1.2 vectors in place on a dialect move).
+const F1_THREE_ENTRY_FIXTURE: &[u8] = include_bytes!("fixtures/enc01r2-f1-three-entry.ainf");
+
+/// Array M for the F1/F3 shapes: [payload, d(1), d(1000)] in the given
+/// element order, where "p" is the payload node (`Blob{H,3,Some("abc")}`),
+/// "1" is `Blob{H,1,None}` and "1000" is `Blob{H,1000,None}`.
+fn three_entry_array(hash: [u8; 32], order: [&str; 3]) -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let payload = m.push(Inode::Blob {
+        hash,
+        size: 3,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(b"abc".to_vec()),
+    });
+    let d1 = m.push(detached_blob(hash, 1));
+    let d1000 = m.push(detached_blob(hash, 1000));
+    let pick = |tag: &str| match tag {
+        "p" => payload,
+        "1" => d1,
+        "1000" => d1000,
+        other => panic!("three_entry_array: unexpected element tag {other}"),
+    };
+    let root = m.push(Inode::Array {
+        elements: order.iter().map(|tag| pick(tag)).collect(),
+    });
+    m.set_root(Some(root));
+    m
+}
+
+/// The 206545b fixture is canonical again under option (A) (review finding
+/// F1): decode succeeds and `encode(decode(x)) == x`, and the current
+/// encoder reproduces the fixture byte for byte.
+#[test]
+fn r2_inf_enc01_three_entry_shape_from_206545b_fixture_is_canonical() {
+    let hash = *blake3::hash(b"abc").as_bytes();
+    assert_eq!(
+        blob_table(F1_THREE_ENTRY_FIXTURE),
+        vec![(hash, 0, 0), (hash, 0, 3), (hash, 3, 0)],
+        "R2-INF-ENC-01: the 206545b fixture must carry the three-entry table [(H,0,0),(H,0,3),(H,3,0)]"
+    );
+    let meta = validate(F1_THREE_ENTRY_FIXTURE)
+        .expect("R2-INF-ENC-01: the 206545b three-entry image must validate");
+    assert_eq!(
+        meta.blobs, 3,
+        "R2-INF-ENC-01: the fixture must carry three blob entries"
+    );
+    assert_eq!(
+        meta.blob_bytes, 3,
+        "R2-INF-ENC-01: the fixture must carry three blob bytes"
+    );
+    let m = three_entry_array(hash, ["p", "1", "1000"]);
+    let decoded = decode(F1_THREE_ENTRY_FIXTURE)
+        .expect("R2-INF-ENC-01: the 206545b three-entry image must decode");
+    assert!(
+        decoded.structurally_eq(&m),
+        "R2-INF-ENC-01: the fixture must decode to M"
+    );
+    let re_encoded = encode(&decoded).expect("re-encode must succeed");
+    assert_eq!(
+        re_encoded, F1_THREE_ENTRY_FIXTURE,
+        "R2-INF-ENC-01: the fixture must be a fixed point"
+    );
+    let bytes = encode(&m).expect("encode M must succeed");
+    assert_eq!(
+        bytes, F1_THREE_ENTRY_FIXTURE,
+        "R2-INF-ENC-01: the current encoder must reproduce the 206545b fixture byte for byte"
+    );
+}
+
+/// Two payload-less nodes of one hash plus a payload whose length lies
+/// between their sizes (review finding F3), in both canonical orders.
+/// Under option A there is no single per-hash representative: each
+/// payload-less entry is keyed by its own declared size, so BOTH orders
+/// emit the same three-entry table [(H,0,0),(H,0,3),(H,3,0)] -- the
+/// reviewer's expected two-entry tables [(H,0,3),(H,3,0)] and
+/// [(H,0,0),(H,0,3)] were written for the rework-1 collapse, where one
+/// entry's representative size decided the order; under option A the
+/// representative is per entry (the first payload-less node for that
+/// declared size in canonical node order) and the table is
+/// order-independent. The two Arrays are different modules (element order
+/// is content), so byte-equality is NOT asserted -- only the table, the
+/// validation, and the fixed point, per order.
+#[test]
+fn r2_inf_enc01_two_detached_plus_payload_between_sizes_emit_three_entries() {
+    let hash = *blake3::hash(b"abc").as_bytes();
+    for order in [["1000", "p", "1"], ["1", "p", "1000"]] {
+        let m = three_entry_array(hash, order);
+        let bytes = encode(&m).expect("encode must succeed");
+        assert_eq!(
+            blob_table(&bytes),
+            vec![(hash, 0, 0), (hash, 0, 3), (hash, 3, 0)],
+            "R2-INF-ENC-01: both canonical orders must emit the same three-entry table"
+        );
+        validate(&bytes).expect("encoder output must validate");
+        let decoded = decode(&bytes).expect("encoder output must decode");
+        assert!(
+            decoded.structurally_eq(&m),
+            "R2-INF-ENC-01: decoded must equal the encoded module"
+        );
+        assert_eq!(
+            encode(&decoded).expect("re-encode must succeed"),
+            bytes,
+            "R2-INF-ENC-01: the image must be a fixed point"
+        );
+    }
+}
+
+/// The merge folds ONLY adjacent byte-identical emitted records (review
+/// finding F1, option A): the same detached pair (sizes 100/200, one hash)
+/// emits one entry when no payload entry sorts between them, and three
+/// entries when a payload entry of length 150 sorts between them.
+#[test]
+fn r2_inf_enc01_merge_only_folds_adjacent_identical_records() {
+    let payload_bytes = vec![b'x'; 150];
+    let hash = *blake3::hash(&payload_bytes).as_bytes();
+    // With the separating payload: three entries, no merge.
+    let mut m = InfinityModule::new();
+    let payload = m.push(Inode::Blob {
+        hash,
+        size: 150,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload_bytes),
+    });
+    let d100 = m.push(detached_blob(hash, 100));
+    let d200 = m.push(detached_blob(hash, 200));
+    let root = m.push(Inode::Table {
+        fields: vec![
+            ("payload".to_string(), payload),
+            ("a".to_string(), d100),
+            ("b".to_string(), d200),
+        ],
+    });
+    m.set_root(Some(root));
+    let bytes = encode(&m).expect("encode must succeed");
+    assert_eq!(
+        blob_table(&bytes),
+        vec![(hash, 0, 0), (hash, 0, 150), (hash, 150, 0)],
+        "R2-INF-ENC-01: a payload sorting between two detached entries keeps three entries"
+    );
+    validate(&bytes).expect("encoder output must validate");
+    let decoded = decode(&bytes).expect("encoder output must decode");
+    assert!(
+        decoded.structurally_eq(&m),
+        "R2-INF-ENC-01: decoded must equal the encoded module"
+    );
+    assert_eq!(
+        encode(&decoded).expect("re-encode must succeed"),
+        bytes,
+        "R2-INF-ENC-01: the image must be a fixed point"
+    );
+    // Without the payload: the same pair merges to one entry.
+    let mut m2 = InfinityModule::new();
+    let d100 = m2.push(detached_blob(hash, 100));
+    let d200 = m2.push(detached_blob(hash, 200));
+    let root = m2.push(Inode::Table {
+        fields: vec![("a".to_string(), d100), ("b".to_string(), d200)],
+    });
+    m2.set_root(Some(root));
+    let bytes2 = encode(&m2).expect("encode must succeed");
+    assert_eq!(
+        blob_table(&bytes2),
+        vec![(hash, 0, 0)],
+        "R2-INF-ENC-01: the same pair with no payload between them merges to one entry"
+    );
+    validate(&bytes2).expect("encoder output must validate");
+    let decoded2 = decode(&bytes2).expect("encoder output must decode");
+    assert!(
+        decoded2.structurally_eq(&m2),
+        "R2-INF-ENC-01: decoded must equal the encoded module"
+    );
+    assert_eq!(
+        encode(&decoded2).expect("re-encode must succeed"),
+        bytes2,
+        "R2-INF-ENC-01: the image must be a fixed point"
+    );
+}
+
+/// Swap the node records' blob indices 0 <-> 2 in a three-entry image,
+/// keeping the table: the nodes then point at the wrong entries for their
+/// declared sizes. Recomputes the content hash. (Same layout facts as
+/// `reorder_blob_image` above.)
+fn swap_blob_indices_3(current: &[u8]) -> Vec<u8> {
+    let header = Header::parse(current).expect("header parses");
+    let blobs = header.span(Section::Blobs);
+    let nodes = header.span(Section::Nodes);
+    assert_eq!(
+        blobs.count, 3,
+        "image builder: M has three blob table entries"
+    );
+    let mut image = current.to_vec();
+    let mut remapped = 0;
+    for i in 0..nodes.count {
+        let rec = nodes.offset as usize + i as usize * 32;
+        if image[rec] == 23 {
+            let a = u64::from_le_bytes(image[rec + 8..rec + 16].try_into().unwrap());
+            let new_a: u64 = match a {
+                0 => 2,
+                2 => 0,
+                1 => 1,
+                other => panic!("image builder: unexpected blob index {other}"),
+            };
+            image[rec + 8..rec + 16].copy_from_slice(&new_a.to_le_bytes());
+            remapped += 1;
+        }
+    }
+    assert_eq!(
+        remapped, 3,
+        "image builder: exactly three Blob node records remapped"
+    );
+    let new_hash = hash_image(&image).expect("re-hash succeeds");
+    image[16..48].copy_from_slice(&new_hash);
+    image
+}
+
+/// A structurally valid image that is not canonical (review finding F4):
+/// the F1 fixture's table with the node indices swapped (d(1000) points at
+/// table 0, d(1) at table 2). The table still carries two length-0 records
+/// under one hash at different offsets, and the wire validator accepts it --
+/// the structural/canonical split: `validate`/`decode` fail with
+/// `infinity/not-canonical`, while lenient decode succeeds and re-encoding
+/// recovers the canonical fixture bytes.
+#[test]
+fn r2_inf_enc01_swapped_node_indices_are_structurally_valid_not_canonical() {
+    let hash = *blake3::hash(b"abc").as_bytes();
+    let swapped = swap_blob_indices_3(F1_THREE_ENTRY_FIXTURE);
+    assert_eq!(
+        blob_table(&swapped),
+        vec![(hash, 0, 0), (hash, 0, 3), (hash, 3, 0)],
+        "R2-INF-ENC-01: the swapped image must carry the same table"
+    );
+    let canonical = validate(&swapped);
+    assert!(
+        matches!(canonical, Err(active_infinity::Error::NotCanonical)),
+        "R2-INF-ENC-01: the swapped image must fail validate with infinity/not-canonical, got {canonical:?}"
+    );
+    let decoded = decode(&swapped);
+    assert!(
+        matches!(decoded, Err(active_infinity::Error::NotCanonical)),
+        "R2-INF-ENC-01: the swapped image must fail decode with infinity/not-canonical, got {decoded:?}"
+    );
+    let lenient = decode_with(
+        &swapped,
+        DecodeOpts {
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("lenient decode must succeed");
+    let m = three_entry_array(hash, ["p", "1", "1000"]);
+    assert!(
+        lenient.structurally_eq(&m),
+        "R2-INF-ENC-01: lenient decode must equal M"
+    );
+    let re_encoded = encode(&lenient).expect("re-encode must succeed");
+    assert_eq!(
+        re_encoded, F1_THREE_ENTRY_FIXTURE,
+        "R2-INF-ENC-01: lenient re-encode must recover the canonical fixture bytes"
     );
 }

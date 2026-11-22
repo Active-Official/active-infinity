@@ -874,17 +874,21 @@ pub const DIALECT_VERSION: u64 = 2;
 /// subjects are ordered by the framed (injective) render plus the
 /// length-prefixed redacted annotation parts plus the subtree-annotation
 /// digest plus the sharing-structure digest, no path carries more than 128
-/// annotation edges, and enum members are sorted before interning.
+/// annotation edges, enum members are sorted before interning, and blob
+/// table entries are keyed by `(hash, size, payload presence)` with the
+/// declared size for a payload-less entry, sorted by `(hash, size)`,
+/// adjacent byte-identical emitted records merged, and equal sort sizes
+/// keeping the canonical first-occurrence order (R2-INF-ENC-01 rework 2).
 /// Change any of these and the dialect version must move with it: update this
 /// text, bump [`DIALECT_VERSION`], and record the re-addressing event in the
 /// changelog.
-pub const DIALECT_CANONICAL_TEXT: &str = "canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted";
+pub const DIALECT_CANONICAL_TEXT: &str = "canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted;blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence";
 
 /// The dialect hash every image carries at this format version.
 ///
 /// Pinned by a test: changing the value changes every image, so it is a format
 /// decision with a version bump, never a side effect of an edit.
-pub const DIALECT_HASH_GOLDEN: u64 = 0xd88b_ecc2_cd76_e657;
+pub const DIALECT_HASH_GOLDEN: u64 = 0x680a_e891_0dd6_d098;
 
 /// The dialect hash format 1.0 images carry: the golden value before the
 /// dialect was versioned (INF-03 / BND-F1 / R2-VER-03).

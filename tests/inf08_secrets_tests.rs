@@ -141,7 +141,12 @@ fn drop_zeroizes_spare_capacity() {
 /// 0xd88b_ecc2_cd76_e657): the image length is unchanged and rewriting the
 /// follow-up image's dialect bytes back to the bump golden and re-hashing
 /// reproduces the bump golden exactly, so only the dialect-dependent
-/// header moved.
+/// header moved. Re-pinned again at R2-INF-ENC-01 rework 2 (dialect golden
+/// 0xd88b_ecc2_cd76_e657 -> 0x680a_e891_0dd6_d098, blob-key rule restored):
+/// the new image is still 344 bytes, and rewriting its dialect bytes back
+/// to 0xd88b_ecc2_cd76_e657 and re-hashing reproduces 49cb21cc... exactly
+/// (proven by the temporary enc01r2_inf08_proof test, deleted after the
+/// proof ran green), so again only the dialect-dependent header moved.
 #[test]
 fn secret_module_golden_hash() {
     let module = secret_module();
@@ -150,7 +155,7 @@ fn secret_module_golden_hash() {
     let hash = content_hash(&bytes).unwrap();
     let rendered = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(
-        rendered, "49cb21cc3076e4bd1d785aaee7a5105636a2afde02128e02e600d23c72b1f9bc",
+        rendered, "e2a101480af329a3b2333c9a416ca569a421aebbd98fd87a3c1c2c327250c4c2",
         "encoded bytes changed"
     );
     let decoded = active_infinity::decode(&bytes).unwrap();

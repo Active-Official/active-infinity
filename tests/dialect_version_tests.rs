@@ -380,7 +380,7 @@ fn a_format_1_1_image_is_valid_but_not_canonical_under_1_2() {
 fn the_dialect_2_preimage_text_is_pinned_verbatim() {
     assert_eq!(
         DIALECT_CANONICAL_TEXT,
-        "canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted",
+        "canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted;blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence",
         "the dialect preimage is a frozen descriptor: any change is a dialect bump, never a silent edit"
     );
 }

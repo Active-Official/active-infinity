@@ -1,7 +1,7 @@
 {
   "format": "active-conformance/1",
   "version": "2026-10-29",
-  "generated": "2026-11-18T18:28:54Z",
+  "generated": "2026-11-22T12:17:44Z",
   "base": "..",
   "cases": [
     {
@@ -9,8 +9,8 @@
       "name": "empty",
       "path": "tests/vectors/valid/empty.ainf",
       "options": {},
-      "content_hash": "4c9a6deee9a310c0afb8983218ba23d8a9440c41e6f029f4e069deef3467b0b9",
-      "sha256": "51eacac1e9a1a8287813dba53a842811523f4015c9a4a62c19b7d6331fa2b2bb",
+      "content_hash": "8d55b9a7f8e6bb8d02066b6bbe2efb3103c06e794f05201a4201246c986a6d72",
+      "sha256": "7f96da88530ef2c7e499bb9fb96bee84152731caf08910bbea7bbe6882f6bf19",
       "size": 232
     },
     {
@@ -18,8 +18,8 @@
       "name": "extensions",
       "path": "tests/vectors/valid/extensions.ainf",
       "options": {},
-      "content_hash": "0524bab393a735fae9b0ab6319b372f4bb2209c9a08dfe726dc6dd7f114e97b5",
-      "sha256": "c7d61a013e1183bf1ac924e735d16b62215cb12835e561311f8de00b80d77b14",
+      "content_hash": "eee32bb3a6f8e608fd4407eb8dffac8370a939147dac15fb02655148fa5aaefb",
+      "sha256": "f4a75fb0d84651b66cd1bae51493905ee514168a0ada28a897d5edbab46175e2",
       "size": 488
     },
     {
@@ -27,8 +27,8 @@
       "name": "full",
       "path": "tests/vectors/valid/full.ainf",
       "options": {},
-      "content_hash": "dd7f56f08752d2f6e46a30175f50f8472e316443fa5b54ef4f9032030f86d229",
-      "sha256": "954b4479511f2646490553c9a0b4ab238e1d57436b0722c5426dd919520dba7a",
+      "content_hash": "1c2e3f29e0ba72f18715d9fcc38c6b01eb78d878f16834dbfd196871270e49bb",
+      "sha256": "9f2db309092a45b739cacaea6e36a88db52238fb164dfc23f62476160c32fd2a",
       "size": 1248
     },
     {
@@ -36,8 +36,8 @@
       "name": "kinds",
       "path": "tests/vectors/valid/kinds.ainf",
       "options": {},
-      "content_hash": "2cc3b59769d92b53c094b012a6726c47b9ebddfd44944782078ce7dc23db08d8",
-      "sha256": "c76f3a7fc764f37e036056a445e9cc00d8280416607394712cf821bb67c02ff3",
+      "content_hash": "01430b1dbe7d7e7509a9f530f26233548abbc42e5af13dd3e4a6c4a33e263e9b",
+      "sha256": "d7b0be2c4ea3ad68a3583b1429b2fe2cef2bdb18ab28fb974f16f5d4efb92b56",
       "size": 1936
     },
     {
@@ -45,8 +45,8 @@
       "name": "simple",
       "path": "tests/vectors/valid/simple.ainf",
       "options": {},
-      "content_hash": "0446febd612b92999e2b66316543c0323fb76763b7586a275b46c58ec2eec81f",
-      "sha256": "923c11e45fdf01776b18bb8293909d2739f2a3e451cf9f105d0f2ffa9668e718",
+      "content_hash": "d8c165ed495918f12ae07d893364541e95e746f85b703af84a8deda060c1d20a",
+      "sha256": "64bb1d266f448a328d8fe17031efa6523c0afb90785dc6dfdda5acd52587240c",
       "size": 416
     },
     {
@@ -56,8 +56,8 @@
       "options": {
         "canonical": "no"
       },
-      "content_hash": "dd2454e4b9b436f35bf626002e6bfaac322e89226d07a014c03e92e84775ca42",
-      "sha256": "8695fe5c5645346f9074cde5874627acd12503de075130c2e8be773d995b62db",
+      "content_hash": "b2ac31b49449d5406864287691fca799a51dfeec78212e959ae4ad918d8ba79f",
+      "sha256": "d7b73466cee7ad62db4700d74706c7bd509b356ead3d269c15b9a58469eca18b",
       "size": 424
     },
     {
@@ -66,7 +66,7 @@
       "path": "tests/vectors/invalid/bad_magic.ainf",
       "options": {},
       "expected_code": "infinity/magic",
-      "sha256": "673d80516bb90bad3c72010924921fc7dc3f87098b7e94bf327be70ce144bc0c",
+      "sha256": "d75d348f8dbc3e35cd855092fae7549bc0461a899bc6075c3f7a1cf98a262c69",
       "size": 1248
     },
     {
@@ -75,7 +75,7 @@
       "path": "tests/vectors/invalid/bad_major.ainf",
       "options": {},
       "expected_code": "infinity/version-major",
-      "sha256": "4ae0ed518eb09e4855ccf4fdfd1dffbd25e56458ce368243740887413e0274bc",
+      "sha256": "fe9af878df33ec423b181debd00480a72eeb317d9e831e097f3536f5e836f43d",
       "size": 1248
     },
     {
@@ -84,7 +84,7 @@
       "path": "tests/vectors/invalid/bad_minor.ainf",
       "options": {},
       "expected_code": "infinity/version-minor",
-      "sha256": "90c32b8e73b06dd94f44316212e945104632b530425fd24ef92bf7c044911a9a",
+      "sha256": "c18f58bc8c28849e803900ae95cfac74f788f6e5e5e445b18121fef39bb6cdb0",
       "size": 1248
     },
     {
@@ -93,7 +93,7 @@
       "path": "tests/vectors/invalid/header_truncated.ainf",
       "options": {},
       "expected_code": "infinity/header-truncated",
-      "sha256": "bb0e03679215b94374cbcb0ceed8e0a5f095d5bcc3eb2d12833ce426a36afbc5",
+      "sha256": "8665da14dad953f50f9ad05653dccb8e9631f08b4fff62cefb07580843dcc076",
       "size": 100
     },
     {
@@ -102,7 +102,7 @@
       "path": "tests/vectors/invalid/bad_header_size.ainf",
       "options": {},
       "expected_code": "infinity/header-size",
-      "sha256": "1bb4d16f8aebd2c415728e67d04f676f4072b3d019219fa4f6b230982340952b",
+      "sha256": "11dc69a963c7afd7482f9205d88446e276ec7764036b70296888bf0bfd885360",
       "size": 1248
     },
     {
@@ -111,7 +111,7 @@
       "path": "tests/vectors/invalid/bad_flags.ainf",
       "options": {},
       "expected_code": "infinity/flags",
-      "sha256": "53d9faa81ecd39ef43a81b64e915e91b6e0742d3f40fb8f955f201ca0b9ec70e",
+      "sha256": "aca79a9b0ee4542b89bd4a9e3e2b09e7186238baa8b5a35205b3e4ca50479279",
       "size": 1248
     },
     {
@@ -120,7 +120,7 @@
       "path": "tests/vectors/invalid/reserved.ainf",
       "options": {},
       "expected_code": "infinity/reserved",
-      "sha256": "5514cad6180d5501042ed0651e869345c92f2413451a7500f952ac93278291c4",
+      "sha256": "697059471cbfaee3a8737d9c3101dc23a1176a3a3af2199c3c5a9bb2b6aa76d8",
       "size": 1248
     },
     {
@@ -129,7 +129,7 @@
       "path": "tests/vectors/invalid/bad_dialect.ainf",
       "options": {},
       "expected_code": "infinity/dialect",
-      "sha256": "9f43f922539c4bd007f1b49b1e54a87127f39a689d295fe3d6f2cf6f66af15f0",
+      "sha256": "51603ee5cd529a420f345eb50cc10581cb61849938aa66a1d73a7be8b2782e9d",
       "size": 1248
     },
     {
@@ -138,7 +138,7 @@
       "path": "tests/vectors/invalid/truncated.ainf",
       "options": {},
       "expected_code": "infinity/truncated",
-      "sha256": "a6575a379fde2655b31d1b8a3e0f511bef0a96cf3349ee99cb3cb5d68966182a",
+      "sha256": "df33386e020904d6fed98472cbc4be4f779ccfa562d06f145461ddd289c6ac24",
       "size": 1240
     },
     {
@@ -147,7 +147,7 @@
       "path": "tests/vectors/invalid/trailing.ainf",
       "options": {},
       "expected_code": "infinity/trailing-bytes",
-      "sha256": "858c035f61fec701d117dc82ec6bd4eb310e64a0365d52b67109ed04e1e3dc94",
+      "sha256": "cdf2ef74b3c5110eea59cab000d21dee1a3bfbeb16a0c7c31fb5e36f2df72d03",
       "size": 1256
     },
     {
@@ -156,7 +156,7 @@
       "path": "tests/vectors/invalid/bad_hash.ainf",
       "options": {},
       "expected_code": "infinity/hash-mismatch",
-      "sha256": "13f7a558b32cec2d64047451b9432bf99df583efca7a741e85ce1d526ccc4567",
+      "sha256": "8606838b9b26c6acae90f9553069b83e1df4c78200ff9305a5d2fe0cff8e666b",
       "size": 1248
     },
     {
@@ -165,7 +165,7 @@
       "path": "tests/vectors/invalid/count_bomb.ainf",
       "options": {},
       "expected_code": "infinity/count",
-      "sha256": "0617449ea634a6d9b423f868fa3d38cbca5302422a6316ce3109450367a13e3a",
+      "sha256": "318a8cf3aaef0cc5ef06b491425c47da6c71d2215374c9289c1880a578c03941",
       "size": 1248
     },
     {
@@ -174,7 +174,7 @@
       "path": "tests/vectors/invalid/short_count.ainf",
       "options": {},
       "expected_code": "infinity/count",
-      "sha256": "dfc20bc3f634504bf5f753a052854a0471c112d9df04dcd3c3be7324c65cef43",
+      "sha256": "69cdf476486af586a3db7332682720c230876fb22cbe0ef11cdbcede5c1a4ad6",
       "size": 1248
     },
     {
@@ -183,7 +183,7 @@
       "path": "tests/vectors/invalid/bad_offset.ainf",
       "options": {},
       "expected_code": "infinity/offset",
-      "sha256": "8556eab1ea4168d5cc2d2a341ea24c7022d13d1fdb656286846483a799a662b6",
+      "sha256": "d7a9cdd3513d064f9aea9e48619235c495e92672b03d8de8fd71c56f05d0907a",
       "size": 1248
     },
     {
@@ -194,7 +194,7 @@
         "limits": "max_nodes:1"
       },
       "expected_code": "infinity/limit",
-      "sha256": "923c11e45fdf01776b18bb8293909d2739f2a3e451cf9f105d0f2ffa9668e718",
+      "sha256": "64bb1d266f448a328d8fe17031efa6523c0afb90785dc6dfdda5acd52587240c",
       "size": 416
     },
     {
@@ -203,7 +203,7 @@
       "path": "tests/vectors/invalid/bad_padding.ainf",
       "options": {},
       "expected_code": "infinity/padding",
-      "sha256": "4d89696828dd61aebd99005ceef2b0090712b9056d26550bb585a73d6e3c50c2",
+      "sha256": "d1c06f1c90ae1656ea7b01e39966327347f17a1c3f439337993fc40d29cd7011",
       "size": 1248
     },
     {
@@ -212,7 +212,7 @@
       "path": "tests/vectors/invalid/bad_unit.ainf",
       "options": {},
       "expected_code": "infinity/unknown-unit",
-      "sha256": "0ccf9a6d04eb49a871364d44352b11a531b9896b489e088bc4bb55b1d589943b",
+      "sha256": "284bcfb6350b3f6bf8bc4e528c2e2758fc7ed312ae5276bdda8e5b24e2cd4c17",
       "size": 1248
     },
     {
@@ -221,7 +221,7 @@
       "path": "tests/vectors/invalid/unit_ref.ainf",
       "options": {},
       "expected_code": "infinity/unit-ref",
-      "sha256": "8834d117758d3b8b983ee94043e83519f8f7fa5d8476684c82abd2f38f74f56c",
+      "sha256": "dc1535c7318379730acb81c6858f8b3b777dcc6a1e544e6e097313176aa68ded",
       "size": 1248
     },
     {
@@ -230,7 +230,7 @@
       "path": "tests/vectors/invalid/named_builtin_collision.ainf",
       "options": {},
       "expected_code": "infinity/unit-ref",
-      "sha256": "37e532d6675cc8e0d55b0d7e62fe4cb441b5b34bb17d561a0cf47bf58d8f00dd",
+      "sha256": "47a1140cf0dee4284ce7c0ca97853a62123ed2256debd7671e596ff2bff402bc",
       "size": 1248
     },
     {
@@ -239,7 +239,7 @@
       "path": "tests/vectors/invalid/bad_type.ainf",
       "options": {},
       "expected_code": "infinity/type",
-      "sha256": "ee04356d687852dc5f64eeedba97ed1d68343d5b472ac0492d5d17ab544ddbfc",
+      "sha256": "a2cd32b6966fd11ace5c1eb21cb377d733ffdb13346dad38cacee63a7564d0c4",
       "size": 1248
     },
     {
@@ -248,7 +248,7 @@
       "path": "tests/vectors/invalid/secret_entry.ainf",
       "options": {},
       "expected_code": "infinity/secret-entry",
-      "sha256": "e9843820ad31b327eb5ceb57231f50e727004d5e46b42e7f45e3e3d05605f4b2",
+      "sha256": "b95dfb136afc716d23c8ab99c8fbe537cf6a32a8f45e6ccaf4244ceb4bdd3bf2",
       "size": 1248
     },
     {
@@ -257,7 +257,7 @@
       "path": "tests/vectors/invalid/string_ref.ainf",
       "options": {},
       "expected_code": "infinity/string-ref",
-      "sha256": "201ca22aca21c4f1b37625d33b4633f871add3831a515331cb5b28073284cf9d",
+      "sha256": "e1ae8bbc0fb3f73cf075987330bc1cabc51b662ee8f96d93c188ea87e4ad3da8",
       "size": 1248
     },
     {
@@ -266,7 +266,7 @@
       "path": "tests/vectors/invalid/node_ref.ainf",
       "options": {},
       "expected_code": "infinity/node-ref",
-      "sha256": "f4ac7333f2a79cdc14285b93af9a3cad6620099e27867813b2359f15c780e048",
+      "sha256": "0647be0ec00778c884236f02e534bde8d737ae3eda9a002a7c236283b55e60c1",
       "size": 304
     },
     {
@@ -275,7 +275,7 @@
       "path": "tests/vectors/invalid/bad_node.ainf",
       "options": {},
       "expected_code": "infinity/node",
-      "sha256": "eb2b66b9a1e8cc1626091359a5fde8a67b19bc07827b7dfbbc68def8bbb0fb56",
+      "sha256": "8d8b54d6beff0b302dcb166177e59186f082a65d2948cf62e284d1b5db7f63f4",
       "size": 1248
     },
     {
@@ -284,7 +284,7 @@
       "path": "tests/vectors/invalid/bad_utf8.ainf",
       "options": {},
       "expected_code": "infinity/utf8",
-      "sha256": "17c300e7d515f928750d240120166428498905ad242259803d501ad5242c3db8",
+      "sha256": "485336eb5ed5e7090fe1e662d0375641e3b0df4a2089a3a449cf2ab53ac1d21f",
       "size": 432
     },
     {
@@ -293,7 +293,7 @@
       "path": "tests/vectors/invalid/bad_edge.ainf",
       "options": {},
       "expected_code": "infinity/edge",
-      "sha256": "a0d0deed4b3a569d380cb5721ef806c4787d0e6c8d29f219ba031250bfff0eac",
+      "sha256": "360f1ae1aca20120d92aadfe1c689f1c1d1feeb1575f020f380fa84a6e64aea2",
       "size": 1248
     },
     {
@@ -302,7 +302,7 @@
       "path": "tests/vectors/invalid/cycle.ainf",
       "options": {},
       "expected_code": "infinity/cycle",
-      "sha256": "2bcec89b2b304e4dbc037f870467fb602d185183e6fe195bca8cc0a7889c28e5",
+      "sha256": "63714f102ba4386ffd2ee03470e6f576dc388fced12b4ba3c25ab7b5406200e4",
       "size": 312
     },
     {
@@ -311,7 +311,7 @@
       "path": "tests/vectors/invalid/duplicate_field.ainf",
       "options": {},
       "expected_code": "infinity/duplicate-field",
-      "sha256": "57a119c20dbf229ceb094a1bd7e82ff1043e4de129eaf9686db1f2aa1d5db37e",
+      "sha256": "2592a0d11d8a8d1faa32f8b59159af046eead607f634e382f9506071e428caa7",
       "size": 416
     },
     {
@@ -320,7 +320,7 @@
       "path": "tests/vectors/invalid/duplicate_binding.ainf",
       "options": {},
       "expected_code": "infinity/duplicate-binding",
-      "sha256": "0e364220983a5170be8966bf9a1db240e5363de9ff646909b5d68a5c95e10916",
+      "sha256": "b15cb9806bfba659ee36e9e7ba50b577eccdfdd86bd9525681b2a0b609cbdc3b",
       "size": 480
     },
     {
@@ -329,7 +329,7 @@
       "path": "tests/vectors/invalid/bad_annotation.ainf",
       "options": {},
       "expected_code": "infinity/annotation",
-      "sha256": "0ef68a44bc60b5d94a93639f0dd6f67292dfc2313f86783f11731ae043f8437f",
+      "sha256": "f3804302b7e6d89f842fba1da2ba5a4c764dfbcea676b0be5ff3dd4f3aee4077",
       "size": 1248
     },
     {
@@ -338,7 +338,7 @@
       "path": "tests/vectors/invalid/bad_provenance.ainf",
       "options": {},
       "expected_code": "infinity/provenance",
-      "sha256": "14795f1bce072112b78be8ac7c1933ce057ad2ddf70d1c068d5a61b69ec5d480",
+      "sha256": "a6ab0d37b7082a2a3692e107aa5e343dee68aa282b5e38e973d4519c8ed13e22",
       "size": 1248
     },
     {
@@ -347,7 +347,7 @@
       "path": "tests/vectors/invalid/bad_extension.ainf",
       "options": {},
       "expected_code": "infinity/extension",
-      "sha256": "58834476b82a59d5f52c2846a10c4e4e50288d7ee525fe4781be9f0e3e6be759",
+      "sha256": "7844ac46982873c5c47f514dd16cd45f626b59455a458bdaf95491a08062b294",
       "size": 488
     },
     {
@@ -356,7 +356,7 @@
       "path": "tests/vectors/invalid/bad_extension_gap.ainf",
       "options": {},
       "expected_code": "infinity/extension",
-      "sha256": "26ad35e5b6d3c4ca85ddcd61a5faf40205043243af3346da9c38b74febedb24f",
+      "sha256": "f79776cb3bc29997b4cb5a10b9cb88f422b873710def5289eafd2f642b5100c1",
       "size": 488
     },
     {
@@ -367,7 +367,7 @@
         "limits": "max_depth:8"
       },
       "expected_code": "infinity/depth",
-      "sha256": "3ee5fef14ed15b91db16a82d2df53ed315ab712397bd9bf4bddf7133a43f3125",
+      "sha256": "45113c69d8fcc845aac39ea66b31095134b53bbf24d3ca67135a591dfaece908",
       "size": 2824
     },
     {
@@ -376,7 +376,7 @@
       "path": "tests/vectors/invalid/bad_blob.ainf",
       "options": {},
       "expected_code": "infinity/blob",
-      "sha256": "ccc8ff4281046dfb155af884a897bcaf359daea56bb11770819932d82f15fd2a",
+      "sha256": "5563b292db74830ce4da28d8e2237d9c3dcf3b5f8eaae832f687eacd008c8bbf",
       "size": 344
     },
     {
@@ -387,7 +387,7 @@
         "verify": "canonical"
       },
       "expected_code": "infinity/not-canonical",
-      "sha256": "8695fe5c5645346f9074cde5874627acd12503de075130c2e8be773d995b62db",
+      "sha256": "d7b73466cee7ad62db4700d74706c7bd509b356ead3d269c15b9a58469eca18b",
       "size": 424
     },
     {
@@ -396,7 +396,7 @@
       "path": "tests/vectors/invalid_stream/frame_magic.ainf",
       "options": {},
       "expected_code": "infinity/stream-magic",
-      "sha256": "d2282e504097f69c5f69e9cd4c5ee4ef02b9d276970ea48ab68414ce4cfea633",
+      "sha256": "f6bb827d3b0424e7aec2295d80441db3918e32c16083af6d5e7eb8fb0aeb7d68",
       "size": 1012
     },
     {
@@ -405,7 +405,7 @@
       "path": "tests/vectors/invalid_stream/frame_version.ainf",
       "options": {},
       "expected_code": "infinity/stream-version",
-      "sha256": "c94a64a270b30e93e85216ffacb7dc56ef65e448f499bbda0ada5de750911d03",
+      "sha256": "6b9cc3379263d4c8ffb62a95fbb3bd167f75d5914d870fd6f67749632950c9c3",
       "size": 1012
     },
     {
@@ -414,7 +414,7 @@
       "path": "tests/vectors/invalid_stream/frame_kind.ainf",
       "options": {},
       "expected_code": "infinity/stream-frame-kind",
-      "sha256": "3f01e5f8708173be5dafdeb749818d76296d7c450b5b56ddf4e2b68d6b059c29",
+      "sha256": "ac8a73fcb3f032462e65d7d5af654a149631211193460c547f42d241847b98f7",
       "size": 1012
     },
     {
@@ -423,7 +423,7 @@
       "path": "tests/vectors/invalid_stream/frame_flags.ainf",
       "options": {},
       "expected_code": "infinity/stream-flags",
-      "sha256": "4f154a69010735205dbff88f44f5aca2d56445ee2e59d57d38bf4dbb4ba612be",
+      "sha256": "6ea4dbda95c3ed60e6fcd32613e5118325640f15aadf45a43a1f91993afe48a6",
       "size": 1012
     },
     {
@@ -432,7 +432,7 @@
       "path": "tests/vectors/invalid_stream/frame_len.ainf",
       "options": {},
       "expected_code": "infinity/stream-frame-len",
-      "sha256": "2f1558d909039161369ceb17748da426029c96467a445dc5492ef202d35944bd",
+      "sha256": "c24593150c62a4379b7797cd2e9dbe02d4170cd8882cb57f9114704b28a9e912",
       "size": 1012
     },
     {
@@ -441,7 +441,7 @@
       "path": "tests/vectors/invalid_stream/sequence.ainf",
       "options": {},
       "expected_code": "infinity/stream-sequence",
-      "sha256": "3067b3e4c515207776c546f595a81597eeddbb00dc50bc414a2e07aca304cb64",
+      "sha256": "65924fc2e79e209621308578d27ebbb30a193a3cb6ac52f47fab90189e951852",
       "size": 1012
     },
     {
@@ -450,7 +450,7 @@
       "path": "tests/vectors/invalid_stream/state.ainf",
       "options": {},
       "expected_code": "infinity/stream-state",
-      "sha256": "65859f3d934d50923ce3e104324535fcd92f22a4c420c53bde3a8c31a306e30a",
+      "sha256": "a2ec4e5eeaf1fab3e9f3bb18b51c4d363ac3e5d113c187d90fcf9d6e51e632be",
       "size": 72
     },
     {
@@ -459,7 +459,7 @@
       "path": "tests/vectors/invalid_stream/frame_checksum.ainf",
       "options": {},
       "expected_code": "infinity/stream-checksum",
-      "sha256": "3b11f01d793dabed09b47bed3c030dfdc690c72b47bd36220fd36d03832d94b7",
+      "sha256": "1792fa82669320503cbcfc7eb008a3868b72e59f2c4e5aa96045f443353e732f",
       "size": 1012
     },
     {
@@ -468,7 +468,7 @@
       "path": "tests/vectors/invalid_stream/hash.ainf",
       "options": {},
       "expected_code": "infinity/stream-hash",
-      "sha256": "85de5ac05b61bb1b98b1908c8030b28c812177d8878bb9b09d00bd23980ca6c3",
+      "sha256": "06ecd6505c9d01779b6b9d1bf656f101fe03d69305e9a48f8b7c34d392219512",
       "size": 1012
     },
     {
@@ -477,7 +477,7 @@
       "path": "tests/vectors/invalid_stream/end_size.ainf",
       "options": {},
       "expected_code": "infinity/stream-hash",
-      "sha256": "348048a0d6c796ebe2bd129c84537b03820715e6701655035a69a2a2fee12427",
+      "sha256": "5ae855cf309613a086bfeb6fad45d62e49905ab4687e8571d148b0361798a887",
       "size": 1012
     },
     {
@@ -486,7 +486,7 @@
       "path": "tests/vectors/invalid_stream/delta.ainf",
       "options": {},
       "expected_code": "infinity/stream-delta",
-      "sha256": "6684dc64eab4b8d89350d5e74faacac3c102da0caaaca0ce5d0b481fa7af9a81",
+      "sha256": "225e78494043be3e45700afa1c8bf5090b044f26b18e35a1e49a119eac03717b",
       "size": 1049
     },
     {
@@ -495,7 +495,7 @@
       "path": "tests/vectors/invalid_stream/unterminated.ainf",
       "options": {},
       "expected_code": "infinity/stream-unterminated",
-      "sha256": "0871c84c4d40c65fdcc6b7ce2c6664635eb51d2cdf7ea478995def444f78d4a8",
+      "sha256": "49a5601e59d57e9cbbf5c4b2b0c8b2f2ec3157bae22359f33d396eff96d4328b",
       "size": 940
     }
   ]

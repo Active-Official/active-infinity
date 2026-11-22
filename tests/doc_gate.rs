@@ -1361,6 +1361,42 @@ fn layout_spec_states_the_fragment_veto_rule() {
     );
 }
 
+/// CAND-CANON03-NF-R1-F1: the fragment veto's scans are bounded by one
+/// shared fragment-scan budget and encode is bounded by the default
+/// node ceiling and the default output-size ceiling -- the layout spec
+/// must state all three, and section 3.1 must record that the work
+/// budget half now exists while the ordered-coverage rule remains out
+/// of scope.
+#[test]
+fn layout_spec_states_the_fragment_scan_budget() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("one shared fragment-scan budget"),
+        "layout spec section 6 must state the shared fragment-scan budget (CAND-CANON03-NF-R1-F1)"
+    );
+    assert!(
+        flat.contains("kind \"fragment scan\""),
+        "layout spec section 6 must state the fragment-scan refusal kind (CAND-CANON03-NF-R1-F1)"
+    );
+    assert!(
+        flat.contains("the work budget half now exists"),
+        "layout spec section 3.1 must record that the work budget now exists while ordered coverage remains out of scope (CAND-CANON03-NF-R1-F1)"
+    );
+    assert!(
+        flat.contains("the default `Limits::max_nodes`"),
+        "layout spec section 6 must state the default node ceiling on encode (CAND-CANON03-NF-R1-F1)"
+    );
+    assert!(
+        flat.contains("the default `Limits::max_total_bytes`"),
+        "layout spec section 6 must state the default output-size ceiling on encode (CAND-CANON03-NF-R1-F1)"
+    );
+    assert!(
+        !flat.contains("passes `u32::MAX` as the node-count ceiling"),
+        "layout spec must not keep the stale u32::MAX node ceiling (CAND-CANON03-NF-R1-F1: prepare passes the default max_nodes now)"
+    );
+}
+
 /// R2-INF-CLI-03 rework 2 (F1): `docs/spec/store.md` records the Windows
 /// gap as a documented residual -- on Windows `Store::open` accepts a root
 /// any local user can write, because the group- or world-writable check is

@@ -553,11 +553,20 @@ fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result
 
 /// Canonicalize `module` into an index-resolved [`Prepared`] module.
 pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
-    // The depth ceiling is the decoder's default ceiling (INF-09): a `0`
-    // here used to mean "no ceiling", so encode accepted modules deeper
-    // than `Limits::default().max_depth` that the default decoder then
+    // The ceilings are the decoder's defaults (INF-09): a `0` depth used
+    // to mean "no ceiling", so encode accepted modules deeper than
+    // `Limits::default().max_depth` that the default decoder then
     // refused. Encode now refuses them first, with `infinity/depth`.
-    module.validate_structure(u32::MAX as u64, Limits::default().max_depth)?;
+    // The node ceiling is the same rule (CAND-CANON03-NF-R1-F1): it was
+    // `u32::MAX`, so a caller-built module with more than the default
+    // `max_nodes` (4M) bought unbounded `prepare` work and an image the
+    // default decoder refuses. Encode now refuses it first, with
+    // `infinity/limit` (kind "nodes"). The output size gets the same
+    // treatment in `exact_image_size` (kind "total bytes").
+    module.validate_structure(
+        Limits::default().max_nodes as u64,
+        Limits::default().max_depth,
+    )?;
 
     // 1. Normalize node contents in place (field order, float bits).
     let canonical_nodes: Vec<Inode> = module.nodes().iter().map(normalize).collect();
@@ -583,7 +592,7 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // `secret(pw + "-suffix")` — is re-encoded as a structural secret (or a
     // `Secret` reference from an interpolation): the bytes move to the secret
     // heap, which no projection enumerates.
-    let (mut canonical_nodes, fragments) = promote_secret_locators(canonical_nodes, module);
+    let (mut canonical_nodes, fragments) = promote_secret_locators(canonical_nodes, module)?;
     // A promoted fragment is not a stored-metadata redaction target: rewriting
     // every occurrence of a one-byte fragment would destroy the prose. It must
     // therefore not occur in the metadata at all. If it did, the image would not
@@ -618,7 +627,13 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // refuse, because the image holds the join -- but only for fragments
     // of at least 3 bytes (rework 3, F-B): 2-byte fragments are excluded
     // from the per-image aggregation, or ordinary identifiers would
-    // refuse unrelated modules.
+    // refuse unrelated modules. Fourth, the work itself is budgeted
+    // (CAND-CANON03-NF-R1-F1): the veto's scan work is capped by one
+    // cumulative budget (`MAX_FRAGMENT_SCAN_BYTES`) and the fragment
+    // list by `MAX_FRAGMENT_COUNT`, so the veto cannot cost more than
+    // the budget no matter how many labels or fragments the module
+    // carries -- the per-text ceiling alone would multiply by the
+    // number of labels, exactly the quadratic this caps.
     // The fragment check runs after the metadata redaction below, on the text
     // that is actually stored: inserting the marker can create a fragment at a
     // boundary, and a fragment inside the marker would otherwise slip through.
@@ -841,10 +856,14 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
         .cloned()
         .map(|prov| redact_provenance(prov, &secret_literals, &redaction))
         .transpose()?;
+    // One cumulative fragment-scan budget for the whole veto (see
+    // `MAX_FRAGMENT_SCAN_BYTES`): a per-text ceiling would multiply by
+    // the number of labels, exactly the quadratic this caps.
+    let fragment_scan = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
     if !fragments.is_empty() {
-        reject_fragments_in_annotations(&annotations, &fragments)?;
-        reject_fragments_in_provenance(provenance.as_ref(), &fragments)?;
-        reject_fragments_in_labels(&nodes, &bindings, &annotations, &fragments)?;
+        reject_fragments_in_annotations(&annotations, &fragments, &fragment_scan)?;
+        reject_fragments_in_provenance(provenance.as_ref(), &fragments, &fragment_scan)?;
+        reject_fragments_in_labels(&nodes, &bindings, &annotations, &fragments, &fragment_scan)?;
     }
     if let Some(prov) = &provenance {
         if let Some(producer) = &prov.producer {
@@ -871,7 +890,7 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // image stores. Runs here, after the heap is complete (including
     // provenance), and only when fragments exist.
     if !fragments.is_empty() {
-        reject_chunked_fragments_across_heap(&strings, &fragments)?;
+        reject_chunked_fragments_across_heap(&strings, &fragments, &fragment_scan)?;
     }
     // R2-INF-CANON-02: a whole secret used as a structural label would land
     // verbatim in the public string heap. The heap is collected above from
@@ -1694,14 +1713,103 @@ const MIN_FRAGMENT_LEN: usize = 4;
 /// operands' joined literal at any length -- a separate documented
 /// residual (CAND-CANON03-RW1-B1), not the single-fragment residual
 /// above.
-fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
-    if fragments
-        .iter()
-        .any(|(_, fragment)| fragment.len() >= MIN_FRAGMENT_LEN && text.contains(fragment.as_str()))
-    {
-        return true;
+///
+/// Every scan below is charged to the shared fragment-scan budget
+/// ([`MAX_FRAGMENT_SCAN_BYTES`]); when it is spent the encode is
+/// refused with `Error::Limit { kind: "fragment scan" }`.
+fn contains_fragment(
+    text: &str,
+    fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
+) -> Result<bool> {
+    for (_, fragment) in fragments {
+        if fragment.len() < MIN_FRAGMENT_LEN {
+            continue;
+        }
+        charge_fragment_scan(budget, text.len().saturating_add(fragment.len()))?;
+        if text.contains(fragment.as_str()) {
+            return Ok(true);
+        }
     }
-    contains_chunked_fragments(text, fragments)
+    contains_chunked_fragments(text, fragments, budget)
+}
+
+/// Largest amount of fragment scanning one encode may do, in bytes compared
+/// (CAND-CANON03-NF-R1-F1).
+///
+/// The fragment veto (`contains_fragment`, `contains_chunked_fragments`,
+/// `reject_chunked_fragments_across_heap`, `contains_fragment_any`) scans
+/// every stored text against every promoted literal part, so its cost is
+/// labels x fragments x text length -- a 32k x 32k module spent ~67 s in
+/// `prepare` on the base (release probe, 2026-11-22) before the veto could
+/// answer. One cumulative budget for the whole veto, shared across the
+/// per-text and per-image passes like the redaction budget
+/// (`MAX_REDACTION_SCAN_BYTES`): when it is exhausted the encode is
+/// refused with `Error::Limit { kind: "fragment scan" }`, which the
+/// canonicality proof propagates as a limit, not a not-canonical verdict
+/// (`src/validate.rs` maps `Error::Limit` through unchanged).
+///
+/// The charge is the linear scan bound of one substring search --
+/// `text.len() + fragment.len()`, floored at one -- because Rust's
+/// substring search is linear worst-case (Two-Way for long needles,
+/// memchr for short ones); a single call can never cost more than that
+/// up to a constant. The budget is 4x the sibling scan budgets
+/// (`MAX_SECRET_SCAN_BYTES`, `MAX_REDACTION_SCAN_BYTES` are 64 MiB):
+/// those charge a one-dimensional scan, while this one multiplies two
+/// independent dimensions (labels x fragments), so the same wall-time
+/// bound needs the larger byte budget. At the measured ~20 ns per
+/// short-text scan, 256 MiB bounds the veto at well under a second of
+/// scanning; a module with 10k labels and 100 fragments charges ~30 MB
+/// and still encodes, while the 32k x 32k probe shape charges ~96 GB
+/// and is refused once the budget is spent.
+pub(crate) const MAX_FRAGMENT_SCAN_BYTES: usize = 256 << 20;
+
+/// Largest number of promoted fragments one encode may carry
+/// (CAND-CANON03-NF-R1-F1).
+///
+/// The fragment list clones every literal part of every interpolated
+/// secret locator, plus one skeleton per interpolation, and promotion
+/// appends a `Secret` node per part, so an uncapped list is itself an
+/// allocation and arena blowup. The cap is 2x `Limits::default().max_parts`:
+/// any image the default decoder accepts has at most one fragment per
+/// literal part plus at most one skeleton per interpolation, and an
+/// interpolation with literals contributes at least one part, so its
+/// fragment count is at most twice its part count -- the cap can never
+/// refuse a default-decodable image. A caller-built module past it is
+/// refused with `Error::Limit { kind: "fragment scan" }`.
+pub(crate) const MAX_FRAGMENT_COUNT: usize = 1 << 23;
+
+/// Charge `bytes` of fragment scanning against the shared veto budget.
+///
+/// Refuses with `Error::Limit { kind: "fragment scan" }` when the charge
+/// would exhaust the budget. The charge is taken BEFORE the scan it pays
+/// for, so the refusal stops the quadratic work instead of accounting
+/// for it after the fact.
+fn charge_fragment_scan(budget: &std::cell::Cell<usize>, bytes: usize) -> Result<()> {
+    let bytes = bytes.max(1);
+    let remaining = budget.get();
+    if bytes > remaining {
+        return Err(Error::Limit {
+            kind: "fragment scan",
+            limit: MAX_FRAGMENT_SCAN_BYTES as u64,
+        });
+    }
+    budget.set(remaining - bytes);
+    Ok(())
+}
+
+/// Refuse a fragment list past [`MAX_FRAGMENT_COUNT`].
+///
+/// Kept separate from `promote_secret_locators` so the boundary is
+/// unit-testable without building a multi-million-part module.
+fn check_fragment_count(count: usize) -> Result<()> {
+    if count > MAX_FRAGMENT_COUNT {
+        return Err(Error::Limit {
+            kind: "fragment scan",
+            limit: MAX_FRAGMENT_COUNT as u64,
+        });
+    }
+    Ok(())
 }
 
 /// Whether `text` contains at least two *counted* fragment matches from
@@ -1734,33 +1842,45 @@ fn contains_fragment(text: &str, fragments: &[(NodeId, String)]) -> bool {
 /// interpolations never combine here -- that is the documented residual,
 /// not a missed case.
 ///
-/// Cost: grouping the fragment list scans the (small) per-source list
-/// once per fragment, and each distinct fragment text is matched
-/// against `text` once, so the per-text pass is O(F * S + D * |text|)
-/// for F fragments, S distinct sources and D distinct fragment texts --
-/// NOT linear in the fragment list, whatever the rework-1 comment
-/// claimed (`seen.iter_mut().find` alone is linear in the number of
-/// distinct sources contained). The fragment list is small (one entry
-/// per promoted literal part), so this stays cheap in practice.
-fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> bool {
+/// Cost: grouping is one `HashMap` keyed by source interpolation, so
+/// grouping is linear in the fragment list (CAND-CANON03-NF-R1-F1: the
+/// old `seen.iter_mut().find` was linear in the number of distinct
+/// sources per fragment -- quadratic in sources -- and this function
+/// rebuilds the grouping once per stored text). Every substring scan
+/// is charged to the shared fragment-scan budget
+/// ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-text pass is bounded by
+/// the budget, not by labels x fragments: when the budget is spent the
+/// encode is refused with `Error::Limit { kind: "fragment scan" }`.
+/// Iteration order over the map is unspecified, but the answer is not
+/// order-dependent: the rule is an OR over sources (any source reaching
+/// two counted matches refuses), so grouping order cannot change the
+/// verdict.
+fn contains_chunked_fragments(
+    text: &str,
+    fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
+) -> Result<bool> {
     // One entry per interpolation seen so far, holding its fragment
     // texts (duplicates kept: a repeated part must be counted twice).
     // Only fragments of at least 2 bytes can combine (rework 2, F2).
-    let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
+    // Grouped in a HashMap keyed by source (CAND-CANON03-NF-R1-F1):
+    // the old Vec + `iter_mut().find` was O(sources) per fragment.
+    let mut seen: HashMap<NodeId, Vec<&str>> = HashMap::new();
     for (source, fragment) in fragments {
-        if fragment.len() < 2 || !text.contains(fragment.as_str()) {
+        if fragment.len() < 2 {
             continue;
         }
-        match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
-            Some((_, texts)) => texts.push(fragment.as_str()),
-            None => seen.push((*source, vec![fragment.as_str()])),
+        charge_fragment_scan(budget, text.len().saturating_add(fragment.len()))?;
+        if !text.contains(fragment.as_str()) {
+            continue;
         }
+        seen.entry(*source).or_default().push(fragment.as_str());
     }
     // Per interpolation, count occurrences per distinct fragment text,
     // capped at that text's multiplicity among the interpolation's
     // parts (rework 2, F4): one part cannot count twice from one
     // occurrence, and a repeated part counts once per occurrence.
-    for (_, texts) in &seen {
+    for texts in seen.values() {
         let mut counted = 0usize;
         let mut distinct: Vec<&str> = Vec::new();
         for text_part in texts {
@@ -1770,14 +1890,15 @@ fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> boo
         }
         for part in distinct {
             let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
+            charge_fragment_scan(budget, text.len().saturating_add(part.len()))?;
             let occurrences = text.match_indices(part).count();
             counted += occurrences.min(multiplicity);
             if counted >= 2 {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// Refuse when one interpolation contributes at least two counted
@@ -1813,22 +1934,25 @@ fn contains_chunked_fragments(text: &str, fragments: &[(NodeId, String)]) -> boo
 fn reject_chunked_fragments_across_heap(
     strings: &[String],
     fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
 ) -> Result<()> {
     // Group fragments by source interpolation (duplicates kept: a
     // repeated part must be counted twice). Only fragments of at least
     // 3 bytes can combine here (rework 3, F-B; the per-text rule
-    // still counts 2-byte fragments).
-    let mut seen: Vec<(NodeId, Vec<&str>)> = Vec::new();
+    // still counts 2-byte fragments). Grouped in a HashMap keyed by
+    // source (CAND-CANON03-NF-R1-F1): the old Vec + `iter_mut().find`
+    // was O(sources) per fragment, paid once for the whole heap.
+    // Every heap scan is charged to the shared fragment-scan budget
+    // ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-image pass is bounded
+    // by the budget, not by parts x heap bytes.
+    let mut seen: HashMap<NodeId, Vec<&str>> = HashMap::new();
     for (source, fragment) in fragments {
         if fragment.len() < 3 {
             continue;
         }
-        match seen.iter_mut().find(|(id, _)| id.index() == source.index()) {
-            Some((_, texts)) => texts.push(fragment.as_str()),
-            None => seen.push((*source, vec![fragment.as_str()])),
-        }
+        seen.entry(*source).or_default().push(fragment.as_str());
     }
-    for (_, texts) in &seen {
+    for texts in seen.values() {
         let mut counted = 0usize;
         let mut distinct: Vec<&str> = Vec::new();
         for text_part in texts {
@@ -1838,10 +1962,11 @@ fn reject_chunked_fragments_across_heap(
         }
         for part in distinct {
             let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
-            let occurrences: usize = strings
-                .iter()
-                .map(|heap| heap.match_indices(part).count())
-                .sum();
+            let mut occurrences: usize = 0;
+            for heap in strings {
+                charge_fragment_scan(budget, heap.len().saturating_add(part.len()))?;
+                occurrences += heap.match_indices(part).count();
+            }
             counted += occurrences.min(multiplicity);
             if counted >= 2 {
                 return Err(Error::Encode("a secret fragment occurs in stored text"));
@@ -1869,10 +1994,25 @@ fn reject_chunked_fragments_across_heap(
 /// 1, M4: this justification is stated here, in-tree, and in the spec
 /// -- `docs/spec/layout.md` section 3.1 -- rather than by reference
 /// to an out-of-tree probe log.)
-fn contains_fragment_any(text: &str, fragments: &[(NodeId, String)]) -> bool {
-    fragments
-        .iter()
-        .any(|(_, fragment)| !fragment.is_empty() && text.contains(fragment.as_str()))
+fn contains_fragment_any(
+    text: &str,
+    fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
+) -> Result<bool> {
+    // Charged like the label/heap passes (CAND-CANON03-NF-R1-F1): the
+    // annotation/provenance scan is the same labels x fragments shape,
+    // and leaving it out of the shared budget would leave the same
+    // quadratic open through metadata prose.
+    for (_, fragment) in fragments {
+        if fragment.is_empty() {
+            continue;
+        }
+        charge_fragment_scan(budget, text.len().saturating_add(fragment.len()))?;
+        if text.contains(fragment.as_str()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Refuse a *redacted* annotation that still contains a locator fragment.
@@ -1885,11 +2025,14 @@ fn contains_fragment_any(text: &str, fragments: &[(NodeId, String)]) -> bool {
 fn reject_fragments_in_annotations(
     annotations: &[Annotation],
     fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
 ) -> Result<()> {
     for annotation in annotations {
         let hit = match &annotation.kind {
-            AnnotationKind::Intent(text) => contains_fragment_any(text, fragments),
-            AnnotationKind::Constraint { source, .. } => contains_fragment_any(source, fragments),
+            AnnotationKind::Intent(text) => contains_fragment_any(text, fragments, budget)?,
+            AnnotationKind::Constraint { source, .. } => {
+                contains_fragment_any(source, fragments, budget)?
+            }
             AnnotationKind::AiImmutable(_) => false,
         };
         if hit {
@@ -1902,6 +2045,7 @@ fn reject_fragments_in_annotations(
 fn reject_fragments_in_provenance(
     provenance: Option<&Provenance>,
     fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
 ) -> Result<()> {
     let Some(provenance) = provenance else {
         return Ok(());
@@ -1914,15 +2058,18 @@ fn reject_fragments_in_provenance(
     .into_iter()
     .flatten()
     {
-        if contains_fragment_any(text, fragments) {
+        if contains_fragment_any(text, fragments, budget)? {
             return Err(Error::Encode("a secret fragment occurs in provenance"));
         }
     }
     for entry in &provenance.entries {
-        let hit = contains_fragment_any(&entry.key, fragments)
-            || matches!(&entry.value, ProvValue::Text(text) if contains_fragment_any(text, fragments));
-        if hit {
+        if contains_fragment_any(&entry.key, fragments, budget)? {
             return Err(Error::Encode("a secret fragment occurs in provenance"));
+        }
+        if let ProvValue::Text(text) = &entry.value {
+            if contains_fragment_any(text, fragments, budget)? {
+                return Err(Error::Encode("a secret fragment occurs in provenance"));
+            }
         }
     }
     Ok(())
@@ -1986,65 +2133,103 @@ fn reject_secrets_in_labels(strings: &[String], secret_set: &HashSet<&str>) -> R
 /// for a `SchemaField` deprecation note, which is stored metadata prose
 /// and is checked with `contains_fragment_any` (no floor), like the
 /// annotation and provenance checks.
+/// Fallible `any`: true when any text in `texts` contains a fragment.
+///
+/// The `Iterator::any` form cannot carry the budget refusal out of its
+/// closure, so the label scan loops through this helper instead.
+fn any_text_contains_fragment<'a>(
+    texts: impl Iterator<Item = &'a str>,
+    fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
+) -> Result<bool> {
+    for text in texts {
+        if contains_fragment(text, fragments, budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn reject_fragments_in_labels(
     nodes: &[Inode],
     bindings: &[(String, NodeId)],
     annotations: &[Annotation],
     fragments: &[(NodeId, String)],
+    budget: &std::cell::Cell<usize>,
 ) -> Result<()> {
-    let mut hit = bindings
-        .iter()
-        .any(|(name, _)| contains_fragment(name, fragments));
+    let mut hit = any_text_contains_fragment(
+        bindings.iter().map(|(name, _)| name.as_str()),
+        fragments,
+        budget,
+    )?;
     for node in nodes {
         if hit {
             break;
         }
         hit = match node {
-            Inode::Table { fields } | Inode::SchemaTable { fields, .. } => fields
-                .iter()
-                .any(|(name, _)| contains_fragment(name, fragments)),
-            Inode::Env { name, .. } => contains_fragment(name, fragments),
+            Inode::Table { fields } | Inode::SchemaTable { fields, .. } => {
+                any_text_contains_fragment(
+                    fields.iter().map(|(name, _)| name.as_str()),
+                    fragments,
+                    budget,
+                )?
+            }
+            Inode::Env { name, .. } => contains_fragment(name, fragments, budget)?,
             Inode::Quantity {
                 unit: UnitTag::Named(name),
                 ..
-            } => contains_fragment(name, fragments),
-            Inode::Blob { media_type, .. } => contains_fragment(media_type, fragments),
+            } => contains_fragment(name, fragments, budget)?,
+            Inode::Blob { media_type, .. } => contains_fragment(media_type, fragments, budget)?,
             // R2-INF-CANON-03 rework 1, H1: a `Str` value is stored
             // verbatim in the public string heap exactly like an `Ident`,
             // so it is fragment-checked exactly like one. Before this
             // arm a `Str` fell into `_ => false` below and its fragment
             // was never checked (only a `Str` inside an annotation
             // constraint expression was -- see the subtree walk below).
-            Inode::Str(text) | Inode::Ident(text) => contains_fragment(text, fragments),
+            Inode::Str(text) | Inode::Ident(text) => contains_fragment(text, fragments, budget)?,
             Inode::Constrained { constraint, .. } => match constraint {
-                Constraint::Enum(members) => members
-                    .iter()
-                    .any(|member| contains_fragment(member, fragments)),
+                Constraint::Enum(members) => any_text_contains_fragment(
+                    members.iter().map(String::as_str),
+                    fragments,
+                    budget,
+                )?,
                 Constraint::Pattern(text) | Constraint::Custom(text) => {
-                    contains_fragment(text, fragments)
+                    contains_fragment(text, fragments, budget)?
                 }
                 Constraint::MinMax { .. } | Constraint::Odd => false,
             },
             Inode::Patch(op) => match op {
                 PatchOp::Set { path, .. } | PatchOp::Remove { path } => {
-                    contains_fragment(path, fragments)
+                    contains_fragment(path, fragments, budget)?
                 }
                 PatchOp::Rename { from, to } => {
-                    contains_fragment(from, fragments) || contains_fragment(to, fragments)
+                    contains_fragment(from, fragments, budget)?
+                        || contains_fragment(to, fragments, budget)?
                 }
             },
             Inode::SchemaField(spec) => {
-                let enum_hit = matches!(&spec.typ, TypeSpec::Enum(items) if items.iter().any(|item| contains_fragment(item, fragments)));
+                let enum_hit = match &spec.typ {
+                    TypeSpec::Enum(items) => any_text_contains_fragment(
+                        items.iter().map(String::as_str),
+                        fragments,
+                        budget,
+                    )?,
+                    _ => false,
+                };
                 enum_hit
-                    || spec
-                        .deprecated
-                        .as_deref()
-                        .is_some_and(|text| contains_fragment_any(text, fragments))
+                    || match spec.deprecated.as_deref() {
+                        Some(text) => contains_fragment_any(text, fragments, budget)?,
+                        None => false,
+                    }
             }
-            Inode::Interpolate { parts } => parts.iter().any(|part| match part {
-                InterpPart::Literal(text) => contains_fragment(text, fragments),
-                InterpPart::Expr(_) => false,
-            }),
+            Inode::Interpolate { parts } => any_text_contains_fragment(
+                parts.iter().filter_map(|part| match part {
+                    InterpPart::Literal(text) => Some(text.as_str()),
+                    InterpPart::Expr(_) => None,
+                }),
+                fragments,
+                budget,
+            )?,
             // R2-INF-CANON-03 rework 2, F6: NO catch-all here. Every
             // stringless variant is listed explicitly, so adding an
             // `Inode` variant that owns a string fails to compile until
@@ -2092,16 +2277,20 @@ fn reject_fragments_in_labels(
             visited[id.index()] = true;
             match &nodes[id.index()] {
                 Inode::Str(text) | Inode::Ident(text) => {
-                    if contains_fragment(text, fragments) {
+                    if contains_fragment(text, fragments, budget)? {
                         hit = true;
                         break;
                     }
                 }
                 Inode::Interpolate { parts } => {
-                    hit = parts.iter().any(|part| match part {
-                        InterpPart::Literal(text) => contains_fragment(text, fragments),
-                        InterpPart::Expr(_) => false,
-                    });
+                    hit = any_text_contains_fragment(
+                        parts.iter().filter_map(|part| match part {
+                            InterpPart::Literal(text) => Some(text.as_str()),
+                            InterpPart::Expr(_) => None,
+                        }),
+                        fragments,
+                        budget,
+                    )?;
                     if hit {
                         break;
                     }
@@ -2126,12 +2315,17 @@ fn reject_fragments_in_labels(
 /// only the fragments whose source node survives canonical numbering
 /// (R2-INF-CANON-03 (a)): a fragment from a dropped interpolation is
 /// stored nowhere, so it cannot veto the encode.
+/// What [`promote_secret_locators`] returns: the rewritten nodes and the
+/// promoted interpolation fragments, each tagged with the node id of the
+/// `Interpolate` it came from.
+type PromotedLocators = (Vec<Inode>, Vec<(NodeId, String)>);
+
 fn promote_secret_locators(
     mut nodes: Vec<Inode>,
     module: &InfinityModule,
-) -> (Vec<Inode>, Vec<(NodeId, String)>) {
+) -> Result<PromotedLocators> {
     if nodes.is_empty() {
-        return (nodes, Vec::new());
+        return Ok((nodes, Vec::new()));
     }
     let count = nodes.len();
     // Public nodes are the ones a root reaches without passing through a secret.
@@ -2234,6 +2428,11 @@ fn promote_secret_locators(
     }
     let mut fragments: Vec<(NodeId, String)> = Vec::new();
     for (index, literals) in rewrites {
+        // The fragment list (and the `Secret` node appended per part
+        // below) is capped (CAND-CANON03-NF-R1-F1): refuse before
+        // pushing this interpolation's parts plus its skeleton, so a
+        // caller-built module cannot grow either without bound.
+        check_fragment_count(fragments.len() + literals.len() + 1)?;
         // R2-INF-CANON-03 rework 3, F-A: the ordered concatenation
         // of this interpolation's literal parts is a SYNTHETIC
         // FRAGMENT (same source id), so a text holding the whole
@@ -2267,7 +2466,7 @@ fn promote_secret_locators(
             fragments.push((NodeId(index as u32), skeleton));
         }
     }
-    (nodes, fragments)
+    Ok((nodes, fragments))
 }
 
 /// Nodes reachable from `roots` without passing through a secret.
@@ -8529,5 +8728,175 @@ mod framed_secret_digest_memo_tests {
                 "R2-INF-CANON-01 rework 11 #4: prepare must refuse the 129-edge shape with infinity/limit (annotation depth); got {other:?}"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod fragment_scan_budget_tests {
+    use super::{
+        check_fragment_count, contains_chunked_fragments, contains_fragment, contains_fragment_any,
+        reject_chunked_fragments_across_heap, reject_fragments_in_labels, Error,
+        MAX_FRAGMENT_COUNT, MAX_FRAGMENT_SCAN_BYTES,
+    };
+    use crate::ir::{Inode, NodeId};
+
+    /// One 9-byte fragment and one 11-byte label holding no fragment.
+    ///
+    /// Charge per label through `contains_fragment`: the first pass
+    /// charges 11 + 9 = 20, the chunk pass charges 20 again, and the
+    /// counting loop finds no match -- 40 per label. The budget tests
+    /// below are written against that arithmetic; if the charge rule
+    /// changes, they fail loudly instead of passing vacuously.
+    fn one_fragment_one_label() -> (Vec<(NodeId, String)>, Vec<Inode>) {
+        (
+            vec![(NodeId(0), "frag-aaaa".to_string())],
+            vec![Inode::Str("plain-label".to_string())],
+        )
+    }
+
+    fn assert_fragment_scan_limit(error: Error) {
+        match error {
+            Error::Limit { kind, limit } => {
+                assert_eq!(kind, "fragment scan", "the veto refuses as a fragment scan");
+                assert_eq!(
+                    limit, MAX_FRAGMENT_SCAN_BYTES as u64,
+                    "the budget refusal carries the scan budget"
+                );
+            }
+            other => panic!("expected infinity/limit (fragment scan); got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fragment_scan_budget_refuses_when_exhausted() {
+        let (fragments, mut nodes) = one_fragment_one_label();
+        nodes.push(Inode::Str("other-label".to_string()));
+        // Two labels cost 80; a budget of 40 is spent by the first.
+        let budget = std::cell::Cell::new(40);
+        let error = reject_fragments_in_labels(&nodes, &[], &[], &fragments, &budget)
+            .expect_err("the second label must exhaust the budget");
+        assert_fragment_scan_limit(error);
+        // Control: the same module passes with the real budget.
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        reject_fragments_in_labels(&nodes, &[], &[], &fragments, &budget)
+            .expect("no label holds a fragment");
+    }
+
+    #[test]
+    fn one_more_label_or_fragment_trips_the_budget() {
+        // Mutation fail-closed (CAND-CANON03-NF-R1-F1): a module that
+        // fits exactly under a small budget must refuse when one label
+        // -- or one fragment -- is added.
+        let (fragments, nodes) = one_fragment_one_label();
+        let budget = std::cell::Cell::new(40);
+        reject_fragments_in_labels(&nodes, &[], &[], &fragments, &budget)
+            .expect("one label fits exactly in a budget of 40");
+        let mut two_labels = nodes.clone();
+        two_labels.push(Inode::Str("other-label".to_string()));
+        let budget = std::cell::Cell::new(40);
+        let error = reject_fragments_in_labels(&two_labels, &[], &[], &fragments, &budget)
+            .expect_err("one more label must exhaust the budget");
+        assert_fragment_scan_limit(error);
+        let mut two_fragments = fragments.clone();
+        two_fragments.push((NodeId(1), "frag-bbbb".to_string()));
+        let budget = std::cell::Cell::new(40);
+        let error = reject_fragments_in_labels(&nodes, &[], &[], &two_fragments, &budget)
+            .expect_err("one more fragment must exhaust the budget");
+        assert_fragment_scan_limit(error);
+    }
+
+    #[test]
+    fn fragment_count_cap_boundary_is_pinned() {
+        check_fragment_count(MAX_FRAGMENT_COUNT).expect("the cap itself is allowed");
+        match check_fragment_count(MAX_FRAGMENT_COUNT + 1) {
+            Err(Error::Limit { kind, limit }) => {
+                assert_eq!(kind, "fragment scan");
+                assert_eq!(limit, MAX_FRAGMENT_COUNT as u64);
+            }
+            other => panic!("one fragment past the cap must refuse; got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunk_rule_still_groups_by_source_after_hashmap_change() {
+        // 50 distinct sources, one 5-byte part each, plus a second part
+        // for source 0. Two matches from one source refuse; one match
+        // each from two sources do not -- the HashMap grouping must
+        // preserve the per-source rule exactly.
+        let mut fragments: Vec<(NodeId, String)> = Vec::new();
+        for index in 0..50u32 {
+            fragments.push((NodeId(index), format!("p{index:02}zz")));
+        }
+        fragments.push((NodeId(0), "q000zz".to_string()));
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            contains_chunked_fragments("xxp00zzyyyq000zzzz", &fragments, &budget)
+                .expect("budgeted chunk check"),
+            "two counted matches from source 0 must refuse"
+        );
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            !contains_chunked_fragments("xxp00zzyyyp01zzzz", &fragments, &budget)
+                .expect("budgeted chunk check"),
+            "one match each from two sources must not combine"
+        );
+    }
+
+    #[test]
+    fn heap_pass_is_budgeted() {
+        let strings = vec!["plain-label".to_string()];
+        let fragments = vec![
+            (NodeId(0), "abc".to_string()),
+            (NodeId(0), "def".to_string()),
+        ];
+        // One (part, heap entry) scan costs 11 + 3 = 14; a budget of 5
+        // is spent before the first scan.
+        let budget = std::cell::Cell::new(5);
+        let error = reject_chunked_fragments_across_heap(&strings, &fragments, &budget)
+            .expect_err("the heap pass must exhaust a tiny budget");
+        assert_fragment_scan_limit(error);
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        reject_chunked_fragments_across_heap(&strings, &fragments, &budget)
+            .expect("no heap entry holds a fragment");
+    }
+
+    #[test]
+    fn prose_scan_is_budgeted_and_still_vetoes() {
+        let fragments = vec![(NodeId(0), "frag".to_string())];
+        // One scan costs 10 + 4 = 14; a budget of 5 is spent first.
+        let budget = std::cell::Cell::new(5);
+        let error = contains_fragment_any("some prose", &fragments, &budget)
+            .expect_err("the prose scan must exhaust a tiny budget");
+        assert_fragment_scan_limit(error);
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            !contains_fragment_any("some prose", &fragments, &budget)
+                .expect("budgeted prose check"),
+            "prose without a fragment still encodes"
+        );
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            contains_fragment_any("has frag inside", &fragments, &budget)
+                .expect("budgeted prose check"),
+            "prose holding a fragment still vetoes"
+        );
+    }
+
+    #[test]
+    fn direct_fragment_check_is_budgeted() {
+        let (fragments, nodes) = one_fragment_one_label();
+        let text = match &nodes[0] {
+            Inode::Str(text) => text.as_str(),
+            _ => unreachable!(),
+        };
+        let budget = std::cell::Cell::new(20);
+        let error = contains_fragment(text, &fragments, &budget)
+            .expect_err("the chunk pass must exhaust a budget of 20");
+        assert_fragment_scan_limit(error);
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            !contains_fragment(text, &fragments, &budget).expect("budgeted fragment check"),
+            "a label without a fragment still encodes"
+        );
     }
 }

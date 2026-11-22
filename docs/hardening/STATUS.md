@@ -254,8 +254,12 @@ durable evidence, and the CI run is the remote oracle.
   into pieces that are not whole fragments, including a single >=4-byte
   part (e.g. `secret("hunter2"+x)` with labels `"xhunt"` and `"er2x"`).
   The per-image rule counts whole fragments only and never sees
-  substrings; a sound fix would need an ordered-coverage rule and a
-  work budget, and is out of scope for this round. Pinned by
+  substrings; a sound fix would need an ordered-coverage rule, and
+  the work budget half now exists (CAND-CANON03-NF-R1-F1): every
+  fragment scan in the veto charges one shared fragment-scan budget,
+  so the residual is bounded work, not unbounded work. The
+  ordered-coverage rule itself remains out of scope for this round.
+  Pinned by
   `single_chunk_fragment_still_encodes` (which
   also carries the `"xhunx"` label: one counted part plus a 1-byte part)
   and `str_value_with_ubiquitous_short_parts_still_encodes` in

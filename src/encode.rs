@@ -26,7 +26,7 @@ use crate::ir::{
     TypeSpec,
 };
 use crate::layout::{
-    align8, dialect_hash, EncodeOpts, Header, Section, SectionSpan, ANNOTATION_SIZE,
+    align8, dialect_hash, EncodeOpts, Header, Limits, Section, SectionSpan, ANNOTATION_SIZE,
     ANN_KIND_AI_IMMUTABLE, ANN_KIND_CONSTRAINT, ANN_KIND_INTENT, AUX_CONSTRAINT_CUSTOM,
     AUX_CONSTRAINT_ENUM_ITEM, AUX_CONSTRAINT_MAX, AUX_CONSTRAINT_MIN, AUX_CONSTRAINT_PATTERN,
     AUX_PATCH_PATH, AUX_PATCH_RENAME_TO, AUX_PATCH_VALUE, AUX_SCHEMA_DEFAULT,
@@ -273,6 +273,17 @@ fn size_pad(len: u64) -> u64 {
 /// are proportional to the module the caller already holds, while the image
 /// would be a second ~4 GiB. The final `u32::try_from(image.len())` in
 /// `encode_prepared_into` stays as the exact-size backstop.
+///
+/// The size is also refused against the default decode ceiling
+/// (CAND-CANON03-NF-R1-F1): an image past the default max_total_bytes
+/// (1 GiB) is refused with [`Error::Limit`] (kind "total bytes") -- the
+/// same kind the decoder uses -- before the encoder allocates it.
+/// `prepare` already bounds the node count at the default max_nodes;
+/// without this ceiling a caller-built module could still buy a
+/// multi-gigabyte image the default decoder refuses. The pure
+/// arithmetic half ([`image_size_from_counts`]) is unchanged: it still
+/// answers the u32 offset-space question alone, and its boundary tests
+/// still pin the 4 GiB limit.
 fn exact_image_size(prepared: &Prepared, tables: &NodeTables, edges: &[(u32, u32)]) -> Result<u64> {
     let mut counts = ImageSizeCounts {
         nodes: prepared.nodes.len() as u64,
@@ -317,7 +328,25 @@ fn exact_image_size(prepared: &Prepared, tables: &NodeTables, edges: &[(u32, u32
         )?,
         None => 0,
     };
-    image_size_from_counts(&counts)
+    let total = image_size_from_counts(&counts)?;
+    check_total_bytes(total)?;
+    Ok(total)
+}
+
+/// Refuse an exact image size past the default decode ceiling.
+///
+/// Kept separate from [`exact_image_size`] so the boundary is
+/// unit-testable without building a gigabyte module. The kind matches
+/// the decoder's own total-bytes refusal (`src/validate.rs`).
+fn check_total_bytes(total: u64) -> Result<()> {
+    let limit = Limits::default().max_total_bytes;
+    if total > limit {
+        return Err(Error::Limit {
+            kind: "total bytes",
+            limit,
+        });
+    }
+    Ok(())
 }
 
 /// The pure arithmetic half of [`exact_image_size`]: the exact image size
@@ -1651,5 +1680,25 @@ mod tests {
             matches!(image_size_from_counts(&too_big), Err(Error::TooLarge)),
             "8 bytes past the largest attainable size must be refused"
         );
+    }
+
+    #[test]
+    fn total_bytes_ceiling_is_pinned() {
+        // CAND-CANON03-NF-R1-F1: the exact-size check refuses an image
+        // past the default max_total_bytes with infinity/limit (kind
+        // "total bytes") before the encoder allocates it. The boundary
+        // is pinned here without building a gigabyte module; the
+        // end-to-end refusal is probed in the fix record.
+        let limit = Limits::default().max_total_bytes;
+        assert!(check_total_bytes(limit).is_ok());
+        match check_total_bytes(limit + 1) {
+            Err(Error::Limit { kind, limit: got }) => {
+                assert_eq!(kind, "total bytes");
+                assert_eq!(got, limit);
+            }
+            other => panic!(
+                "one byte past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
+            ),
+        }
     }
 }

@@ -350,8 +350,12 @@ The encode-time fragment rule (R2-INF-CANON-03) is:
   >=4-byte part -- e.g. `secret("hunter2"+x)` with labels `"xhunt"`
   and `"er2x"` still encodes, because the per-image rule counts whole
   fragments only and never sees substrings. A sound fix would need an
-  ordered-coverage rule over heap entries and a work budget, which is
-  out of scope for this round. Only fragments the image actually
+  ordered-coverage rule over heap entries; the work budget half now
+  exists (CAND-CANON03-NF-R1-F1): every fragment scan in the veto
+  charges one shared fragment-scan budget (see section 6, step 5), so
+  the coverage residual is bounded work, not unbounded work, but the
+  ordered-coverage rule itself remains out of scope for this round.
+  Only fragments the image actually
   stores veto the encode: a fragment whose source interpolation is
   dropped by canonical numbering cannot refuse it. The veto is
   encoder-only: `decode` cannot reject a hand-crafted image whose label
@@ -757,7 +761,16 @@ canonical image reproduces it byte for byte:
    parts are fragment sources; a `Binary` / `Unary` locator operand is
    stored only as a whole `Secret` node and is not fragment-checked
    (see §3.1, CAND-CANON03-RW1-B1). Because the refusal runs inside
-   `prepare()`, it is part of the canonicality proof.
+   `prepare()`, it is part of the canonicality proof. Every
+   comparison the veto makes charges one shared fragment-scan budget
+   (CAND-CANON03-NF-R1-F1), so the veto's work is bounded by the
+   budget, not by labels x fragments; when the budget is spent the
+   encode is refused with `infinity/limit` (kind "fragment scan"),
+   which the proof propagates instead of answering not-canonical.
+   The fragment list is capped too, and encode is bounded on top of
+   the veto: the node ceiling is the default `Limits::max_nodes` and
+   an image past the default `Limits::max_total_bytes` is refused
+   before it is allocated.
 6. **Refuse a whole secret stored as a label.** After the string heap is
    collected, every heap entry is checked against the secrets the image
    actually stores (the `Secret` nodes in the canonical node set): an entry
@@ -803,7 +816,14 @@ is 64 MiB parts / 80 MiB work + memo envelope, so a ~1 MiB image can
 still spend up to ~64 MiB of parts and ~80 MiB of key work during
 the proof, and `max_decoded_bytes` alone does not bound the proof.
 The extra work an attacker can force with a single request is capped
-by that envelope instead of open.
+by that envelope instead of open. The fragment veto's scans carry
+their own bound on top of that envelope: every fragment, label, heap
+and prose comparison charges one shared fragment-scan budget
+(CAND-CANON03-NF-R1-F1; see section 6, step 5), so the veto cannot
+be made to scan labels x fragments without limit. Encode itself is
+bounded the same way: the node ceiling is the default
+`Limits::max_nodes` and an image past the default
+`Limits::max_total_bytes` is refused before it is allocated.
 The structural validation underneath the proof is bounded by
 `Limits::max_working_bytes` (INF-06).
 
@@ -837,11 +857,13 @@ chain is refused here even though §6 permits arbitrary annotation
 graphs in every other respect. The cap is fixed; raising `Limits`
 does not raise it. This agreement covers the annotation graph only:
 `prepare` enforces neither `max_annotations` nor `max_total_bytes`
-(and passes `u32::MAX` as the node-count ceiling to
-`validate_structure`), so a module past a default decode ceiling
-still encodes -- an image this encoder produces is one this decoder
-accepts as far as its annotation graph is concerned, and in no other
-respect.
+(the node ceiling it passes to `validate_structure` is the default
+`Limits::max_nodes`, and the output size is refused by
+`exact_image_size` past the default `Limits::max_total_bytes`
+before the image is allocated), so a module past the default
+`max_annotations` ceiling still encodes -- an image this encoder
+produces is one this decoder accepts as far as its annotation graph
+is concerned, and in no other respect.
 
 ### 6.2 Proof sidecars
 

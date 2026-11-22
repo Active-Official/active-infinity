@@ -32,7 +32,7 @@
 // hand-written public surface.
 #![allow(missing_docs)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::{Error, Result};
 use crate::ir::{
@@ -1849,7 +1849,7 @@ fn check_fragment_count(count: usize) -> Result<()> {
 /// interpolations never combine here -- that is the documented residual,
 /// not a missed case.
 ///
-/// Cost: grouping is one `HashMap` keyed by source interpolation, so
+/// Cost: grouping is one `BTreeMap` keyed by source interpolation, so
 /// grouping is linear in the fragment list (CAND-CANON03-NF-R1-F1: the
 /// old `seen.iter_mut().find` was linear in the number of distinct
 /// sources per fragment -- quadratic in sources -- and this function
@@ -1858,10 +1858,14 @@ fn check_fragment_count(count: usize) -> Result<()> {
 /// ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-text pass is bounded by
 /// the budget, not by labels x fragments: when the budget is spent the
 /// encode is refused with `Error::Limit { kind: "fragment scan" }`.
-/// Iteration order over the map is unspecified, but the answer is not
-/// order-dependent: the rule is an OR over sources (any source reaching
-/// two counted matches refuses), so grouping order cannot change the
-/// verdict.
+/// Sources are visited in ascending `NodeId` order (`BTreeMap`), so
+/// which refusal surfaces first when the budget runs out mid-count is
+/// a function of the input alone, not of hash iteration order
+/// (CAND-R2-INF-CANON03-NF-R1-F1-R1-L5: with a `HashMap` the same
+/// boundary input returned the fragment veto or `Limit` depending on
+/// which source was counted first). The rule itself is an OR over
+/// sources (any source reaching two counted matches refuses); the
+/// ordering only pins which code a boundary input gets.
 fn contains_chunked_fragments(
     text: &str,
     fragments: &[(NodeId, String)],
@@ -1870,9 +1874,9 @@ fn contains_chunked_fragments(
     // One entry per interpolation seen so far, holding its fragment
     // texts (duplicates kept: a repeated part must be counted twice).
     // Only fragments of at least 2 bytes can combine (rework 2, F2).
-    // Grouped in a HashMap keyed by source (CAND-CANON03-NF-R1-F1):
+    // Grouped in a BTreeMap keyed by source (CAND-CANON03-NF-R1-F1):
     // the old Vec + `iter_mut().find` was O(sources) per fragment.
-    let mut seen: HashMap<NodeId, Vec<&str>> = HashMap::new();
+    let mut seen: BTreeMap<NodeId, Vec<&str>> = BTreeMap::new();
     for (source, fragment) in fragments {
         if fragment.len() < 2 {
             continue;
@@ -1946,13 +1950,13 @@ fn reject_chunked_fragments_across_heap(
     // Group fragments by source interpolation (duplicates kept: a
     // repeated part must be counted twice). Only fragments of at least
     // 3 bytes can combine here (rework 3, F-B; the per-text rule
-    // still counts 2-byte fragments). Grouped in a HashMap keyed by
+    // still counts 2-byte fragments). Grouped in a BTreeMap keyed by
     // source (CAND-CANON03-NF-R1-F1): the old Vec + `iter_mut().find`
     // was O(sources) per fragment, paid once for the whole heap.
     // Every heap scan is charged to the shared fragment-scan budget
     // ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-image pass is bounded
     // by the budget, not by parts x heap bytes.
-    let mut seen: HashMap<NodeId, Vec<&str>> = HashMap::new();
+    let mut seen: BTreeMap<NodeId, Vec<&str>> = BTreeMap::new();
     for (source, fragment) in fragments {
         if fragment.len() < 3 {
             continue;
@@ -8912,5 +8916,60 @@ mod fragment_scan_budget_tests {
             !contains_fragment(text, &fragments, &budget).expect("budgeted fragment check"),
             "a label without a fragment still encodes"
         );
+    }
+
+    #[test]
+    fn chunked_fragment_error_code_is_deterministic_across_repeats() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L5: the per-source counting
+        // loop iterated a randomly seeded HashMap, so a boundary budget
+        // returned the fragment veto or `Limit` depending on which
+        // source was counted first. Sources are now visited in
+        // ascending `NodeId` order (`BTreeMap`), so the same call
+        // returns the same code every time: 64 fresh calls, one code.
+        //
+        // Boundary arithmetic (text "abcdefghij", 10 bytes; budget 90):
+        // grouping charges 12 + 12 + 19 + 19 = 62, leaving 28.
+        // NodeId(0) first: "ab" 12 (counted 1), "cd" 12 (counted 2)
+        // -> Ok(true). NodeId(1) first: "abcdefghi" 19 (counted 1),
+        // "bcdefghij" 19 > 9 left -> `Limit`. Pre-fix both orders
+        // occurred across repeats; post-fix NodeId(0) is always first.
+        let fragments = vec![
+            (NodeId(0), "ab".to_string()),
+            (NodeId(0), "cd".to_string()),
+            (NodeId(1), "abcdefghi".to_string()),
+            (NodeId(1), "bcdefghij".to_string()),
+        ];
+        for _ in 0..64 {
+            let budget = std::cell::Cell::new(90);
+            assert!(
+                contains_chunked_fragments("abcdefghij", &fragments, &budget)
+                    .expect("boundary chunk check"),
+                "two counted matches from source 0 must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_fragment_error_code_is_deterministic_across_repeats() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L5, heap pass: the same
+        // HashMap-order hazard as the per-text rule. One 10-byte heap
+        // entry, budget 30: NodeId(0) first charges 13 + 13 and reaches
+        // two counted matches -> `Encode`; NodeId(1) first charges 19
+        // (counted 1) and its second 19 exceeds the 11 left -> `Limit`.
+        // Post-fix NodeId(0) is always first, so every call is `Encode`.
+        let strings = vec!["abcdefghij".to_string()];
+        let fragments = vec![
+            (NodeId(0), "abc".to_string()),
+            (NodeId(0), "bcd".to_string()),
+            (NodeId(1), "abcdefghi".to_string()),
+            (NodeId(1), "bcdefghij".to_string()),
+        ];
+        for _ in 0..64 {
+            let budget = std::cell::Cell::new(30);
+            match reject_chunked_fragments_across_heap(&strings, &fragments, &budget) {
+                Err(Error::Encode(_)) => {}
+                other => panic!("expected the fragment Encode refusal every time; got {other:?}"),
+            }
+        }
     }
 }

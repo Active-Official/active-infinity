@@ -53,6 +53,7 @@ Without `--output`, commands that emit bytes write to stdout.
 | `0` | Success. |
 | `1` | Validation, verification, codec or I/O failure. Codec and verification failures start with the stable `infinity/...` code; I/O failures are plain text, as the man page says. |
 | `2` | Usage error (unknown command, missing argument, bad flag). |
+| `3` | Unpinned verification: `store get --verify` without `--key`. The image is delivered and the note is printed, but the signer was not pinned. |
 
 ## Examples
 

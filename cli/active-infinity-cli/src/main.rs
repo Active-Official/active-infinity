@@ -9,6 +9,11 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     match active_infinity_cli::run(std::env::args().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
+        // R2-INF-CLI-02-F3: the image was delivered and the advisory note
+        // is already on stderr; exit 3 (not 0) so a gate checking only
+        // `$?` can tell unpinned verification from a pinned-key check.
+        // Nothing more is printed: the note is the message.
+        Err(error) if error == active_infinity_cli::UNPINNED_VERIFY => ExitCode::from(3),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(if error.starts_with("usage:") { 2 } else { 1 })

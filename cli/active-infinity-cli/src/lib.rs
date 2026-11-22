@@ -48,7 +48,7 @@ const MAX_BENCH_BYTES: u64 = 8 << 30;
 /// `println!` panics on a write error (R2-INF-CLI-04): Rust ignores SIGPIPE,
 /// so a consumer that closes the pipe early (`decode x | head -c 20`) ended
 /// with exit 101 and a panic naming `library/std/src/io/stdio.rs`, not the
-/// documented exit codes 0/1/2. A closed stdout means the reader is gone and
+/// documented exit codes 0/1/2/3. A closed stdout means the reader is gone and
 /// there is nothing left to report, so the write succeeds and the process
 /// exits 0. Any other write error is still reported. The SIGPIPE-handler
 /// alternative is not used: this codebase forbids unsafe code (AGENTS.md,
@@ -76,13 +76,29 @@ fn print_line(line: &str) -> Result<(), String> {
     write_stdout(format!("{line}\n").as_bytes())
 }
 
+/// Marker error string for an unpinned `store get --verify` (R2-INF-CLI-02-F3).
+///
+/// `run()` returns `Err(UNPINNED_VERIFY)` for it: the image has already
+/// been delivered and the advisory note is already on stderr. The string
+/// itself is never printed -- the binary maps it to exit code 3, so a
+/// release gate checking only `$?` can tell unpinned verification from a
+/// pinned-key check (exit 0). It is an `Err` rather than a widened success
+/// type because the outcome type is `Result<(), String>` and the binary is
+/// the only place that maps outcomes to exit codes; widening the success
+/// type would churn every `Ok(())` in the CLI for one outcome.
+pub const UNPINNED_VERIFY: &str = "unpinned-verify: signer not pinned";
+
 /// Parse and run one CLI invocation.
 ///
 /// Public so the argument parser can be fuzzed in-process
 /// (`fuzz/fuzz_targets/fuzz_cli_args.rs`, INF-POLY-05); the binary is a
 /// thin wrapper that maps the result to an exit code. The outcome is
 /// `Ok(())` on success and an error string on failure (`usage:`-prefixed
-/// for argument errors).
+/// for argument errors). One success is reported through `Err` instead:
+/// an unpinned `store get --verify` delivers the image and prints the
+/// advisory note, then returns `Err(UNPINNED_VERIFY)`; the binary maps
+/// that marker to exit code 3 (see `UNPINNED_VERIFY`), so a gate checking
+/// `$?` can tell it from a pinned verification (exit 0).
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(usage());
@@ -194,7 +210,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 VERSION
             ))?;
             print_line("features: json active-core zstd signatures")?;
-            print_line("exit codes: 0 success, 1 failure, 2 usage")?;
+            print_line("exit codes: 0 success, 1 failure, 2 usage, 3 unpinned verification")?;
             Ok(())
         }
         other => Err(format!("usage: unknown command {other:?}\n{}", usage())),
@@ -306,6 +322,11 @@ fn store_command(args: &[String]) -> Result<(), String> {
                 .map(|key| parse_public_key(key))
                 .transpose()?;
             let verifying = flags.contains_key("--verify");
+            // R2-INF-CLI-02-F3: exactly the unpinned path -- verifying
+            // without a pinned key -- whose success exits 3 (see the tail
+            // of this arm), so a gate checking only `$?` can tell it from
+            // a pinned verification.
+            let unpinned_verify = verifying && trusted.is_none();
             if trusted.is_some() && !verifying {
                 return Err("usage: --key needs --verify".to_string());
             }
@@ -329,10 +350,12 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     None => {
                         // Unpinned verification proves only that the envelope
                         // is self-consistent with its own key, not who signed
-                        // it (R2-INF-CLI-02): say so on stderr, or a release
-                        // gate or operator reading a silent exit 0 mistakes
-                        // it for a pinned-key authenticity check. The note
-                        // goes to stderr so the image on stdout stays clean.
+                        // it (R2-INF-CLI-02). The note on stderr says so, and
+                        // the exit code says so too (R2-INF-CLI-02-F3): an
+                        // unpinned verification exits 3, not 0, so a release
+                        // gate checking only `$?` cannot mistake it for a
+                        // pinned-key authenticity check. The note goes to
+                        // stderr so the image on stdout stays clean.
                         let image = store
                             .get_verified(&hash, None)
                             .map_err(|error| format!("{}: {error}", error.code()))?;
@@ -364,7 +387,17 @@ fn store_command(args: &[String]) -> Result<(), String> {
                 root.as_str(),
                 flags.get("--output").map(String::as_str),
                 &image,
-            )
+            )?;
+            // R2-INF-CLI-02-F3: the image is delivered and the note is on
+            // stderr, but exit 0 would let a gate checking only `$?`
+            // mistake this for a pinned-key check, so report the weaker
+            // guarantee with the distinct exit code (3, `UNPINNED_VERIFY`).
+            // Pinned verification still exits 0; a failed verification
+            // still exits 1 with `infinity/signature`.
+            if unpinned_verify {
+                return Err(UNPINNED_VERIFY.to_string());
+            }
+            Ok(())
         }
         "signature" => {
             check_flags(&flags, &["--root"], usage)?;
@@ -1504,7 +1537,10 @@ usage: active-infinity-cli <command> [options]
       where the platform cannot check that, --allow-insecure-seed accepts
       the exposure explicitly. --verify requires an envelope and --key pins
       the signer. Without --key, --verify proves only that the envelope is
-      self-consistent with its own key, not who signed it.
+      self-consistent with its own key, not who signed it. An unpinned
+      verification still delivers the image and prints the note, but exits
+      3, so a gate checking only the exit code cannot mistake it for a
+      pinned-key check.
       `signature` prints the stored key and hash.
   dict train --output <dict> [--size N] <sample>...
   dict apply --dictionary <dict> [--decompress] [--level N] [--max-bytes N] [--output PATH] <input>
@@ -1524,7 +1560,7 @@ usage: active-infinity-cli <command> [options]
       This text.
 
 Every command rejects unknown flags and extra arguments. Exit codes: 0 success,
-1 failure, 2 usage.
+1 failure, 2 usage, 3 unpinned verification.
 
 Examples:
   active-infinity-cli encode app.active --name app.active --output app.ainf

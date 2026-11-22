@@ -488,7 +488,10 @@ fn store_get_refuses_output_inside_the_store_root() {
     // The store is intact: the envelope still verifies and the other
     // object still reads back byte-identical.
     let verified = run(&["store", "get", &hash, "--root", store_arg, "--verify"]);
-    assert!(verified.status.success(), "{}", stderr(&verified));
+    // R2-INF-CLI-02-F3: unpinned --verify exits 3, not 0 -- the image
+    // is still delivered byte-identical (asserted next), and the note
+    // is still printed on stderr.
+    assert_eq!(verified.status.code(), Some(3), "{}", stderr(&verified));
     assert_eq!(verified.stdout.as_slice(), bytes.as_slice());
     let out = dir.join("restored.ainf");
     let get = run(&[
@@ -891,11 +894,15 @@ fn store_signs_and_refuses_unsigned_or_foreign_objects() {
     assert_eq!(hash.len(), 64);
 
     let verified = run(&["store", "get", &hash, "--root", store_arg, "--verify"]);
-    assert!(verified.status.success(), "{}", stderr(&verified));
+    // R2-INF-CLI-02-F3: unpinned --verify exits 3, not 0 -- the image
+    // is still delivered byte-identical (asserted next), and the note
+    // is still printed on stderr (asserted just below).
+    assert_eq!(verified.status.code(), Some(3), "{}", stderr(&verified));
     assert_eq!(verified.stdout.as_slice(), bytes.as_slice());
-    // R2-INF-CLI-02: the unpinned path must say on stderr that the signer
-    // is not pinned, so a silent exit 0 cannot be mistaken for a pinned-key
-    // authenticity check.
+    // R2-INF-CLI-02-F3: the unpinned path exits 3 (not 0) and must still
+    // say on stderr that the signer is not pinned, so neither a gate
+    // checking `$?` nor an operator reading stderr mistakes it for a
+    // pinned-key authenticity check.
     assert!(
         stderr(&verified).contains("signer NOT pinned"),
         "unpinned --verify must warn the signer is not pinned: {}",
@@ -989,6 +996,117 @@ fn store_signs_and_refuses_unsigned_or_foreign_objects() {
         "{}",
         stderr(&tampered)
     );
+}
+
+/// R2-INF-CLI-02-F3: the three exit states of `store get --verify` are
+/// pinned to the exit code, not just to stderr text -- a gate checking
+/// only `$?` must be able to tell them apart:
+///   pinned verification -> 0, image on stdout, no unpinned note;
+///   unpinned verification -> 3, image on stdout, note on stderr;
+///   failed verification -> 1, `infinity/signature` on stderr.
+#[test]
+fn store_verify_exit_codes_distinguish_pinned_unpinned_and_failed() {
+    let dir = sandbox("store-verify-exit-codes");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(73);
+    write(&image_path, &bytes);
+    let store = dir.join("store");
+    let store_arg = store.to_str().expect("store path");
+    let seed = "01".repeat(32);
+
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+        "--sign",
+        &seed,
+        "--i-accept-argv-key-leak",
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+
+    // The signer the envelope was made with, for the pinned leg.
+    let signature = run(&["store", "signature", &hash, "--root", store_arg]);
+    assert!(signature.status.success(), "{}", stderr(&signature));
+    let key = stdout(&signature)
+        .lines()
+        .find_map(|line| line.strip_prefix("key "))
+        .expect("key line")
+        .to_string();
+
+    // (a) Pinned verification: exit 0, image on stdout, no unpinned note.
+    let pinned = run(&[
+        "store", "get", &hash, "--root", store_arg, "--verify", "--key", &key,
+    ]);
+    assert_eq!(pinned.status.code(), Some(0), "{}", stderr(&pinned));
+    assert_eq!(pinned.stdout.as_slice(), bytes.as_slice());
+    assert!(
+        !stderr(&pinned).contains("signer NOT pinned"),
+        "pinned --verify must not warn about an unpinned signer: {}",
+        stderr(&pinned)
+    );
+
+    // (b) Unpinned verification: exit 3 (not 0), image still delivered,
+    // note present on stderr.
+    let unpinned = run(&["store", "get", &hash, "--root", store_arg, "--verify"]);
+    assert_eq!(unpinned.status.code(), Some(3), "{}", stderr(&unpinned));
+    assert_eq!(unpinned.stdout.as_slice(), bytes.as_slice());
+    assert!(
+        stderr(&unpinned).contains("signer NOT pinned"),
+        "unpinned --verify must warn the signer is not pinned: {}",
+        stderr(&unpinned)
+    );
+
+    // (c) Failed verification: an unsigned object under --verify exits 1
+    // with `infinity/signature` (the pre-existing failure code, unchanged).
+    let plain_path = dir.join("plain.ainf");
+    write(&plain_path, &image(74));
+    let plain = run(&[
+        "store",
+        "put",
+        plain_path.to_str().expect("plain path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let plain_hash = stdout(&plain).trim().to_string();
+    let failed = run(&["store", "get", &plain_hash, "--root", store_arg, "--verify"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    assert!(
+        stderr(&failed).contains("infinity/signature"),
+        "{}",
+        stderr(&failed)
+    );
+
+    // And a foreign key fails the same way: exit 1, not 0 or 3.
+    let other_path = dir.join("other.ainf");
+    write(&other_path, &image(75));
+    let other = run(&[
+        "store",
+        "put",
+        other_path.to_str().expect("other path"),
+        "--root",
+        store_arg,
+        "--sign",
+        &"02".repeat(32),
+        "--i-accept-argv-key-leak",
+    ]);
+    assert!(other.status.success(), "{}", stderr(&other));
+    let other_hash = stdout(&other).trim().to_string();
+    let other_signature = run(&["store", "signature", &other_hash, "--root", store_arg]);
+    let other_key = stdout(&other_signature)
+        .lines()
+        .find_map(|line| line.strip_prefix("key "))
+        .expect("other key")
+        .to_string();
+    assert_ne!(key, other_key);
+    let wrong = run(&[
+        "store", "get", &hash, "--root", store_arg, "--verify", "--key", &other_key,
+    ]);
+    assert_eq!(wrong.status.code(), Some(1), "{}", stderr(&wrong));
 }
 
 #[test]
@@ -1150,7 +1268,8 @@ fn a_signing_seed_can_come_from_a_file() {
         store.to_str().expect("utf8"),
         "--verify",
     ]);
-    assert!(get.status.success(), "{}", stderr(&get));
+    // R2-INF-CLI-02-F3: unpinned --verify exits 3, not 0.
+    assert_eq!(get.status.code(), Some(3), "{}", stderr(&get));
 
     // Two seed sources at once are ambiguous.
     let both = run(&[

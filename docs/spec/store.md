@@ -52,11 +52,13 @@ Store::len() / Store::try_len()
   Secrets inside an image are in the clear at rest: anyone who can read the
   directory can read them. A shared store is a shared secret domain.
 - No secret payload is logged; errors carry `infinity/store` only.
-- A lookup is an existence oracle. `get` reports "object not found" and "object
-  does not match its key" distinctly for local debugging, so a service that sits
-  in front of a store must map every `infinity/store` failure to one response and
-  must not forward `Display`. `contains` is a snapshot and does not reserve the
-  object for a later `get`.
+- `get` reports every failure with the one message
+  "object is absent or unreadable", whether the name is absent, the bytes
+  fail the content-hash check, or the object cannot be read, so a lookup
+  is not an existence oracle. A service that sits in front of a store must
+  map every `infinity/store` failure to one response and must not forward
+  `Display`. `contains` is a snapshot and does not reserve the object for
+  a later `get`.
 - `len` counts regular files named `<64 lowercase hex>.ainf`; `try_len` fails
   when the directory cannot be read, while `len` reports zero.
 

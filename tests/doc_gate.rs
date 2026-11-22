@@ -1494,6 +1494,29 @@ fn store_spec_and_cli_comment_state_the_non_posix_acl_residual() {
         "cli comment must not keep the inverted POSIX-ACL example"
     );
 }
+/// CAND-R2-INF-CLI03-R3-F4: the store spec still claimed the INF-L09
+/// oracle was not closed -- `get` reports "object not found" and "object
+/// does not match its key" distinctly -- while the code collapses every
+/// `get` fault to the one message "object is absent or unreadable"
+/// (`src/store.rs`, `store_read_fault` and the validate/hash-mismatch
+/// paths), the F1 sentence in the same spec already says `get` reports
+/// a substituted object as absent or unreadable, and COMPATIBILITY.md,
+/// the release runbook, and doc_gate already pin that message. This gate
+/// pins the corrected spec wording, so a future maintainer cannot "fix"
+/// the code to match the spec and reopen the store-name existence /
+/// wrong-key oracle.
+#[test]
+fn store_spec_states_the_single_message_get_contract() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("object is absent or unreadable"),
+        "store spec must state that get reports every failure as \"object is absent or unreadable\""
+    );
+    assert!(
+        !spec.contains("does not match its key"),
+        "store spec must not keep the stale claim that get reports a wrong-key object distinctly"
+    );
+}
 
 /// R2-INF-ENC-01 rework 2 (F3/F4): `docs/spec/layout.md` states the blob-table
 /// rule the encoder implements (rework 2, option A -- the 206545b rule):

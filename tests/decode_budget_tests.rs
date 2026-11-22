@@ -16,6 +16,10 @@ use active_infinity::{
     Limits, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
 };
 
+use active_infinity::decode::{
+    decode_annotations, decode_annotations_with, decode_provenance, decode_provenance_with,
+};
+
 /// `DecodeOpts` identical to the default except for the decoded-bytes budget.
 fn with_budget(max_decoded_bytes: u64) -> DecodeOpts {
     DecodeOpts {
@@ -342,4 +346,89 @@ fn inf01_small_shared_strings_still_decode() {
     };
     assert!(decode(&image).is_ok());
     assert!(decode_with(&image, strict).is_ok());
+}
+
+#[test]
+fn r2_dec03r1_annotations_with_enforces_decoded_budget() {
+    // R2-INF-DEC-03 rework 1 (F1, HIGH): one 16 KiB intent string on 500
+    // nodes is 8,192,000 decoded bytes. Before the fix
+    // `decode_annotations_with` returned Ok with all 500 annotations under
+    // a 1 MiB budget while `decode_with` refused; the budget now trips
+    // before any annotation string is cloned.
+    let text = "a".repeat(16 * 1024);
+    let mut module = InfinityModule::new();
+    let mut ids = Vec::new();
+    for _ in 0..500 {
+        ids.push(module.push(Inode::Null));
+    }
+    for &id in &ids {
+        module.annotate(id, active_infinity::AnnotationKind::Intent(text.clone()));
+    }
+    module.set_root(Some(ids[0]));
+    let image = encode(&module).expect("encode shared-annotation module");
+    validate(&image).expect("the image is structurally valid");
+    // Setup: full decode refuses under the 1 MiB budget (also pinned by
+    // `inf01_annotation_string_charged_per_annotation`).
+    assert_limit(
+        &decode_with(&image, with_budget(1 << 20))
+            .expect_err("a 1 MiB budget must refuse 8,192,000 bytes of annotation strings"),
+    );
+    // The fix: the accessor refuses the same bytes under the same budget,
+    // and the error names the decoded-bytes leg (not just any limit).
+    let err = decode_annotations_with(&image, with_budget(1 << 20)).expect_err(
+        "decode_annotations_with(1 MiB) must refuse 8,192,000 bytes of annotation strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // ... and the no-opts/default path still succeeds: 8,192,000 bytes is
+    // far under the 256 MiB default budget.
+    let anns = decode_annotations(&image).expect("default decode_annotations still succeeds");
+    assert_eq!(anns.len(), 500);
+}
+
+#[test]
+fn r2_dec03r1_provenance_with_enforces_decoded_budget() {
+    // R2-INF-DEC-03 rework 1 (F2, MEDIUM): 100 provenance entries sharing
+    // one 64 KiB `Text` value is 6,553,600 decoded bytes. Before the fix
+    // `decode_provenance_with` returned Ok with all 100 entries under a
+    // 1 MiB budget while `decode_with` refused; the budget now trips before
+    // any provenance string is cloned.
+    let shared = "p".repeat(64 * 1024);
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: Some("budget-test".to_string()),
+        timestamp_ms: 1,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: (0..100)
+            .map(|i| ProvEntry {
+                key: format!("k{i:03}"),
+                value: ProvValue::Text(shared.clone()),
+            })
+            .collect(),
+    }));
+    let image = encode(&module).expect("encode provenance module");
+    validate(&image).expect("the image is structurally valid");
+    assert_limit(
+        &decode_with(&image, with_budget(1 << 20))
+            .expect_err("a 1 MiB budget must refuse 6,553,600 bytes of provenance text"),
+    );
+    let err = decode_provenance_with(&image, with_budget(1 << 20))
+        .expect_err("decode_provenance_with(1 MiB) must refuse 6,553,600 bytes of provenance text");
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // ... and the no-opts/default path still succeeds.
+    let prov = decode_provenance(&image)
+        .expect("default decode_provenance still succeeds")
+        .expect("provenance present");
+    assert_eq!(prov.entries.len(), 100);
 }

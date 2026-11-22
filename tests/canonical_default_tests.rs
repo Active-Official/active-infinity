@@ -21,6 +21,10 @@ use active_infinity::{
     DecodeOpts, InfinityModule, Inode,
 };
 
+use active_infinity::decode::{
+    decode_annotations, decode_annotations_with, decode_provenance, decode_provenance_with,
+};
+
 /// The lenient options: the pre-INF-02 default, for paths that must accept slack.
 fn lenient() -> DecodeOpts {
     DecodeOpts {
@@ -169,4 +173,32 @@ fn inf02_canonical_images_still_decode_by_default() {
     );
     assert!(validate(&bytes).is_ok());
     assert!(validate_canonical(&bytes, active_infinity::Limits::default()).is_ok());
+}
+
+#[test]
+fn inf02_default_accessors_refuse_slack_image() {
+    // R2-INF-DEC-03 rework 1 (F3): the module doc's claim, pinned for the
+    // accessors too. The no-opts accessors run the default canonical proof
+    // and refuse slack, while `_with(verify_canonical: false)` accepts it.
+    let img = slack_image();
+    assert_not_canonical(
+        &decode_provenance(&img).expect_err("default decode_provenance must refuse slack"),
+    );
+    assert_not_canonical(
+        &decode_annotations(&img).expect_err("default decode_annotations must refuse slack"),
+    );
+    assert!(decode_provenance_with(&img, lenient()).is_ok());
+    assert!(decode_annotations_with(&img, lenient()).is_ok());
+    // ... and the flag-cleared shape too: the proof is unconditional.
+    let unflagged = flag_cleared_image();
+    assert_not_canonical(
+        &decode_provenance(&unflagged)
+            .expect_err("default decode_provenance must refuse unflagged"),
+    );
+    assert_not_canonical(
+        &decode_annotations(&unflagged)
+            .expect_err("default decode_annotations must refuse unflagged"),
+    );
+    assert!(decode_provenance_with(&unflagged, lenient()).is_ok());
+    assert!(decode_annotations_with(&unflagged, lenient()).is_ok());
 }

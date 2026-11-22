@@ -668,10 +668,21 @@ pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
 /// The image is validated under `opts` exactly as `decode_with` validates
 /// it, so a caller that decodes strictly can read provenance under the same
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
+/// The decoded-bytes budget is enforced here too, before any cloning
+/// (R2-INF-DEC-03 rework 1).
 pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.
     let validated = Validated::new(bytes, opts)?;
+    // R2-INF-DEC-03 rework 1 (F2): charge the decoded-bytes budget here.
+    // `Validated::new` runs `decode_validated` -- and thus
+    // `check_decoded_budget` -- only as part of the canonical proof, so with
+    // `verify_canonical: false` this accessor used to clone provenance
+    // strings without limit. The call is unconditional, never relying on
+    // the proof as the budget mechanism; it is pure and deterministic, so
+    // on the default path it only repeats a cheap pre-pass next to the
+    // proof's full materialisation + re-encode.
+    check_decoded_budget(&validated)?;
     validated.provenance()
 }
 
@@ -689,8 +700,20 @@ pub fn decode_annotations(bytes: &[u8]) -> Result<Vec<Annotation>> {
 /// The image is validated under `opts` exactly as `decode_with` validates
 /// it, so a caller that decodes strictly can read annotations under the same
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
+/// The decoded-bytes budget is enforced here too, before any cloning
+/// (R2-INF-DEC-03 rework 1).
 pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Annotation>> {
     let validated = Validated::new(bytes, opts)?;
+    // R2-INF-DEC-03 rework 1 (F1, HIGH): charge the decoded-bytes budget
+    // here. `Validated::new` runs `decode_validated` -- and thus
+    // `check_decoded_budget` -- only as part of the canonical proof, so with
+    // `verify_canonical: false` this accessor used to clone annotation
+    // strings without limit (500 x 16 KiB intents = 8,192,000 decoded bytes
+    // under a 1 MiB budget). The call is unconditional, never relying on
+    // the proof as the budget mechanism; it is pure and deterministic, so
+    // on the default path it only repeats a cheap pre-pass next to the
+    // proof's full materialisation + re-encode.
+    check_decoded_budget(&validated)?;
     let mut out = Vec::new();
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (node, kind, a, b) = validated.annotation(index)?;

@@ -19,7 +19,7 @@
 // hand-written public surface.
 #![allow(missing_docs)]
 
-use crate::canonical::{prepare, Prepared};
+use crate::canonical::{prepare_with_limits, Prepared};
 use crate::error::{Error, Result};
 use crate::ir::{
     AnnotationKind, Constraint, InfinityModule, Inode, InterpPart, PatchOp, ProvValue, Provenance,
@@ -91,6 +91,32 @@ pub fn encode_with(module: &InfinityModule, opts: EncodeOpts) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// Encode a module under the caller's `limits` (R2-INF-ENC-02).
+///
+/// `encode` enforces the default profile; this is the strict-profile
+/// (and raised-ceiling) entry point. The limits are enforced in
+/// `prepare` -- the input-arena ceilings, the post-promotion depth, and
+/// every prepared count and byte total -- and on the emitted tables in
+/// `encode_prepared_into`, so the image this returns decodes under
+/// `decode_with` with the same `limits`, modulo the
+/// decode-materialisation budget (`max_decoded_bytes`, INF-01). A module
+/// past any ceiling is refused with `Error::Limit` naming the kind
+/// (or `Error::Depth` for depth), mirroring the decoder's refusal for
+/// the same shape. A zero ceiling is an argument error
+/// (`Error::InvalidArgument`), not a limit.
+///
+/// `EncodeOpts` carries no `limits` field on purpose: the struct is
+/// constructed literally across the tree (and downstream), it is not
+/// `#[non_exhaustive]`, and a new field would break every literal
+/// construction without a major version to carry it -- the versioning
+/// freeze forbids that. The limits travel as a function argument
+/// instead, mirroring how `decode_with` carries them in `DecodeOpts`.
+pub fn encode_with_limits(module: &InfinityModule, limits: Limits) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_into_with_limits(module, &mut out, limits)?;
+    Ok(out)
+}
+
 /// Encode into an existing buffer, reusing its capacity.
 ///
 /// The buffer is cleared and refilled. A caller that encodes repeatedly (a
@@ -119,6 +145,31 @@ pub fn encode_into_with(
     out: &mut Vec<u8>,
     opts: EncodeOpts,
 ) -> Result<()> {
+    encode_into_with_opts_limits(module, out, opts, Limits::default())
+}
+
+/// Encode into an existing buffer under the caller's `limits`
+/// (R2-INF-ENC-02).
+///
+/// The buffer-reuse contract is the same as [`encode_into_with`]: the
+/// buffer is cleared and refilled, and on error it is left empty
+/// (INF-L06). The limits are the same profile `encode_with_limits`
+/// enforces; see its docs for the refusal contract.
+pub fn encode_into_with_limits(
+    module: &InfinityModule,
+    out: &mut Vec<u8>,
+    limits: Limits,
+) -> Result<()> {
+    encode_into_with_opts_limits(module, out, EncodeOpts::default(), limits)
+}
+
+/// Shared core for [`encode_into_with`] and [`encode_into_with_limits`].
+fn encode_into_with_opts_limits(
+    module: &InfinityModule,
+    out: &mut Vec<u8>,
+    opts: EncodeOpts,
+    limits: Limits,
+) -> Result<()> {
     // INF-L06: clear first, before anything can fail. On a `prepare()`
     // failure this used to return `Err` with `out` still holding the
     // previous image — a caller that read `out` without checking the `Err`
@@ -126,14 +177,17 @@ pub fn encode_into_with(
     // module. Clearing preserves capacity, so the buffer-reuse contract is
     // unchanged; only the bytes go.
     out.clear();
+    // A zero ceiling is an argument error, checked after the clear so a
+    // refusal still leaves `out` empty (INF-L06).
+    limits.check()?;
     if !opts.drop_unreachable {
         module.check_reachable()?;
     }
-    let prepared = prepare(module)?;
+    let prepared = prepare_with_limits(module, limits)?;
     // The exact-size check runs inside `encode_prepared_into` (INF-L05):
     // it needs the built node tables, so it cannot run here, but it still
     // runs before the encoder allocates the image itself.
-    match encode_prepared_into(&prepared, opts, out) {
+    match encode_prepared_into(&prepared, opts, limits, out) {
         Ok(()) => Ok(()),
         Err(err) => {
             // INF-L06: emission can still fail after writing has begun (an
@@ -274,17 +328,23 @@ fn size_pad(len: u64) -> u64 {
 /// would be a second ~4 GiB. The final `u32::try_from(image.len())` in
 /// `encode_prepared_into` stays as the exact-size backstop.
 ///
-/// The size is also refused against the default decode ceiling
-/// (CAND-CANON03-NF-R1-F1): an image past the default max_total_bytes
-/// (1 GiB) is refused with [`Error::Limit`] (kind "total bytes") -- the
-/// same kind the decoder uses -- before the encoder allocates it.
-/// `prepare` already bounds the node count at the default max_nodes;
-/// without this ceiling a caller-built module could still buy a
-/// multi-gigabyte image the default decoder refuses. The pure
-/// arithmetic half ([`image_size_from_counts`]) is unchanged: it still
-/// answers the u32 offset-space question alone, and its boundary tests
-/// still pin the 4 GiB limit.
-fn exact_image_size(prepared: &Prepared, tables: &NodeTables, edges: &[(u32, u32)]) -> Result<u64> {
+/// The size is also refused against the caller's decode ceiling
+/// (CAND-CANON03-NF-R1-F1; R2-INF-ENC-02 threads the caller's limits
+/// through): an image past `max_total_bytes` (1 GiB at the defaults) is
+/// refused with [`Error::Limit`] (kind "total bytes") -- the same kind
+/// the decoder uses -- before the encoder allocates it.
+/// `prepare_with_limits` already bounds the node count at the caller's
+/// `max_nodes`; without this ceiling a caller-built module could still
+/// buy a multi-gigabyte image the decoder refuses. The pure arithmetic
+/// half ([`image_size_from_counts`]) is unchanged: it still answers the
+/// u32 offset-space question alone, and its boundary tests still pin
+/// the 4 GiB limit.
+fn exact_image_size(
+    prepared: &Prepared,
+    tables: &NodeTables,
+    edges: &[(u32, u32)],
+    limits: Limits,
+) -> Result<u64> {
     let mut counts = ImageSizeCounts {
         nodes: prepared.nodes.len() as u64,
         children: tables.children.len() as u64,
@@ -329,21 +389,102 @@ fn exact_image_size(prepared: &Prepared, tables: &NodeTables, edges: &[(u32, u32
         None => 0,
     };
     let total = image_size_from_counts(&counts)?;
-    check_total_bytes(total)?;
+    check_total_bytes(total, limits)?;
     Ok(total)
 }
 
-/// Refuse an exact image size past the default decode ceiling.
+/// Refuse an exact image size past the caller's decode ceiling.
 ///
 /// Kept separate from [`exact_image_size`] so the boundary is
 /// unit-testable without building a gigabyte module. The kind matches
-/// the decoder's own total-bytes refusal (`src/validate.rs`).
-fn check_total_bytes(total: u64) -> Result<()> {
-    let limit = Limits::default().max_total_bytes;
+/// the decoder's own total-bytes refusal (`src/validate.rs`). The
+/// ceiling is the caller's `limits.max_total_bytes` (R2-INF-ENC-02): a
+/// raised-limits encode must not still refuse at the 1 GiB default.
+fn check_total_bytes(total: u64, limits: Limits) -> Result<()> {
+    let limit = limits.max_total_bytes;
     if total > limit {
         return Err(Error::Limit {
             kind: "total bytes",
             limit,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse an image whose emitted table counts the decoder would refuse
+/// under `limits` (R2-INF-ENC-02).
+///
+/// Runs in `encode_prepared_into`, after `build_node_tables` and
+/// `derive_edges`, from the same numbers emission writes -- so the
+/// counts checked are exactly the counts the header will carry. The
+/// `Prepared`-held counts live in `check_prepared_limits`
+/// (`src/canonical.rs`); only the counts that need the built tables
+/// are checked here: children, fields, parts, aux (node-table aux plus
+/// every type's aux -- the same sum `exact_image_size` charges) and the
+/// derived edges. The working-bytes bound closes the list: it is a pure
+/// function of the header counts (`layout::working_bytes_bound`, shared
+/// with `validate_working_bytes`), so a module that passes it here
+/// passes the validator's admission check too.
+///
+/// The checks run in `validate_counts` section order, then the working
+/// bytes (the decoder checks the working bound right after the counts),
+/// so a module that violates several ceilings reports the same first
+/// kind the decoder would -- modulo the prepare-level checks, which run
+/// before the total-bytes check here (see `check_prepared_limits`).
+fn check_emitted_limits(
+    prepared: &Prepared,
+    tables: &NodeTables,
+    edges: &[(u32, u32)],
+    limits: Limits,
+) -> Result<()> {
+    fn refuse_if_over(count: u64, limit: u64, kind: &'static str) -> Result<()> {
+        if count > limit {
+            return Err(Error::Limit { kind, limit });
+        }
+        Ok(())
+    }
+    refuse_if_over(
+        tables.children.len() as u64,
+        limits.max_children as u64,
+        "children",
+    )?;
+    refuse_if_over(
+        tables.fields.len() as u64,
+        limits.max_fields as u64,
+        "fields",
+    )?;
+    refuse_if_over(tables.parts.len() as u64, limits.max_parts as u64, "parts")?;
+    refuse_if_over(edges.len() as u64, limits.max_edges as u64, "edges")?;
+    let aux = tables.aux.len() as u64
+        + prepared
+            .types
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.aux.len() as u64));
+    refuse_if_over(aux, limits.max_aux as u64, "aux")?;
+    // The provenance section count is a byte length, not an entry count
+    // (see `exact_image_size`): header plus one entry record each.
+    let prov_bytes = match &prepared.provenance {
+        Some(prov) => (PROV_HEADER_SIZE as u64)
+            .saturating_add((prov.entries.len() as u64).saturating_mul(PROV_ENTRY_SIZE as u64)),
+        None => 0,
+    };
+    let bound = crate::layout::working_bytes_bound(crate::layout::WorkingBytesCounts {
+        nodes: prepared.nodes.len() as u64,
+        children: tables.children.len() as u64,
+        fields: tables.fields.len() as u64,
+        parts: tables.parts.len() as u64,
+        edges: edges.len() as u64,
+        aux,
+        // The bindings section count includes the root entry the wire
+        // always writes first.
+        bindings: prepared.bindings.len() as u64 + 1,
+        annotations: prepared.annotations.len() as u64,
+        prov_bytes,
+    });
+    if bound > limits.max_working_bytes {
+        return Err(Error::Limit {
+            kind: "working bytes",
+            limit: limits.max_working_bytes,
         });
     }
     Ok(())
@@ -442,9 +583,16 @@ where
 }
 
 /// Encode an already-prepared module.
+///
+/// `limits` is the profile the image must decode under: the exact size
+/// is refused past `max_total_bytes` and the emitted table counts past
+/// their ceilings (see `check_emitted_limits`), before any bytes are
+/// written. Callers that prepared with `prepare` (default limits) pass
+/// `Limits::default()` here.
 pub(crate) fn encode_prepared_into(
     prepared: &Prepared,
     opts: EncodeOpts,
+    limits: Limits,
     image: &mut Vec<u8>,
 ) -> Result<()> {
     let mut header = Header {
@@ -485,7 +633,8 @@ pub(crate) fn encode_prepared_into(
     // here — moved up from the edges section, where they were previously
     // computed — because the size check needs their count.
     let edges = derive_edges(prepared);
-    exact_image_size(prepared, &tables, &edges)?;
+    exact_image_size(prepared, &tables, &edges, limits)?;
+    check_emitted_limits(prepared, &tables, &edges, limits)?;
 
     let capacity = HEADER_SIZE + prepared.nodes.len() * NODE_RECORD_SIZE;
     image.clear();
@@ -1308,10 +1457,12 @@ mod tests {
     /// Estimated size of `module` through the same path `encode` takes:
     /// prepare, build the node tables, derive the edges, exact-size.
     fn estimated_len(module: &InfinityModule) -> u64 {
-        let prepared = prepare(module).expect("test module must prepare");
+        let prepared =
+            prepare_with_limits(module, Limits::default()).expect("test module must prepare");
         let tables = build_node_tables(&prepared).expect("test module must build tables");
         let edges = derive_edges(&prepared);
-        exact_image_size(&prepared, &tables, &edges).expect("test module must fit")
+        exact_image_size(&prepared, &tables, &edges, Limits::default())
+            .expect("test module must fit")
     }
 
     /// Assert the estimate equals the emitted image length, and that the
@@ -1689,10 +1840,13 @@ mod tests {
         // past the default max_total_bytes with infinity/limit (kind
         // "total bytes") before the encoder allocates it. The boundary
         // is pinned here without building a gigabyte module; the
-        // end-to-end refusal is probed in the fix record.
-        let limit = Limits::default().max_total_bytes;
-        assert!(check_total_bytes(limit).is_ok());
-        match check_total_bytes(limit + 1) {
+        // end-to-end refusal is probed in the fix record. R2-INF-ENC-02:
+        // the ceiling is the caller's limits, so a raised ceiling admits
+        // the same size.
+        let limits = Limits::default();
+        let limit = limits.max_total_bytes;
+        assert!(check_total_bytes(limit, limits).is_ok());
+        match check_total_bytes(limit + 1, limits) {
             Err(Error::Limit { kind, limit: got }) => {
                 assert_eq!(kind, "total bytes");
                 assert_eq!(got, limit);
@@ -1701,6 +1855,14 @@ mod tests {
                 "one byte past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
             ),
         }
+        // Raised ceiling: one byte past the default is inside a doubled one.
+        let raised = Limits {
+            max_total_bytes: limit * 2,
+            ..limits
+        };
+        assert!(check_total_bytes(limit + 1, raised).is_ok());
+        assert!(check_total_bytes(limit * 2, raised).is_ok());
+        assert!(check_total_bytes(limit * 2 + 1, raised).is_err());
     }
 
     /// A `Prepared` whose only content is one blob entry declaring a
@@ -1758,12 +1920,22 @@ mod tests {
         let tables = empty_tables();
         let edges: &[(u32, u32)] = &[];
         assert_eq!(
-            exact_image_size(&over_ceiling_prepared(payload), &tables, edges),
+            exact_image_size(
+                &over_ceiling_prepared(payload),
+                &tables,
+                edges,
+                Limits::default()
+            ),
             Ok(limit),
             "an image exactly at the total-bytes ceiling fits"
         );
-        let error = exact_image_size(&over_ceiling_prepared(payload + 8), &tables, edges)
-            .expect_err("8 bytes past the total-bytes ceiling must refuse");
+        let error = exact_image_size(
+            &over_ceiling_prepared(payload + 8),
+            &tables,
+            edges,
+            Limits::default(),
+        )
+        .expect_err("8 bytes past the total-bytes ceiling must refuse");
         assert_eq!(error.code(), "infinity/limit", "{error:?}");
         match error {
             Error::Limit { kind, limit: got } => {
@@ -1799,8 +1971,13 @@ mod tests {
         let limit = Limits::default().max_total_bytes;
         let prepared = over_ceiling_prepared(payload_at_total_bytes_ceiling() + 8);
         let mut image = Vec::new();
-        let error = encode_prepared_into(&prepared, EncodeOpts::default(), &mut image)
-            .expect_err("an image past the total-bytes ceiling must be refused");
+        let error = encode_prepared_into(
+            &prepared,
+            EncodeOpts::default(),
+            Limits::default(),
+            &mut image,
+        )
+        .expect_err("an image past the total-bytes ceiling must be refused");
         assert!(
             image.is_empty(),
             "a refused encode must leave no partial image behind"

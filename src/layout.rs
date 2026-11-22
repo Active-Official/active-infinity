@@ -639,6 +639,88 @@ impl Limits {
     }
 }
 
+/// Conservative bound on the transient bytes structural validation of an
+/// image with these header counts allocates (INF-06).
+///
+/// The single implementation of the bound `validate_working_bytes`
+/// (`src/validate.rs`) enforces and the encoder checks before emission
+/// (R2-INF-ENC-02): the two paths must agree exactly, or the encoder
+/// would emit images the validator refuses on `infinity/limit` (kind
+/// `"working bytes"`) -- or refuse images the validator accepts. The
+/// per-term rationale lives on `validate_working_bytes`; the terms here
+/// are transcribed from it verbatim (aux bitmap, `check_types`,
+/// `check_nodes` tag scratch, `check_edges` derived set, one node's
+/// children scratch, reachability bitmap/stack/roots, `bindings()`,
+/// the three Kahn passes, the annotation-expression CSR arrays, the
+/// provenance entries `Vec`, and the 64 KiB fixed allowance).
+///
+/// `bindings` is the bindings SECTION count, root entry included -- the
+/// wire always writes the root entry first, so the span count is
+/// `bindings.len() + 1`. `prov_bytes` is the provenance section's byte
+/// length, not its entry count. All arithmetic is `u64` saturating:
+/// counts are `u32` and every term is a small multiple of a count, so
+/// the sum cannot wrap -- a hostile header can only make the bound
+/// larger, which fails closed.
+/// Header counts the working-bytes bound reads (INF-06).
+///
+/// One struct, not nine arguments: the nine counts travel together from
+/// both call sites (the validator reads them off the header, the encoder
+/// off the prepared tables), and nine parameters trips clippy's
+/// argument cap. `bindings` is the bindings SECTION count, root entry
+/// included; `prov_bytes` is the provenance section's byte length, not
+/// its entry count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkingBytesCounts {
+    pub nodes: u64,
+    pub children: u64,
+    pub fields: u64,
+    pub parts: u64,
+    pub edges: u64,
+    pub aux: u64,
+    pub bindings: u64,
+    pub annotations: u64,
+    pub prov_bytes: u64,
+}
+
+pub(crate) fn working_bytes_bound(counts: WorkingBytesCounts) -> u64 {
+    let WorkingBytesCounts {
+        nodes,
+        children,
+        fields,
+        parts,
+        edges,
+        aux,
+        bindings,
+        annotations,
+        prov_bytes,
+    } = counts;
+    let mut bound: u64 = 0;
+    bound = bound.saturating_add(aux);
+    bound = bound.saturating_add(aux.saturating_mul(8).saturating_mul(2));
+    bound = bound.saturating_add(aux.saturating_mul(4));
+    bound = bound.saturating_add(edges.saturating_mul(8));
+    let widest_table = children.max(fields).max(parts).max(aux);
+    bound = bound.saturating_add(widest_table.saturating_mul(4).saturating_add(8));
+    bound = bound.saturating_add(nodes);
+    bound = bound.saturating_add(nodes.saturating_mul(4));
+    bound = bound.saturating_add(
+        1u64.saturating_add(bindings)
+            .saturating_add(annotations.saturating_mul(2))
+            .saturating_mul(4),
+    );
+    bound = bound.saturating_add(bindings.saturating_mul(24));
+    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
+    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
+    bound = bound.saturating_add(
+        nodes
+            .saturating_mul(24)
+            .saturating_add(annotations.saturating_mul(12)),
+    );
+    bound = bound.saturating_add(prov_bytes / 16 * 64);
+    bound = bound.saturating_add(64 << 10);
+    bound
+}
+
 /// Decode options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeOpts {

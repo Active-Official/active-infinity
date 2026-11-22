@@ -3092,42 +3092,22 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// small multiple of a count, so the sum cannot wrap — a hostile header can
 /// only make the bound larger, which fails closed.
 fn validate_working_bytes(header: &Header, limits: Limits) -> Result<()> {
-    let nodes = header.span(Section::Nodes).count as u64;
-    let children = header.span(Section::Children).count as u64;
-    let fields = header.span(Section::Fields).count as u64;
-    let parts = header.span(Section::Parts).count as u64;
-    let edges = header.span(Section::Edges).count as u64;
-    let aux = header.span(Section::Aux).count as u64;
-    let bindings = header.span(Section::Bindings).count as u64;
-    let annotations = header.span(Section::Annotations).count as u64;
-    // The provenance section count is a byte length, not an entry count.
-    let prov_bytes = header.span(Section::Provenance).count as u64;
-    let mut bound: u64 = 0;
-    // Each phase is added, not maxed: the sum is the conservative bound
-    // (see the doc comment above).
-    bound = bound.saturating_add(aux);
-    bound = bound.saturating_add(aux.saturating_mul(8).saturating_mul(2));
-    bound = bound.saturating_add(aux.saturating_mul(4));
-    bound = bound.saturating_add(edges.saturating_mul(8));
-    let widest_table = children.max(fields).max(parts).max(aux);
-    bound = bound.saturating_add(widest_table.saturating_mul(4).saturating_add(8));
-    bound = bound.saturating_add(nodes);
-    bound = bound.saturating_add(nodes.saturating_mul(4));
-    bound = bound.saturating_add(
-        1u64.saturating_add(bindings)
-            .saturating_add(annotations.saturating_mul(2))
-            .saturating_mul(4),
-    );
-    bound = bound.saturating_add(bindings.saturating_mul(24));
-    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
-    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
-    bound = bound.saturating_add(
-        nodes
-            .saturating_mul(24)
-            .saturating_add(annotations.saturating_mul(12)),
-    );
-    bound = bound.saturating_add(prov_bytes / 16 * 64);
-    bound = bound.saturating_add(64 << 10);
+    // The bound itself lives in `layout::working_bytes_bound` (R2-INF-ENC-02):
+    // the encoder checks the same bound before emission, and the two paths
+    // must agree exactly. Each phase is added, not maxed: the sum is the
+    // conservative bound (see the doc comment above).
+    let bound = crate::layout::working_bytes_bound(crate::layout::WorkingBytesCounts {
+        nodes: header.span(Section::Nodes).count as u64,
+        children: header.span(Section::Children).count as u64,
+        fields: header.span(Section::Fields).count as u64,
+        parts: header.span(Section::Parts).count as u64,
+        edges: header.span(Section::Edges).count as u64,
+        aux: header.span(Section::Aux).count as u64,
+        bindings: header.span(Section::Bindings).count as u64,
+        annotations: header.span(Section::Annotations).count as u64,
+        // The provenance section count is a byte length, not an entry count.
+        prov_bytes: header.span(Section::Provenance).count as u64,
+    });
     if bound > limits.max_working_bytes {
         return Err(Error::Limit {
             kind: "working bytes",

@@ -4,7 +4,9 @@
 //! the code as it stood before the fix.
 
 use active_infinity::layout::{Header, Limits, Section};
-use active_infinity::{encode, validate, validate_with, DecodeOpts, InfinityModule, Inode};
+use active_infinity::{
+    encode, encode_with_limits, validate, validate_with, DecodeOpts, InfinityModule, Inode,
+};
 
 fn image() -> Vec<u8> {
     let mut module = InfinityModule::new();
@@ -204,11 +206,17 @@ fn a_self_loop_is_a_cycle() {
 fn a_detached_blob_size_is_held_to_the_ceiling() {
     // A blob that travels without bytes still declares its size. That claim is
     // part of the module, so it cannot exceed the blob ceiling.
+    //
+    // R2-INF-ENC-02: the ceiling is now held at encode too, so this image
+    // is built with a raised ceiling (600 MiB declared, 1 GiB allowed) and
+    // the test pins the VALIDATE-side check, exactly as before. The
+    // encode-side refusal of the same shape is pinned by
+    // r2_inf_enc_02_tests::r2_inf_enc02_blob_600mib_detached_refused_at_encode.
     let mut module = InfinityModule::new();
     let media = module.push(Inode::Str("application/octet-stream".to_string()));
     let blob = module.push(Inode::Blob {
         hash: [7u8; 32],
-        size: u64::MAX,
+        size: 600 << 20,
         tainted: false,
         media_type: "application/octet-stream".to_string(),
         payload: None,
@@ -217,7 +225,14 @@ fn a_detached_blob_size_is_held_to_the_ceiling() {
         fields: vec![("media".to_string(), media), ("blob".to_string(), blob)],
     });
     module.set_root(Some(root));
-    let bytes = encode(&module).expect("encode");
+    let bytes = encode_with_limits(
+        &module,
+        Limits {
+            max_blob_bytes: 1 << 30,
+            ..Limits::default()
+        },
+    )
+    .expect("encode");
     let error = validate(&bytes).expect_err("an impossible detached size is refused");
     assert_eq!(error.code(), "infinity/limit", "{error:?}");
 }

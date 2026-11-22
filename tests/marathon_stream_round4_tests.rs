@@ -169,8 +169,24 @@ fn an_oversize_delta_is_a_stream_fault() {
     let base = base_module();
     let root = base.root().expect("root");
     let mut encoder = StreamEncoder::new(&base, 4096).expect("encoder");
+    // R2-INF-ENC-02: the fragment must be a VALID module (inside the
+    // decode limits) for the stream layer's own frame ceiling to be the
+    // leg that fires. A single huge string trips the encode-time string
+    // ceiling first, so the oversize payload is a real blob instead:
+    // 64 MiB + 1 KiB of payload sits inside the 512 MiB blob ceiling
+    // and the 1 GiB total ceiling, but its image is past
+    // MAX_FRAME_PAYLOAD, so push_delta still refuses it as a stream
+    // fault.
+    let payload = vec![b'p'; MAX_FRAME_PAYLOAD as usize + 1024];
+    let hash = *blake3::hash(&payload).as_bytes();
     let mut fragment = InfinityModule::new();
-    let big = fragment.push(Inode::Str("x".repeat(MAX_FRAME_PAYLOAD as usize + 64)));
+    let big = fragment.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload),
+    });
     fragment.set_root(Some(big));
     let error = encoder
         .push_delta(

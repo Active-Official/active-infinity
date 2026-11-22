@@ -678,10 +678,12 @@ fn p8_descendant_annotations_break_the_tie() {
 /// budget, plus the 1 MiB aborted-render charge, so the pass refuses a
 /// module whose strings and total bytes are inside `Limits`.
 /// NOTE on the shape: `validate.rs::check_strings` bounds the WHOLE
-/// string heap by `max_string_bytes`, so a max-size string plus any
-/// non-empty annotation text encodes but cannot validate at default
-/// Limits (heap 64 MiB + 9 > 64 MiB) -- a separate pre-existing rule,
-/// not the work budget, and not this finding. The test therefore
+/// string heap by `max_string_bytes`, and R2-INF-ENC-02 holds the same
+/// ceiling at encode -- so the string is sized to leave exactly room
+/// for the intent text, and the heap lands exactly at the maximum
+/// (64 MiB) for every intent. A full max-size string plus any non-empty
+/// intent would exceed the ceiling (heap 64 MiB + 9) and encode now
+/// refuses it with "string bytes", as R2-INF-ENC-02 requires. The test
 /// asserts `encode()` succeeds for the reviewer's shape (the work
 /// budget no longer refuses it), and asserts the full fixed point for
 /// the same shape with an empty intent, whose heap is exactly at the
@@ -692,8 +694,12 @@ fn p8_max_string_with_one_annotation_encodes() {
         let mut module = InfinityModule::new();
         let root = module.push(Inode::Int(0));
         module.set_root(Some(root));
+        // R2-INF-ENC-02: the heap is the big string plus the intent
+        // text, and encode holds it to max_string_bytes -- so the string
+        // leaves exactly room for the intent, and the heap lands exactly
+        // at the maximum for every intent.
         let big = module.push(Inode::Str(
-            "x".repeat(Limits::default().max_string_bytes as usize),
+            "x".repeat(Limits::default().max_string_bytes as usize - intent.len()),
         ));
         let subject = module.push(Inode::Array {
             elements: vec![big],
@@ -703,9 +709,10 @@ fn p8_max_string_with_one_annotation_encodes() {
     };
     // The reviewer's shape: encode must succeed (pre-fix this refused
     // with `infinity/limit` "annotation key work", 64 MiB). NOTE: no
-    // `content_hash_hex` on this image -- it validates at default
-    // Limits, and the heap (64 MiB + 9) exceeds them, so even hashing
-    // refuses; only `encode()` itself is asserted here.
+    // `content_hash_hex` on this image -- only `encode()` itself is
+    // asserted here; the full fixed point is asserted for the
+    // empty-intent shape below, whose heap is also exactly at the
+    // maximum.
     let image = encode(&build("same-rule"))
         .expect("R2-INF-CANON-01 rework 4 #3: a max-size string with one annotation must encode");
     println!("p8 max-string image bytes: {}", image.len());

@@ -49,8 +49,8 @@ use std::process::Command;
 
 use active_infinity::layout::{DIALECT_HASH_GOLDEN, FLAG_ANNOTATIONS, HEADER_SIZE};
 use active_infinity::{
-    encode, hash_image, validate_with, DecodeOpts, Error, InfinityModule, Inode, Limits, ProvEntry,
-    ProvValue, Provenance,
+    encode_with_limits, hash_image, validate_with, DecodeOpts, Error, InfinityModule, Inode,
+    Limits, ProvEntry, ProvValue, Provenance,
 };
 
 /// Structural-only options: hash verified, canonical proof off. The proof is
@@ -910,7 +910,18 @@ fn inf06_provenance_projection_bounded_by_working_budget() {
             .collect(),
         ..Provenance::default()
     }));
-    let image = encode(&module).expect("encode shared-provenance module");
+    // R2-INF-ENC-02: encode enforces the projection bound too, so the
+    // image is built with a raised working budget (1 GiB); the validate
+    // path under test still uses the structural options and still refuses
+    // the ~600 MiB projection.
+    let image = encode_with_limits(
+        &module,
+        Limits {
+            max_working_bytes: 1 << 30,
+            ..Limits::default()
+        },
+    )
+    .expect("encode shared-provenance module");
     assert!(
         image.len() < 2 * 1024 * 1024,
         "the image must stay small: {}",

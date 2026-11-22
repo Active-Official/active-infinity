@@ -12,9 +12,9 @@
 //! accounting ever regresses to counting direct references only.
 
 use active_infinity::{
-    decode, decode_with, encode, validate, validate_with, DecodeOpts, InfinityModule, Inode,
-    Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec,
-    UnitTag,
+    decode, decode_with, encode, encode_with_limits, validate, validate_with, DecodeOpts,
+    InfinityModule, Inode, Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec,
+    SecretBytes, TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -561,7 +561,18 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
             })
             .collect(),
     }));
-    let image = encode(&module).expect("encode provenance flood module");
+    // R2-INF-ENC-02: encode enforces the provenance ceiling too, so the
+    // flood module is built with the same raised max_prov_bytes the decode
+    // profile below uses (2 MiB). The decoded-budget leg under test is
+    // unchanged, and the bytes are identical to a default encode.
+    let image = encode_with_limits(
+        &module,
+        Limits {
+            max_prov_bytes: 2 << 20,
+            ..Limits::default()
+        },
+    )
+    .expect("encode provenance flood module");
     assert!(
         image.len() < 2_500_000,
         "image must stay small: {}",

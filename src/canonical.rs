@@ -37,9 +37,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::{Error, Result};
 use crate::ir::{
     Annotation, AnnotationKind, Constraint, InfinityModule, Inode, InterpPart, NodeId, PatchOp,
-    ProvValue, Provenance, SchemaFieldSpec, TypeSpec,
+    ProvEntry, ProvValue, Provenance, SchemaFieldSpec, TypeSpec,
 };
-use crate::layout::{canonical_f64, Limits};
+use crate::layout::{canonical_f64, Limits, PROV_ENTRY_SIZE, PROV_HEADER_SIZE};
 use crate::unit::UnitTag;
 
 /// Deduplication key for a type table entry: code plus its aux payload.
@@ -557,21 +557,41 @@ fn check_annotation_graph(nodes: &[Inode], annotations: &[Annotation]) -> Result
 }
 
 /// Canonicalize `module` into an index-resolved [`Prepared`] module.
+///
+/// The ceilings are the decoder's defaults: see [`prepare_with_limits`].
 pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
-    // The ceilings are the decoder's defaults (INF-09): a `0` depth used
-    // to mean "no ceiling", so encode accepted modules deeper than
-    // `Limits::default().max_depth` that the default decoder then
-    // refused. Encode now refuses them first, with `infinity/depth`.
-    // The node ceiling is the same rule (CAND-CANON03-NF-R1-F1): it was
-    // `u32::MAX`, so a caller-built module with more than the default
-    // `max_nodes` (4M) bought unbounded `prepare` work and an image the
-    // default decoder refuses. Encode now refuses it first, with
-    // `infinity/limit` (kind "nodes"). The output size gets the same
-    // treatment in `exact_image_size` (kind "total bytes").
-    module.validate_structure(
-        Limits::default().max_nodes as u64,
-        Limits::default().max_depth,
-    )?;
+    prepare_with_limits(module, Limits::default())
+}
+
+/// Canonicalize `module` into an index-resolved [`Prepared`] module under
+/// the caller's `limits` (R2-INF-ENC-02).
+///
+/// The default path (`prepare`, and therefore `encode`) uses
+/// `Limits::default()`; `encode_with_limits` passes the caller's
+/// profile through, so a strict-profile encoding is refused here instead
+/// of producing an image the strict decoder refuses. The limits bound
+/// the input arena first (`validate_structure`), the post-promotion
+/// depth (`check_combined_depth`), and -- at the end, on the finished
+/// tables -- every prepared count and byte total
+/// (`check_prepared_limits`); the table counts that need the built node
+/// tables (children, fields, parts, aux, edges) and the working-bytes
+/// bound are checked in `encode_prepared_into` (`src/encode.rs`).
+pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Result<Prepared> {
+    // A zero anywhere is an argument error, not a limit the encoder
+    // discovers later (the same rule `Limits::check` enforces for the
+    // decoder -- see `Validated::new`).
+    limits.check()?;
+    // The ceilings are the caller's (INF-09): a `0` depth used to mean
+    // "no ceiling", so encode accepted modules deeper than
+    // `limits.max_depth` that the decoder then refused. Encode now
+    // refuses them first, with `infinity/depth`. The node ceiling is the
+    // same rule (CAND-CANON03-NF-R1-F1): it was `u32::MAX`, so a
+    // caller-built module with more than `max_nodes` (4M at the defaults)
+    // bought unbounded `prepare` work and an image the decoder refuses.
+    // Encode now refuses it first, with `infinity/limit` (kind "nodes").
+    // The output size gets the same treatment in `exact_image_size`
+    // (kind "total bytes").
+    module.validate_structure(limits.max_nodes as u64, limits.max_depth)?;
 
     // 1. Normalize node contents in place (field order, float bits).
     let canonical_nodes: Vec<Inode> = module.nodes().iter().map(normalize).collect();
@@ -732,11 +752,7 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // annotations the order is derived from, after promotion and the
     // annotation-graph check, and returns `Error::Depth` before the order
     // is derived.
-    check_combined_depth(
-        &canonical_nodes,
-        &deduped_annotations,
-        Limits::default().max_depth,
-    )?;
+    check_combined_depth(&canonical_nodes, &deduped_annotations, limits.max_depth)?;
     // 2. Pre-order numbering from the roots.
     let order = canonical_order(&canonical_nodes, module, &deduped_annotations)?;
     // R2-INF-CANON-03 (a): `promote_secret_locators` collects fragments
@@ -1278,7 +1294,213 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
         hash_index,
         number_index,
     };
+    check_prepared_limits(&prepared, limits)?;
     Ok(prepared)
+}
+
+/// Refuse a prepared module whose emitted tables the decoder would refuse
+/// under `limits` (R2-INF-ENC-02).
+///
+/// `prepare` used to enforce only the node count and the depth of the
+/// INPUT arena (`validate_structure`) plus the post-promotion depth
+/// (`check_combined_depth`): every other decode ceiling -- one 600 MiB
+/// detached blob, one 17 MiB secret, one 65 MiB string, 5,000 provenance
+/// entries, 65,537 extensions, 65,537 units -- encoded `Ok` and was
+/// refused by default `decode()`. The check runs here, on the
+/// already-canonical `Prepared` tables, so the numbers checked are
+/// exactly the numbers that will be emitted and that the decoder will
+/// count; a module that passes is decodable under the same profile by
+/// construction, modulo the decode-materialisation budget
+/// (`max_decoded_bytes`, INF-01) -- which bounds what `decode_validated`
+/// clones, not the image shape, and is not an encode-time property.
+///
+/// The kinds mirror the decoder's FIRST refusal for the same shape, so a
+/// test asserting the decoder's kind sees the same kind from the
+/// encoder: section counts use the section name, exactly as
+/// `validate_counts` reports them (`"nodes"`, `"strings"`, `"blobs"`,
+/// `"annotations"`, `"units"`, `"types"`, `"numbers"`, `"secrets"`,
+/// `"hashes"`, `"extensions"`, `"bindings"`); the provenance section
+/// byte length uses `"provenance"`, because `validate_counts` runs
+/// before `check_provenance` and reports the section name first; the
+/// byte totals use the detailed checks' kinds (`"string bytes"`,
+/// `"blob bytes"`, `"blob size"`, `"secret bytes"`, `"provenance
+/// entries"`); the provenance projection uses `"provenance projection
+/// bytes"` with the `max_working_bytes` ceiling, exactly as
+/// `check_provenance` charges it. The checks run in `validate_counts`
+/// section order (nodes, strings, blobs, annotations, units, types,
+/// numbers, secrets, provenance, hashes, extensions, bindings), with
+/// each section's byte totals right after its count, so a module that
+/// violates several ceilings reports the same first kind the decoder
+/// would -- except for `"total bytes"`, which the decoder checks before
+/// the counts but the encoder can only compute once the node tables are
+/// built (`exact_image_size`), and `"working bytes"`, which the encoder
+/// checks with the tables in `check_emitted_limits` (`src/encode.rs`).
+/// Both still refuse; only the reported first kind can differ when a
+/// module violates several ceilings at once.
+///
+/// Counts the emitted tables do not carry are NOT checked here:
+/// children, fields, parts, aux and edges need the built node tables,
+/// so `check_emitted_limits` (`src/encode.rs`) checks them after
+/// `build_node_tables` / `derive_edges`, from the same numbers emission
+/// writes. Depth is checked mid-`prepare` by `check_combined_depth`,
+/// on the post-promotion nodes. The node count IS checked here, on the
+/// prepared nodes: promotion appends `Secret` nodes (one per literal
+/// part of an interpolated locator), so the prepared count can exceed
+/// the input count `validate_structure` saw (CAND-CANON03-NF-R1-F1 F3:
+/// a 3-node module with a 2-part interpolated locator emits 5 nodes).
+fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
+    // One helper per refusal, so the kind and the limit travel together
+    // and a new ceiling cannot silently report the wrong one.
+    fn refuse_if_over(count: u64, limit: u64, kind: &'static str) -> Result<()> {
+        if count > limit {
+            return Err(Error::Limit { kind, limit });
+        }
+        Ok(())
+    }
+    refuse_if_over(
+        prepared.nodes.len() as u64,
+        limits.max_nodes as u64,
+        "nodes",
+    )?;
+    refuse_if_over(
+        prepared.strings.len() as u64,
+        limits.max_strings as u64,
+        "strings",
+    )?;
+    let mut string_bytes: u64 = 0;
+    for text in &prepared.strings {
+        string_bytes = string_bytes.saturating_add(text.len() as u64);
+    }
+    refuse_if_over(string_bytes, limits.max_string_bytes as u64, "string bytes")?;
+    refuse_if_over(
+        prepared.blobs.len() as u64,
+        limits.max_blobs as u64,
+        "blobs",
+    )?;
+    // The payload total is checked before any declared size: the decoder
+    // walks the blob table ("blob bytes", validate.rs ~1390) before it
+    // checks each node's declared size ("blob size", validate.rs ~1968),
+    // so a payload blob over the ceiling -- whose size and bytes are the
+    // same number, a double violation by construction -- is refused as
+    // "blob bytes" on both sides.
+    let mut blob_bytes: u64 = 0;
+    for blob in &prepared.blobs {
+        if blob.has_payload {
+            blob_bytes = blob_bytes.saturating_add(blob.payload_len);
+        }
+    }
+    refuse_if_over(blob_bytes, limits.max_blob_bytes as u64, "blob bytes")?;
+    // The declared size is held to the same ceiling as a materialised
+    // payload (see the decoder's node check): a detached blob may declare
+    // its full size, and that claim is part of the module. The size is
+    // read off the NODES, not the blob table: two detached blobs sharing
+    // one hash merge into one table entry (R2-INF-ENC-01), so the entry's
+    // stored size is the survivor's, while each node's declared size is
+    // what the decoder's node check reads.
+    for node in &prepared.nodes {
+        if let Inode::Blob { size, .. } = node {
+            refuse_if_over(*size, limits.max_blob_bytes as u64, "blob size")?;
+        }
+    }
+    refuse_if_over(
+        prepared.annotations.len() as u64,
+        limits.max_annotations as u64,
+        "annotations",
+    )?;
+    refuse_if_over(
+        prepared.units.len() as u64,
+        limits.max_units as u64,
+        "units",
+    )?;
+    refuse_if_over(
+        prepared.types.len() as u64,
+        limits.max_types as u64,
+        "types",
+    )?;
+    refuse_if_over(
+        prepared.numbers.len() as u64,
+        limits.max_numbers as u64,
+        "numbers",
+    )?;
+    refuse_if_over(
+        prepared.secret_count() as u64,
+        limits.max_secrets as u64,
+        "secrets",
+    )?;
+    let mut secret_bytes: u64 = 0;
+    for bytes in prepared.secret_bytes() {
+        secret_bytes = secret_bytes.saturating_add(bytes.len() as u64);
+    }
+    refuse_if_over(secret_bytes, limits.max_secret_bytes as u64, "secret bytes")?;
+    // The provenance section count is a byte length, not an entry count
+    // (see `encode_provenance`): header plus one entry record each.
+    let (prov_bytes, prov_entries) = match &prepared.provenance {
+        Some(prov) => (
+            (PROV_HEADER_SIZE as u64)
+                .saturating_add((prov.entries.len() as u64).saturating_mul(PROV_ENTRY_SIZE as u64)),
+            prov.entries.len() as u64,
+        ),
+        None => (0, 0),
+    };
+    refuse_if_over(prov_bytes, limits.max_prov_bytes as u64, "provenance")?;
+    refuse_if_over(
+        prov_entries,
+        limits.max_prov_entries as u64,
+        "provenance entries",
+    )?;
+    refuse_if_over(
+        prepared.hashes.len() as u64,
+        limits.max_hashes as u64,
+        "hashes",
+    )?;
+    refuse_if_over(
+        prepared.extensions.len() as u64,
+        limits.max_extensions as u64,
+        "extensions",
+    )?;
+    // The bindings section count includes the root entry the wire always
+    // writes first, so the span count is one past the binding count.
+    refuse_if_over(
+        prepared.bindings.len() as u64 + 1,
+        limits.max_bindings as u64,
+        "bindings",
+    )?;
+    // The provenance projection (`check_provenance`): the bytes
+    // `provenance()` would materialise -- producer, model and tool up
+    // front, then one key plus one `Text` value plus one `ProvEntry`
+    // struct per entry. A flood of entries sharing one long string
+    // projects far past the string heap, so the section byte ceiling
+    // above does not imply this one. Charged exactly as the decoder
+    // charges it, against the same `max_working_bytes` ceiling.
+    if let Some(prov) = &prepared.provenance {
+        let mut projected: u64 = 0;
+        for text in [&prov.producer, &prov.model, &prov.tool]
+            .into_iter()
+            .flatten()
+        {
+            projected = projected.saturating_add(text.len() as u64);
+        }
+        if projected > limits.max_working_bytes {
+            return Err(Error::Limit {
+                kind: "provenance projection bytes",
+                limit: limits.max_working_bytes,
+            });
+        }
+        for entry in &prov.entries {
+            projected = projected.saturating_add(entry.key.len() as u64);
+            if let ProvValue::Text(text) = &entry.value {
+                projected = projected.saturating_add(text.len() as u64);
+            }
+            projected = projected.saturating_add(std::mem::size_of::<ProvEntry>() as u64);
+            if projected > limits.max_working_bytes {
+                return Err(Error::Limit {
+                    kind: "provenance projection bytes",
+                    limit: limits.max_working_bytes,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn normalize(node: &Inode) -> Inode {
@@ -2769,10 +2991,10 @@ pub(crate) const MAX_ANNOTATION_SIGNATURE_DEPTH: usize = 128;
 /// them; and an aborted attempt is charged only up to the render
 /// budget, because the single giant push that trips the budget is never
 /// copied into the buffer (rework 3 finding #4). The budget is a fixed
-/// per-pass constant, not derived from `Limits`: `encode` takes
-/// `EncodeOpts`, not `Limits`, and `prepare()` uses
-/// `Limits::default()`, so no caller-supplied limit reaches this pass
-/// -- a derivation would only re-pick the constant.
+/// per-pass constant, not derived from `Limits`: `encode_with_limits`
+/// carries caller limits for the image-shape ceilings, but this work
+/// budget is calibrated, not derived -- a derivation would only re-pick
+/// the constant.
 ///
 /// The 80 MiB value is calibrated, not inherited (rework 4 finding #3,
 /// MEDIUM): 64 MiB refused legitimate modules inside `Limits` -- a
@@ -6947,6 +7169,7 @@ mod framed_secret_digest_memo_tests {
         crate::encode::encode_prepared_into(
             &prepared,
             crate::layout::EncodeOpts::default(),
+            crate::layout::Limits::default(),
             &mut image,
         )
         .expect("the hand-built image must emit");

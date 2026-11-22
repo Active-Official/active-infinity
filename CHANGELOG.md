@@ -474,6 +474,12 @@
 
 ### Added
 
+- `decode_provenance_with` and `decode_annotations_with` take the caller's
+  `DecodeOpts` (R2-INF-DEC-03). `decode_provenance` and `decode_annotations`
+  silently validated under the default limits, so a caller that decodes
+  strictly could not refuse an over-limit image through these cheap metadata
+  reads; the no-opts versions now delegate to the `_with` variants with
+  `DecodeOpts::default()`, so their behaviour is unchanged.
 - `Store::try_len` reports a store directory that cannot be read instead of
   counting it as empty.
 - `canonical::remap_node` is public. Projecting a module into a smaller arena

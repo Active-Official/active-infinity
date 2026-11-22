@@ -648,7 +648,9 @@ pub struct DecodeOpts {
     /// canonical encoding of its content carries the canonical flag.
     /// On by default (INF-02): every untrusted-input entry point (`decode`,
     /// `validate`, `decode_provenance`, `decode_annotations`,
-    /// `content_hash`) proves canonicality, so a structurally valid image
+    /// `content_hash`, and the `_with` variants of each, which apply the
+    /// caller's `DecodeOpts` instead of the defaults) proves canonicality,
+    /// so a structurally valid image
     /// carrying slack (unreferenced strings/blobs/types) or a false
     /// `FLAG_CANONICAL` is refused with `infinity/not-canonical` instead of
     /// being silently accepted and re-addressed on re-encode. Trusted or

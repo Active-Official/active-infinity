@@ -655,16 +655,42 @@ fn decode_type(validated: &Validated<'_>, index: u32) -> Result<TypeSpec> {
 }
 
 /// Decode only the provenance block (cheap metadata read).
+///
+/// Uses the default decode options (`DecodeOpts::default()`): the caller's
+/// limits are NOT applied. Use `decode_provenance_with` when the image must
+/// be refused under limits stricter than the defaults (R2-INF-DEC-03).
 pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
+    decode_provenance_with(bytes, DecodeOpts::default())
+}
+
+/// Decode only the provenance block (cheap metadata read) with explicit options.
+///
+/// The image is validated under `opts` exactly as `decode_with` validates
+/// it, so a caller that decodes strictly can read provenance under the same
+/// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
+pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.
-    let validated = Validated::new(bytes, DecodeOpts::default())?;
+    let validated = Validated::new(bytes, opts)?;
     validated.provenance()
 }
 
 /// Decode only the annotations (cheap metadata read).
+///
+/// Uses the default decode options (`DecodeOpts::default()`): the caller's
+/// limits are NOT applied. Use `decode_annotations_with` when the image must
+/// be refused under limits stricter than the defaults (R2-INF-DEC-03).
 pub fn decode_annotations(bytes: &[u8]) -> Result<Vec<Annotation>> {
-    let validated = Validated::new(bytes, DecodeOpts::default())?;
+    decode_annotations_with(bytes, DecodeOpts::default())
+}
+
+/// Decode only the annotations (cheap metadata read) with explicit options.
+///
+/// The image is validated under `opts` exactly as `decode_with` validates
+/// it, so a caller that decodes strictly can read annotations under the same
+/// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
+pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Annotation>> {
+    let validated = Validated::new(bytes, opts)?;
     let mut out = Vec::new();
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (node, kind, a, b) = validated.annotation(index)?;

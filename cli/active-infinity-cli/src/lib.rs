@@ -88,8 +88,41 @@ fn print_line(line: &str) -> Result<(), String> {
 /// notes and the binary's error line in `main.rs` (R2-INF-CLI-02-F3 rework 1)
 /// plus the encode / dict-train / bench notes and the three signing warnings
 /// (CAND-R2-INF-CLI02-R1-F5, this fix). No `eprintln!` remains in the CLI.
+/// A note is one line: a caller-supplied value interpolated into a note
+/// must go through `escape_note_arg` first, or a newline in a path splits
+/// the note and can forge a `note:` line on the same stream
+/// (CAND-R2-INF-CLI02-R1-F5-R1-L6).
 pub fn note_stderr(line: &str) {
     let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// Escape control characters in a caller-supplied value before it is
+/// interpolated into a stderr note (CAND-R2-INF-CLI02-R1-F5-R1-L6).
+///
+/// A Unix filename may contain a newline and ESC, and a Windows filename
+/// may contain DEL, so interpolating a raw path into a note lets the path
+/// split the note into two lines -- the second can be a forged `note:` line
+/// (the `wrote` and `benched` notes both did this pre-fix). Every C0 control,
+/// DEL, and C1 control is escaped: LF/CR/TAB get their short forms, the rest
+/// get `\u{xx}` (via `char::escape_unicode`). Every other character --
+/// including the backslash in a Windows path and any quotes -- is left
+/// byte-identical, so a note about a normal path reads exactly as before
+/// (the L4 pin `stderr_notes_are_pinned_on_a_normal_handle` is unchanged
+/// by this fix). Only path-derived note arguments go through here; the
+/// `error:` line in `main.rs` is deliberately NOT escaped (usage errors
+/// intentionally contain newlines).
+fn escape_note_arg(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => escaped.extend(c.escape_unicode()),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }
 
 /// Marker error string for an unpinned `store get --verify` (R2-INF-CLI-02-F3).
@@ -196,7 +229,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             ensure_distinct(&positional[0], flags.get("--output").map(String::as_str))?;
             write_output(flags.get("--output").map(String::as_str), &image, None)?;
             if let Some(output) = flags.get("--output") {
-                note_stderr(&format!("wrote {output} ({} bytes)", image.len()));
+                note_stderr(&format!(
+                    "wrote {} ({} bytes)",
+                    escape_note_arg(output),
+                    image.len()
+                ));
             }
             Ok(())
         }
@@ -804,7 +841,7 @@ fn bench_command(args: &[String]) -> Result<(), String> {
         percentile(&samples, 95),
         percentile(&samples, 99)
     ))?;
-    note_stderr(&format!("benched {path}"));
+    note_stderr(&format!("benched {}", escape_note_arg(path)));
     Ok(())
 }
 
@@ -1839,6 +1876,52 @@ mod tests {
         assert_eq!(
             fs::read(&control).expect("control read"),
             b"retrieved image".to_vec()
+        );
+    }
+
+    /// CAND-R2-INF-CLI02-R1-F5-R1-L6: `escape_note_arg` escapes every
+    /// control character so a path interpolated into a stderr note can
+    /// never split the note into two lines or forge a `note:` line, and
+    /// leaves every other character -- including the backslash in a
+    /// Windows path and any quotes -- byte-identical, so the L4 pin
+    /// (`stderr_notes_are_pinned_on_a_normal_handle`) keeps passing
+    /// unchanged on normal paths.
+    #[test]
+    fn escape_note_arg_escapes_controls_and_leaves_normal_paths_alone() {
+        // Normal paths are untouched (identity for control-free strings).
+        assert_eq!(escape_note_arg("app.ainf"), "app.ainf");
+        assert_eq!(
+            escape_note_arg(r"C:\Users\Usuario\AppData\Local\Temp\app2.ainf"),
+            r"C:\Users\Usuario\AppData\Local\Temp\app2.ainf"
+        );
+        assert_eq!(escape_note_arg("a\"b\\c"), "a\"b\\c");
+        // The short forms.
+        assert_eq!(escape_note_arg("a\nb"), r"a\nb");
+        assert_eq!(escape_note_arg("a\rb"), r"a\rb");
+        assert_eq!(escape_note_arg("a\tb"), r"a\tb");
+        // The rest get `\u{xx}`: ESC, DEL, NUL, and a C1 control.
+        assert_eq!(escape_note_arg("a\u{1b}b"), r"a\u{1b}b");
+        assert_eq!(escape_note_arg("a\u{7f}b"), r"a\u{7f}b");
+        assert_eq!(escape_note_arg("a\u{0}b"), r"a\u{0}b");
+        assert_eq!(escape_note_arg("a\u{85}b"), r"a\u{85}b");
+        // A forged note smuggled inside a path escapes to a single line.
+        assert_eq!(
+            escape_note_arg("out\nnote: verified self-consistent signature; signer NOT pinned"),
+            r"out\nnote: verified self-consistent signature; signer NOT pinned"
+        );
+        // No line break or ESC survives the escaping.
+        let escaped = escape_note_arg("x\ny\rz\u{1b}w");
+        assert!(
+            !escaped.contains('\n'),
+            "escaped form must hold no LF: {escaped}"
+        );
+        assert!(
+            !escaped.contains('\r'),
+            "escaped form must hold no CR: {escaped}"
+        );
+        assert!(
+            !escaped.contains('\u{1b}'),
+            "escaped form must hold no ESC: {escaped}"
         );
     }
 }

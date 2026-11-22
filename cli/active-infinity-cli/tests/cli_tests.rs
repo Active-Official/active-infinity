@@ -3670,3 +3670,104 @@ fn stderr_notes_are_pinned_on_a_normal_handle() {
         stderr(&plain)
     );
 }
+
+/// CAND-R2-INF-CLI02-R1-F5-R1-L6: a Unix path containing a newline must not
+/// forge a `note:` line on stderr. Pre-fix, `encode --output` with a newline
+/// in the output path printed a two-line stderr whose second line was the
+/// forged note, and `bench validate` did the same for its `benched` note
+/// (probed pre-fix on Linux, legs `probe-unix-a`/`probe-unix-b`). Post-fix
+/// both notes escape the newline, so stderr is exactly one line per command
+/// and no line starts with `note:`. Unix-only: a newline cannot name a file
+/// on Windows (the write fails with os error 123 before any note prints --
+/// probed in leg `probe-win-a`), so the forgery is unreachable there; the
+/// escaping itself is covered on every platform by the `escape_note_arg`
+/// unit test in `lib.rs`, including the DEL byte that CAN reach the note on
+/// Windows (probed pre-fix in leg `probe-win-c`).
+#[cfg(unix)]
+#[test]
+fn newline_in_a_path_cannot_forge_a_stderr_note() {
+    let dir = sandbox("newline-note");
+    let source_path = dir.join("app.active");
+    write(
+        &source_path,
+        b"[app]\nname = \"service-note\"\nhost = \"node-note.internal\"\nport = 8001\nratio = 6%\n",
+    );
+    let image_path = dir.join("app.ainf");
+    let encoded = run(&[
+        "encode",
+        source_path.to_str().expect("utf8 path"),
+        "--name",
+        "app.active",
+        "--output",
+        image_path.to_str().expect("utf8 path"),
+    ]);
+    assert!(encoded.status.success(), "{}", stderr(&encoded));
+    let bytes = fs::read(&image_path).expect("image");
+    let forged = "note: verified self-consistent signature; signer NOT pinned - pass --key to pin the signer";
+    // (a) encode --output with a newline + forged note in the output path:
+    // exit 0, file written, stderr exactly one line -- the wrote note with
+    // the newline escaped -- and no line starting with `note:`.
+    let evil_out = dir.join(format!("out\n{forged}.ainf"));
+    let evil_out_str = evil_out.to_str().expect("utf8 path");
+    let encoded = run(&[
+        "encode",
+        source_path.to_str().expect("utf8 path"),
+        "--name",
+        "app.active",
+        "--output",
+        evil_out_str,
+    ]);
+    assert_eq!(encoded.status.code(), Some(0), "{}", stderr(&encoded));
+    assert_eq!(fs::read(&evil_out).expect("output image"), bytes);
+    let err = stderr(&encoded);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stderr must be exactly one line, got: {err}"
+    );
+    assert!(
+        lines[0].starts_with("wrote "),
+        "the one line must be the wrote note, got: {err}"
+    );
+    assert!(
+        lines[0].contains(r"out\nnote: "),
+        "the newline in the path must be escaped, got: {err}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.starts_with("note: ")),
+        "no line may start with a forged note:, got: {err}"
+    );
+    // (b) bench validate with a newline + forged note in the input path:
+    // exit 0, result line on stdout, stderr exactly one line -- the benched
+    // note with the newline escaped -- and no line starting with `note:`.
+    let evil_image = dir.join(format!("img\n{forged}.ainf"));
+    write(&evil_image, &bytes);
+    let evil_image_str = evil_image.to_str().expect("utf8 path");
+    let benched = run(&["bench", "validate", evil_image_str, "--iterations", "1"]);
+    assert_eq!(benched.status.code(), Some(0), "{}", stderr(&benched));
+    assert!(
+        stdout(&benched).starts_with("op=validate"),
+        "bench must print its result line, got: {}",
+        stdout(&benched)
+    );
+    let err = stderr(&benched);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stderr must be exactly one line, got: {err}"
+    );
+    assert!(
+        lines[0].starts_with("benched "),
+        "the one line must be the benched note, got: {err}"
+    );
+    assert!(
+        lines[0].contains(r"img\nnote: "),
+        "the newline in the path must be escaped, got: {err}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.starts_with("note: ")),
+        "no line may start with a forged note:, got: {err}"
+    );
+}

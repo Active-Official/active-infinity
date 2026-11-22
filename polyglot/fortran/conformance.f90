@@ -78,9 +78,10 @@ program conformance
     call check_reencode(image, trim(name))
     checked = checked + 1
   end do
-  ! INF-POLY-03: pin the exact count -- the manifest lists 5 valid
+  ! INF-POLY-03: pin the exact count -- the manifest lists 6 valid
   ! vectors. A slack `< 4` let a dropped vector pass silently.
-  if (checked /= 5) call fail("the manifest must list exactly five valid cases")
+  ! R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+  if (checked /= 6) call fail("the manifest must list exactly six valid cases")
 
   ! INF-POLY-02: every invalid vector must be refused with exactly the
   ! manifest's expected_code. INF-FFI-02: the two limits-dependent ones

@@ -506,6 +506,83 @@ fn assert_manifest_agrees_with_indexes(manifest: &serde_json::Value) {
     }
 }
 
+/// R2-INF-CF02-R1-F2: every polyglot lane pins the manifest's
+/// per-kind counts.
+///
+/// The manifest is the source of truth; each lane's pinned literals
+/// must match the counts derived from it, so the next vector cannot
+/// land half-updated -- the CF-02 failure mode (Python was updated to
+/// 6/36/12 while Julia/R/Fortran/COBOL still pinned 5/35, and the
+/// invalid=35 half had been stale since 9616408). The expected counts
+/// are derived from the manifest, never hardcoded: adding a vector
+/// without updating a lane fails this test. The needles below are the
+/// lanes' own assertion expressions, so a lane refactor that changes
+/// the assertion syntax fails here too, with the file named -- update
+/// the needle table in that case, not the counts.
+/// Fortran pins no invalid literal (its invalid count is
+/// self-consistent, `invalid_checked` vs `invalid_total`), so only
+/// its valid needle is checked.
+#[test]
+fn polyglot_lane_pins_match_manifest() {
+    let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");
+    let text = fs::read_to_string(&manifest_path).expect("conformance manifest");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&text).expect("the manifest must parse as JSON");
+    let cases = manifest["cases"]
+        .as_array()
+        .expect("the manifest must have a cases array");
+    let count = |kind: &str| cases.iter().filter(|case| case["kind"] == kind).count();
+    let valid = count("valid");
+    let invalid = count("invalid");
+    let invalid_stream = count("invalid_stream");
+    let lanes: &[(&str, &[String])] = &[
+        (
+            "polyglot/python/test_conformance.py",
+            &[format!(
+                "\"valid\": {valid}, \"invalid\": {invalid}, \"invalid_stream\": {invalid_stream}"
+            )],
+        ),
+        (
+            "polyglot/julia/conformance.jl",
+            &[
+                format!("length(cases) == {valid}"),
+                format!("length(invalid_cases) == {invalid}"),
+                format!("invalid_checked == {invalid}"),
+            ],
+        ),
+        (
+            "polyglot/r/test_conformance.R",
+            &[
+                format!("length(blocks) != {valid}"),
+                format!("length(invalid_blocks) != {invalid}"),
+                format!("invalid_checked != {invalid}L"),
+            ],
+        ),
+        (
+            "polyglot/fortran/conformance.f90",
+            &[format!("checked /= {valid}")],
+        ),
+        (
+            "polyglot/cobol/conformance.cob",
+            &[
+                format!("ws-total not = {valid}"),
+                format!("ws-invalid-total not = {invalid}"),
+            ],
+        ),
+    ];
+    for (rel, needles) in lanes {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let lane = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        for needle in *needles {
+            assert!(
+                lane.contains(needle.as_str()),
+                "{rel} must pin the manifest counts (valid={valid}, invalid={invalid}, invalid_stream={invalid_stream}); missing needle: {needle}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_manifest_and_the_stream_index_agree() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("conformance/manifest.json");

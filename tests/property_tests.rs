@@ -152,6 +152,25 @@ fn string_strategy() -> impl Strategy<Value = String> {
     ]
 }
 
+/// Strings that can never be a non-empty substring of the redaction
+/// marker `***SECRET***` (R2-INF-CF02-R1-F1/F6).
+///
+/// Every non-empty substring of the marker is spelled with `*` and the
+/// uppercase letters `S`, `E`, `C`, `R`, `T` only. This strategy draws
+/// from lowercase letters, digits and `_.:/-` -- none of those
+/// characters -- so a string it produces can never be a marker
+/// substring, and can never trigger the encoder's marker refusal
+/// (`try_redact_text_with`, `src/canonical.rs:1223-1231`) when it is
+/// promoted to a secret or stored as metadata prose. It keeps the long
+/// (`[a-z]{100,256}`) arm, so long-string coverage survives; the
+/// marker-colliding arm (`Just("***SECRET***")`) stays in
+/// `string_strategy` only, for plain `Str` values that are never
+/// promoted (the mirror below still rejects any spec where such a value
+/// IS promoted and collides).
+fn safe_string_strategy() -> impl Strategy<Value = String> {
+    prop_oneof!["[a-z0-9_.:/-]{0,24}", "[a-z]{100,256}",]
+}
+
 /// Table / schema-table keys: the old short ASCII shape, plus arbitrary
 /// characters and long keys. Keys sort by Rust `String` order, which is
 /// also the canonical field order, so decoded order matches the original.
@@ -278,6 +297,264 @@ fn has_literal_interp_under_secret_ref(spec: &Spec) -> bool {
     walk(spec, false)
 }
 
+/// What one walk over a `Spec` collects for the secret-safety mirror
+/// (`spec_passes_secret_mirror`).
+#[derive(Default)]
+struct SecretMirror {
+    /// Whole secrets: `Spec::Secret` texts plus every `Str`/`Ident`
+    /// text reachable from a `SecretRef` (transitively, `SchemaField`
+    /// `pattern` included -- `build` materialises it as a `Str` child
+    /// node of the `SchemaField` node, so `prepare` promotes it).
+    /// This is the `Spec`-level image of `storage_secret_texts`
+    /// (`src/canonical.rs:1485-1520`); interpolated literal parts are
+    /// NOT secrets here (they are fragments, handled by
+    /// `literal_interp_under_secret_ref` below, exactly as
+    /// `storage_secret_texts` excludes them).
+    secrets: Vec<String>,
+    /// Stored heap strings: every `Str`/`Ident` NOT under a `SecretRef`,
+    /// table/schema-table keys, `Env` names, patch paths, constraint
+    /// and enum strings, interpolation literals not under a
+    /// `SecretRef`, `SchemaField.pattern` when not under a `SecretRef`,
+    /// `UnitTag::Named` names, blob media types, and the `"root"`
+    /// binding `module_from` adds. This is the `Spec`-level image of
+    /// the heap `prepare` collects (`Inode::strings`,
+    /// `src/ir.rs:924-969`, plus bindings/units,
+    /// `src/canonical.rs:795-811`). `SchemaField.deprecated` is
+    /// deliberately NOT here: it is redacted prose, rewritten before
+    /// the heap is collected, so a deprecated note equal to a secret
+    /// is redacted, not refused -- it is checked by the marker rule
+    /// instead (see below).
+    stored: Vec<String>,
+    /// Stored metadata prose: every `SchemaField.deprecated`. The only
+    /// redacted prose the generator produces (no annotations, no
+    /// provenance), so the only surface the marker rule
+    /// (`try_redact_text_with`, `src/canonical.rs:1223-1231`) can fire
+    /// on.
+    deprecated: Vec<String>,
+    /// Materialised blob payloads (`BlobSpec::Payload` bytes).
+    payloads: Vec<Vec<u8>>,
+    /// Detached (tainted) blob hashes.
+    blob_hashes: Vec<[u8; 32]>,
+    /// Whether any `Interpolate` literal part sits under a `SecretRef`.
+    /// The fragment family (`CAND-R2-INF-CF02-01`): the encoder does
+    /// not refuse these shapes, but the round-trip assertion fails on
+    /// them (`decode(encode(m)) != m`), so the mirror rejects them
+    /// too. The existing `prop_filter` excludes them as well; the two
+    /// filters overlap deliberately, so each is sound on its own.
+    literal_interp_under_secret_ref: bool,
+}
+
+/// Walk `spec`, filling `out` for the secret-safety mirror.
+/// `under_secret_ref` tracks whether the current subtree is reachable
+/// from a `SecretRef`: `Str`/`Ident` nodes (and `SchemaField.pattern`
+/// `Str` nodes) under one are promoted to secrets, while names, keys,
+/// paths and constraint strings are stored labels wherever they sit
+/// (they are fields of their node, not child nodes, so promotion never
+/// touches them -- see `promote_secret_locators`,
+/// `src/canonical.rs:2016-2157`).
+fn collect_secret_mirror(spec: &Spec, under_secret_ref: bool, out: &mut SecretMirror) {
+    match spec {
+        Spec::Secret(text) => out.secrets.push(text.clone()),
+        Spec::Str(text) | Spec::Ident(text) => {
+            if under_secret_ref {
+                out.secrets.push(text.clone());
+            } else {
+                out.stored.push(text.clone());
+            }
+        }
+        Spec::Array(items) => {
+            for item in items {
+                collect_secret_mirror(item, under_secret_ref, out);
+            }
+        }
+        Spec::Table(entries) | Spec::SchemaTable(entries, _) => {
+            for (key, value) in entries {
+                out.stored.push(key.clone());
+                collect_secret_mirror(value, under_secret_ref, out);
+            }
+        }
+        Spec::SecretRef(target) => collect_secret_mirror(target, true, out),
+        Spec::Ref(target)
+        | Spec::Unary(_, target)
+        | Spec::SchemaArray(target)
+        | Spec::Semantic(_, target) => collect_secret_mirror(target, under_secret_ref, out),
+        Spec::Env(name, default) => {
+            out.stored.push(name.clone());
+            if let Some(child) = default {
+                collect_secret_mirror(child, under_secret_ref, out);
+            }
+        }
+        Spec::Interpolate(parts) => {
+            for part in parts {
+                match part {
+                    InterpPartSpec::Literal(text) => {
+                        if under_secret_ref {
+                            out.literal_interp_under_secret_ref = true;
+                        } else {
+                            out.stored.push(text.clone());
+                        }
+                    }
+                    InterpPartSpec::Expr(child) => {
+                        collect_secret_mirror(child, under_secret_ref, out)
+                    }
+                }
+            }
+        }
+        Spec::Binary(_, lhs, rhs) => {
+            collect_secret_mirror(lhs, under_secret_ref, out);
+            collect_secret_mirror(rhs, under_secret_ref, out);
+        }
+        Spec::Constrained(target, constraint) => {
+            collect_secret_mirror(target, under_secret_ref, out);
+            match constraint {
+                ConstraintSpec::Enum(items) => {
+                    for item in items {
+                        out.stored.push(item.clone());
+                    }
+                }
+                ConstraintSpec::Pattern(pattern) | ConstraintSpec::Custom(pattern) => {
+                    out.stored.push(pattern.clone());
+                }
+                ConstraintSpec::MinMax { .. } | ConstraintSpec::Odd => {}
+            }
+        }
+        Spec::Patch(op) => match op {
+            PatchSpec::Set { path, value } => {
+                out.stored.push(path.clone());
+                collect_secret_mirror(value, under_secret_ref, out);
+            }
+            PatchSpec::Remove { path } => out.stored.push(path.clone()),
+            PatchSpec::Rename { from, to } => {
+                out.stored.push(from.clone());
+                out.stored.push(to.clone());
+            }
+        },
+        Spec::SchemaField(parts) => {
+            if let TypeSpec::Enum(members) = &parts.typ {
+                for member in members {
+                    out.stored.push(member.clone());
+                }
+            }
+            if let Some(pattern) = &parts.pattern {
+                if under_secret_ref {
+                    out.secrets.push(pattern.clone());
+                } else {
+                    out.stored.push(pattern.clone());
+                }
+            }
+            if let Some(deprecated) = &parts.deprecated {
+                out.deprecated.push(deprecated.clone());
+            }
+            collect_secret_mirror(&parts.default, under_secret_ref, out);
+        }
+        Spec::Quantity(_, UnitTag::Named(name)) => {
+            out.stored.push(name.clone());
+        }
+        Spec::ContentAddressed(first, second) => {
+            collect_secret_mirror(first, under_secret_ref, out);
+            collect_secret_mirror(second, under_secret_ref, out);
+        }
+        Spec::Blob(blob) => {
+            out.stored.push("application/octet-stream".to_string());
+            match blob {
+                BlobSpec::Payload(payload) => out.payloads.push(payload.clone()),
+                BlobSpec::Tainted { hash, .. } => out.blob_hashes.push(*hash),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mirror of the encoder's secret-safety refusals, at the `Spec` level
+/// (R2-INF-CF02-R1-F1/F6). Returns `true` when `spec` is safe to
+/// encode *with respect to these rules* -- the property tests call
+/// `encode(...).expect("encode")`, so a spec that trips any of them is
+/// a suite failure, not a skipped case.
+///
+/// The encoder rules mirrored here (all verified by reading
+/// `src/canonical.rs` and `src/ir.rs`, and by the baseline probe):
+///
+/// 1. Marker (`try_redact_text_with`, `canonical.rs:1223-1231`): a
+///    secret that is a non-empty substring of `***SECRET***` refuses
+///    the encode when it occurs in redacted prose. The generator's
+///    only redacted prose is `SchemaField.deprecated`.
+/// 2. Whole-secret label (`reject_secrets_in_labels`,
+///    `canonical.rs:1851-1860`, called at `:881` on the collected
+///    heap): a heap string EQUAL to a whole (non-empty) secret refuses
+///    the encode. Substring does not count -- a label containing a
+///    secret as a substring still encodes (pinned by
+///    `control_label_containing_a_secret_as_a_substring_encodes`).
+/// 3. Blob payload (`reject_secret_copies` / `scan_payload`,
+///    `canonical.rs:1347-1415`): a secret literal occurring anywhere
+///    in a materialised blob payload refuses the encode, at any length
+///    (a one-byte secret collides with a random payload often enough
+///    to matter). Empty secrets are skipped by the encoder and here.
+/// 4. Blob hash (`canonical.rs:1360-1368`): a 32-byte secret equal to
+///    a detached blob's hash refuses the encode.
+///
+/// The fragment family (an `Interpolate` literal part under a
+/// `SecretRef`, `CAND-R2-INF-CF02-01`) is rejected here too, although
+/// the encoder accepts those shapes: the round-trip assertion
+/// (`decode(encode(m)) == m`) fails on them, so they must never be
+/// generated either.
+///
+/// This predicate is the second layer of the fix. The first layer is
+/// `safe_string_strategy`: locator/metadata text can never spell a
+/// marker substring, so rule 1 is unreachable by construction and
+/// rules 2-4 are left to this filter (equality and payload collisions
+/// cannot be prevented by an alphabet -- two safe strings can still
+/// be equal, and a one-byte safe secret can still sit in a payload).
+/// The predicate is deliberately a MIRROR, not a copy of the encoder:
+/// it runs on `Spec` before `build`, so it must model promotion
+/// (`collect_secret_mirror`) instead of reading the built nodes.
+fn spec_passes_secret_mirror(spec: &Spec) -> bool {
+    let mut mirror = SecretMirror::default();
+    // `module_from` binds the root as "root"; bindings land in the
+    // string heap (`prepare`, `canonical.rs:795-797`), so a secret
+    // equal to "root" would refuse the encode.
+    mirror.stored.push("root".to_string());
+    collect_secret_mirror(spec, false, &mut mirror);
+    if mirror.literal_interp_under_secret_ref {
+        return false;
+    }
+    let marker = active_infinity::interop::SECRET_MARKER;
+    for secret in &mirror.secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        // Rule 1: marker-substring secret in redacted prose.
+        if marker.contains(secret.as_str())
+            && mirror
+                .deprecated
+                .iter()
+                .any(|text| text.contains(secret.as_str()))
+        {
+            return false;
+        }
+        // Rule 2: whole-secret equality with a heap string.
+        if mirror.stored.iter().any(|text| text == secret) {
+            return false;
+        }
+        // Rule 3: secret literal inside a blob payload.
+        let needle = secret.as_bytes();
+        for payload in &mirror.payloads {
+            if payload.windows(needle.len()).any(|window| window == needle) {
+                return false;
+            }
+        }
+        // Rule 4: 32-byte secret equal to a detached blob hash.
+        if secret.len() == 32
+            && mirror
+                .blob_hashes
+                .iter()
+                .any(|hash| hash.as_slice() == needle)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn spec_strategy() -> impl Strategy<Value = Spec> {
     let leaf = prop_oneof![
         Just(Spec::Null),
@@ -294,7 +571,11 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
         // be a substring of the `***SECRET***` marker, and can never be a
         // 32-byte blob-hash secret.
         "[a-z0-9]{12,16}".prop_map(Spec::Secret),
-        "[a-zA-Z0-9_]{1,16}".prop_map(Spec::Ident),
+        // R2-INF-CF02-R1-F1: lowercase only -- an `Ident` under a
+        // `SecretRef` is promoted to a secret, so it must never spell a
+        // marker substring (same alphabet argument as
+        // `safe_string_strategy`).
+        "[a-z0-9_]{1,16}".prop_map(Spec::Ident),
         // Payload-carrying blob (hash/size derived at build time) or a
         // detached tainted blob (any hash/size, no payload).
         prop_oneof![
@@ -316,11 +597,16 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
                 .clone()
                 .prop_map(|target| Spec::SecretRef(Box::new(target))),
             inner.clone().prop_map(|target| Spec::Ref(Box::new(target))),
-            (string_strategy(), prop::option::of(inner.clone()))
+            // R2-INF-CF02-R1-F1/F6: an `Env` name is a stored label,
+            // so it must never spell a marker substring.
+            (safe_string_strategy(), prop::option::of(inner.clone()))
                 .prop_map(|(name, default)| Spec::Env(name, default.map(Box::new))),
             prop::collection::vec(
                 prop_oneof![
-                    string_strategy().prop_map(InterpPartSpec::Literal),
+                    // R2-INF-CF02-R1-F1/F6: a literal part is a stored
+                    // string (and a fragment when under a `SecretRef`), so
+                    // it must never spell a marker substring.
+                    safe_string_strategy().prop_map(InterpPartSpec::Literal),
                     inner
                         .clone()
                         .prop_map(|expr| InterpPartSpec::Expr(Box::new(expr))),
@@ -334,15 +620,17 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
             (inner.clone(), constraint_strategy()).prop_map(|(target, constraint)| {
                 Spec::Constrained(Box::new(target), constraint)
             }),
+            // R2-INF-CF02-R1-F1/F6: patch paths are stored labels,
+            // so they must never spell a marker substring.
             prop_oneof![
-                (string_strategy(), inner.clone()).prop_map(|(path, value)| {
+                (safe_string_strategy(), inner.clone()).prop_map(|(path, value)| {
                     PatchSpec::Set {
                         path,
                         value: Box::new(value),
                     }
                 }),
-                string_strategy().prop_map(|path| PatchSpec::Remove { path }),
-                (string_strategy(), string_strategy())
+                safe_string_strategy().prop_map(|path| PatchSpec::Remove { path }),
+                (safe_string_strategy(), safe_string_strategy())
                     .prop_map(|(from, to)| PatchSpec::Rename { from, to }),
             ]
             .prop_map(Spec::Patch),
@@ -352,9 +640,13 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
                 prop::option::of(any::<i64>()),
                 prop::option::of(0i64..1024),
                 prop::option::of(0i64..1024),
-                prop::option::of(string_strategy()),
+                // R2-INF-CF02-R1-F1/F6: pattern and deprecated are
+                // locator/metadata text -- a `SchemaField` under a
+                // `SecretRef` promotes its pattern, and `deprecated` is
+                // redacted prose -- so both use the marker-safe strategy.
+                prop::option::of(safe_string_strategy()),
                 inner.clone(),
-                prop::option::of(string_strategy()),
+                prop::option::of(safe_string_strategy()),
             )
                 .prop_map(
                     |(typ, min, max, min_len, max_len, pattern, default, deprecated)| {
@@ -395,6 +687,18 @@ fn spec_strategy() -> impl Strategy<Value = Spec> {
     .prop_filter(
         "SecretRef locators must not contain literal Interpolate parts",
         |spec| !has_literal_interp_under_secret_ref(spec),
+    )
+    // R2-INF-CF02-R1-F1/F6: the encoder refuses specs where a promoted
+    // secret collides with the redaction marker, a stored label, or a
+    // blob payload (see `spec_passes_secret_mirror`). The generator
+    // must never emit them: the property tests call
+    // `encode(...).expect("encode")`, so a refused module is a suite
+    // failure. The filter is the second layer; the first is
+    // `safe_string_strategy`, which makes the marker rule unreachable
+    // by construction.
+    .prop_filter(
+        "specs the encoder would refuse on secret-safety grounds",
+        spec_passes_secret_mirror,
     )
 }
 
@@ -768,6 +1072,210 @@ fn decoded_table_fields_keep_wire_order_sorted() {
             vec!["d".to_string(), "c".to_string()],
         ]
     );
+}
+
+/// R2-INF-CF02-R1-F1: the encoder refuses the three shapes the old
+/// generator could emit. These are ENCODER-behaviour pins: they pass
+/// with and without the generator fix, and they are the contract the
+/// mirror in `spec_passes_secret_mirror` relies on. The reviewer's
+/// minimal inputs, reproduced verbatim (review
+/// `f2-r2infcf02-review.txt`, F1/Alert 1; baseline probe
+/// `baseline-probe`, 4/4 on the pristine tree).
+#[test]
+fn encoder_refuses_marker_secret_in_deprecated() {
+    let mut module = InfinityModule::new();
+    let default = module.push(Inode::Str("***SECRET***".to_string()));
+    let pattern = module.push(Inode::Str("***SECRET***".to_string()));
+    let field = module.push(Inode::SchemaField(SchemaFieldSpec {
+        typ: TypeSpec::Null,
+        min: None,
+        max: None,
+        min_len: None,
+        max_len: None,
+        pattern: Some(pattern),
+        default: Some(default),
+        deprecated: Some("***SECRET***".to_string()),
+    }));
+    let root = module.push(Inode::SecretRef { locator: field });
+    module.set_root(Some(root));
+    module.bind("root", root);
+    let error = encode(&module).expect_err("marker shape must be refused");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("a secret occurs inside the redaction marker"),
+        "unexpected refusal: {error}"
+    );
+}
+
+#[test]
+fn encoder_refuses_whole_secret_as_stored_label() {
+    let mut module = InfinityModule::new();
+    let key_value = module.push(Inode::Int(1));
+    let secret_text = module.push(Inode::Str("a".to_string()));
+    let secret_ref = module.push(Inode::SecretRef {
+        locator: secret_text,
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![("a".to_string(), key_value), ("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    module.bind("root", root);
+    let error = encode(&module).expect_err("whole-secret-label shape must be refused");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("a whole secret is used as a stored label"),
+        "unexpected refusal: {error}"
+    );
+}
+
+#[test]
+fn encoder_refuses_promoted_secret_in_blob_payload() {
+    let mut module = InfinityModule::new();
+    let secret_text = module.push(Inode::Str("a".to_string()));
+    let secret_ref = module.push(Inode::SecretRef {
+        locator: secret_text,
+    });
+    let payload = b"xaY".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    let blob = module.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload),
+    });
+    let root = module.push(Inode::Array {
+        elements: vec![secret_ref, blob],
+    });
+    module.set_root(Some(root));
+    module.bind("root", root);
+    let error = encode(&module).expect_err("blob-payload shape must be refused");
+    assert_eq!(error.code(), "infinity/encode");
+    assert!(
+        format!("{error}").contains("blob payload carries a secret literal"),
+        "unexpected refusal: {error}"
+    );
+}
+
+/// R2-INF-CF02-R1-F1: marker text used only as a non-secret `Str`
+/// still round-trips -- the marker arm of `string_strategy` is data,
+/// not a secret, and must stay generatable (the review's positive
+/// case).
+#[test]
+fn marker_text_as_plain_str_round_trips() {
+    let module = module_from(&Spec::Str("***SECRET***".to_string()));
+    let bytes = encode(&module).expect("plain marker Str must encode");
+    assert_eq!(decode(&bytes).expect("decode"), module);
+}
+
+/// R2-INF-CF02-R1-F1: the mirror rejects exactly the refusal shapes --
+/// and accepts the shapes that must stay generatable. This is the
+/// deterministic pin: the property suite is seed-dependent (103 fresh
+/// runs green on the pristine tree), so a green suite alone proves
+/// nothing; this test fails if the mirror ever lets a refusal shape
+/// through. Negative control N1 breaks the mirror (returns `true`)
+/// and watches this test fail; N2 removes the `prop_filter` and
+/// watches `generator_never_emits_a_refused_spec` fail on its pinned
+/// seed.
+#[test]
+fn secret_mirror_rejects_the_refusal_shapes() {
+    // (1) Marker: SecretRef(SchemaField { pattern/deprecated
+    // "***SECRET***", default Str("***SECRET***") }).
+    let marker = Spec::SecretRef(Box::new(Spec::SchemaField(SchemaFieldParts {
+        typ: TypeSpec::Null,
+        min: None,
+        max: None,
+        min_len: None,
+        max_len: None,
+        pattern: Some("***SECRET***".to_string()),
+        default: Box::new(Spec::Str("***SECRET***".to_string())),
+        deprecated: Some("***SECRET***".to_string()),
+    })));
+    assert!(
+        !spec_passes_secret_mirror(&marker),
+        "marker shape must be rejected"
+    );
+    // (2) Whole-secret label: table key "a" plus SecretRef(Str("a")).
+    let mut labels = BTreeMap::new();
+    labels.insert("a".to_string(), Spec::Int(1));
+    labels.insert(
+        "s".to_string(),
+        Spec::SecretRef(Box::new(Spec::Str("a".to_string()))),
+    );
+    let label = Spec::Table(labels);
+    assert!(
+        !spec_passes_secret_mirror(&label),
+        "whole-secret-label shape must be rejected"
+    );
+    // (3) Blob payload: SecretRef(Str("a")) plus a payload containing "a".
+    let blob = Spec::Array(vec![
+        Spec::SecretRef(Box::new(Spec::Str("a".to_string()))),
+        Spec::Blob(BlobSpec::Payload(b"xaY".to_vec())),
+    ]);
+    assert!(
+        !spec_passes_secret_mirror(&blob),
+        "blob-payload shape must be rejected"
+    );
+    // Positive shapes the mirror must ACCEPT (and the encoder accepts):
+    // marker text as a plain, non-secret Str ...
+    assert!(spec_passes_secret_mirror(&Spec::Str(
+        "***SECRET***".to_string()
+    )));
+    // ... a lone short secret with no colliding surface ...
+    assert!(spec_passes_secret_mirror(&Spec::SecretRef(Box::new(
+        Spec::Str("a".to_string())
+    ))));
+    // ... and a secret whose text also appears as a NON-equal label
+    // substring (a label containing a secret as a substring encodes;
+    // only whole-secret EQUALITY refuses).
+    let mut labels = BTreeMap::new();
+    labels.insert("data".to_string(), Spec::Int(1));
+    labels.insert(
+        "s".to_string(),
+        Spec::SecretRef(Box::new(Spec::Str("a".to_string()))),
+    );
+    assert!(spec_passes_secret_mirror(&Spec::Table(labels)));
+}
+
+/// R2-INF-CF02-R1-F1: the generator never emits a spec the encoder
+/// would refuse. Samples 4096 specs through `spec_strategy()` with a
+/// fixed seed and asserts every drawn spec passes the mirror AND
+/// encodes. The seed is pinned: with the `prop_filter` removed, this
+/// test FAILS on this seed (negctl N2 -- the draws then include exactly
+/// one mirror-violating spec in 4096 draws, a `SchemaTable` holding
+/// `Str("***SECRET***")` beside `SecretRef(Str("***SECRET***"))`, i.e.
+/// the whole-secret rule; the seed was found by the seed search,
+/// `cf02rw1_seedfind.py`, and verified by the negctl run -- see the
+/// rework-1 record). The first pinned seed (0xCF02_2026_1122) did NOT
+/// fail without the filter (zero violations in 4096 unfiltered draws)
+/// and was replaced by seed 5. A green property suite alone is not
+/// proof (103 fresh runs green on the pristine tree); this test is the
+/// deterministic pin.
+#[test]
+fn generator_never_emits_a_refused_spec() {
+    use proptest::strategy::Strategy;
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+    let mut runner = TestRunner::new(Config {
+        // Pinned by the seed search: seed 5 is the first seed whose
+        // 4096 unfiltered draws include a mirror-violating spec.
+        rng_seed: RngSeed::Fixed(5),
+        ..Config::default()
+    });
+    let draws = 4096;
+    for _ in 0..draws {
+        let spec = spec_strategy()
+            .new_tree(&mut runner)
+            .expect("strategy tree")
+            .current();
+        assert!(
+            spec_passes_secret_mirror(&spec),
+            "generated spec fails the secret mirror: {spec:?}"
+        );
+        let module = module_from(&spec);
+        encode(&module).expect("generated spec must encode");
+    }
 }
 
 /// The public `SerializedKind` helper exists so downstream tools can name a

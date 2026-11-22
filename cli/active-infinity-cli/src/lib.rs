@@ -43,6 +43,26 @@ const MAX_CONFORMANCE_BYTES: u64 = 1 << 30;
 /// Total bytes one bench invocation may process (iterations x input size).
 const MAX_BENCH_BYTES: u64 = 8 << 30;
 
+/// Write one line to stdout, treating a closed pipe as a quiet success.
+///
+/// `println!` panics on a write error (R2-INF-CLI-04): Rust ignores SIGPIPE,
+/// so a consumer that closes the pipe early (`decode x | head -c 20`) ended
+/// with exit 101 and a panic naming `library/std/src/io/stdio.rs`, not the
+/// documented exit codes 0/1/2. A closed stdout means the reader is gone and
+/// there is nothing left to report, so the write succeeds and the process
+/// exits 0. Any other write error is still reported. The SIGPIPE-handler
+/// alternative is not used: this codebase forbids unsafe code (AGENTS.md,
+/// `#![forbid(unsafe_code)]`), and the handler would need `unsafe` plus a
+/// `libc` dependency and a `#[cfg(unix)]` gate; the helper is portable.
+fn print_line(line: &str) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{line}") {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Parse and run one CLI invocation.
 ///
 /// Public so the argument parser can be fuzzed in-process
@@ -62,7 +82,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let bytes = read(&positional[0])?;
             let meta = validate_with(&bytes, DecodeOpts::default())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("ok nodes={} bytes={}", meta.nodes, bytes.len());
+            print_line(&format!("ok nodes={} bytes={}", meta.nodes, bytes.len()))?;
             Ok(())
         }
         // INF-POLY-03: the shell binding surfaces `validate_canonical`
@@ -76,7 +96,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let bytes = read(&positional[0])?;
             let meta = validate_canonical(&bytes, Limits::default())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("ok canonical nodes={} bytes={}", meta.nodes, bytes.len());
+            print_line(&format!(
+                "ok canonical nodes={} bytes={}",
+                meta.nodes,
+                bytes.len()
+            ))?;
             Ok(())
         }
         "hash" => {
@@ -84,10 +108,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             check_flags(&flags, &[], "usage: hash <image.ainf>")?;
             check_positional(&positional, 1, "usage: hash <image.ainf>")?;
             let bytes = read(&positional[0])?;
-            println!(
-                "{}",
-                content_hash_hex(&bytes).map_err(|error| format!("{}: {}", error.code(), error))?
-            );
+            print_line(
+                &content_hash_hex(&bytes)
+                    .map_err(|error| format!("{}: {}", error.code(), error))?,
+            )?;
             Ok(())
         }
         "decode" => {
@@ -101,7 +125,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
             let projection = active_infinity::interop::to_redacted_json(&module)
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("{projection}");
+            print_line(&projection)?;
             Ok(())
         }
         "encode" => {
@@ -137,27 +161,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "conformance" => conformance(&args),
         "help" | "--help" | "-h" => {
             check_positional(&args[1..], 0, "usage: help")?;
-            println!("{}", help_text());
+            print_line(&help_text())?;
             Ok(())
         }
         "version" | "--version" | "-V" => {
             check_positional(&args[1..], 0, "usage: version")?;
-            println!(
+            print_line(&format!(
                 "active-infinity-cli {} (active-infinity {})",
                 env!("CARGO_PKG_VERSION"),
                 active_infinity::VERSION
-            );
+            ))?;
             Ok(())
         }
         "doctor" => {
             check_positional(&args[1..], 0, "usage: doctor")?;
-            println!(
+            print_line(&format!(
                 "active-infinity-cli {} (active-infinity {})",
                 env!("CARGO_PKG_VERSION"),
                 VERSION
-            );
-            println!("features: json active-core zstd signatures");
-            println!("exit codes: 0 success, 1 failure, 2 usage");
+            ))?;
+            print_line("features: json active-core zstd signatures")?;
+            print_line("exit codes: 0 success, 1 failure, 2 usage")?;
             Ok(())
         }
         other => Err(format!("usage: unknown command {other:?}\n{}", usage())),
@@ -193,7 +217,7 @@ fn stream_command(args: &[String]) -> Result<(), String> {
     let streamed = decoder
         .finish()
         .map_err(|error| format!("{}: {}", error.code(), error))?;
-    println!(
+    print_line(&format!(
         "ok bytes={} hash={}",
         streamed.image.len(),
         content_hash_hex(&streamed.image).map_err(|error| format!(
@@ -201,7 +225,7 @@ fn stream_command(args: &[String]) -> Result<(), String> {
             error.code(),
             error
         ))?
-    );
+    ))?;
     Ok(())
 }
 
@@ -254,7 +278,7 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     .put(&image)
                     .map_err(|error| format!("{}: {error}", error.code()))?,
             };
-            println!("{}", hex(&hash));
+            print_line(&hex(&hash))?;
             Ok(())
         }
         "get" => {
@@ -333,8 +357,8 @@ fn store_command(args: &[String]) -> Result<(), String> {
             let content = signed
                 .content_hash()
                 .map_err(|error| format!("{}: {error}", error.code()))?;
-            println!("key {}", hex(&signed.public_key));
-            println!("hash {}", hex(&content));
+            print_line(&format!("key {}", hex(&signed.public_key)))?;
+            print_line(&format!("hash {}", hex(&content)))?;
             Ok(())
         }
         other => Err(format!("usage: unknown store action {other}\n{usage}")),
@@ -473,13 +497,13 @@ fn proof_command(args: &[String]) -> Result<(), String> {
             proof
                 .verify_with_schema(&image, schema.as_deref())
                 .map_err(|error| format!("{}: {error}", error.code()))?;
-            println!(
+            print_line(&format!(
                 "ok hash={} size={} nodes={} secrets={}",
                 hex(&proof.content_hash),
                 proof.size,
                 proof.nodes,
                 proof.secrets
-            );
+            ))?;
             Ok(())
         }
         other => Err(format!("usage: unknown proof action {other:?}\n{usage}")),
@@ -687,13 +711,13 @@ fn bench_command(args: &[String]) -> Result<(), String> {
     samples.sort_unstable();
     // The line is machine-parsed: keep the input path out of it (a path can
     // contain spaces, `=`, or a newline).
-    println!(
+    print_line(&format!(
         "op={operation} bytes={} iterations={iterations} p50_ns={} p95_ns={} p99_ns={}",
         bytes.len(),
         percentile(&samples, 50),
         percentile(&samples, 95),
         percentile(&samples, 99)
-    );
+    ))?;
     eprintln!("benched {path}");
     Ok(())
 }
@@ -866,10 +890,7 @@ fn conformance(args: &[String]) -> Result<(), String> {
         "failed": total - passed,
         "cases": results,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&scorecard).unwrap_or_default()
-    );
+    print_line(&serde_json::to_string_pretty(&scorecard).unwrap_or_default())?;
     if passed == total {
         Ok(())
     } else {
@@ -1094,9 +1115,16 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     let Some(path) = output else {
-        return io::stdout()
-            .write_all(bytes)
-            .map_err(|error| error.to_string());
+        // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
+        // `print_line` -- a consumer that closed the pipe (`encode x | head`)
+        // must exit 0, not 1 with "Broken pipe". Any other write error is
+        // still reported.
+        let mut stdout = io::stdout().lock();
+        return match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
     };
     let path = Path::new(path);
     let directory = path

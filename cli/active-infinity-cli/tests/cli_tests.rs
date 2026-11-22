@@ -2,8 +2,9 @@
 //! the microbench, the store and the conformance scorecard.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use active_infinity::interop::from_active_source;
 use active_infinity::{decode, encode};
@@ -1869,4 +1870,134 @@ fn ceiling_fixture_is_sparse_and_still_over_the_ceiling() {
         flag.contains("set as sparse"),
         "the fixture must be marked sparse on Windows, got: {flag}"
     );
+}
+
+/// R2-INF-CLI-04: a consumer that closes the pipe early (`decode x | head -c 20`)
+/// must exit 0 with no panic on stderr. Before the fix `println!` panicked
+/// (exit 101, `failed printing to stdout: Broken pipe`). The decode output
+/// here is ~329 KiB, far over the 64 KiB pipe buffer, so the close always
+/// lands mid-write: this test is deterministic, not a race.
+#[test]
+fn closed_stdout_decode_exits_zero_without_panic() {
+    let dir = sandbox("closed-stdout-decode");
+    let mut source = String::new();
+    for i in 0..3000 {
+        source.push_str(&format!(
+            "[item{i}]\nname = \"service{i}\"\nhost = \"node{i}.internal\"\nport = {}\nratio = {}%\n",
+            8000 + (i % 1000),
+            i % 97
+        ));
+    }
+    let module = from_active_source(&source, "big.active").expect("parse");
+    let bytes = encode(&module).expect("encode");
+    assert!(bytes.len() > 1_000_000, "fixture must stay big");
+    let path = dir.join("big.ainf");
+    write(&path, &bytes);
+    let mut child = cli()
+        .args(["decode", path.to_str().expect("utf8 path")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cli");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut head = [0u8; 20];
+    stdout.read_exact(&mut head).expect("read head");
+    drop(stdout);
+    let output = child.wait_with_output().expect("wait");
+    assert!(
+        output.status.success(),
+        "decode with closed stdout must exit 0, got {} (stderr: {})",
+        output.status,
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        !err.contains("panicked"),
+        "stderr must not contain a panic: {err}"
+    );
+    assert!(
+        !err.contains("Broken pipe"),
+        "stderr must not mention Broken pipe: {err}"
+    );
+}
+
+/// R2-INF-CLI-04, binary-stdout leg: `encode` with no `--output` writes the
+/// image bytes to stdout through `write_output`, which mapped a closed pipe
+/// to exit 1 (`error: ... Broken pipe`) instead of a quiet exit 0. Same
+/// shape as the decode test: the image is ~1.1 MiB, so the close always
+/// lands mid-write.
+#[test]
+fn closed_stdout_encode_binary_exits_zero_without_panic() {
+    let dir = sandbox("closed-stdout-encode");
+    let mut source = String::new();
+    for i in 0..3000 {
+        source.push_str(&format!(
+            "[item{i}]\nname = \"service{i}\"\nhost = \"node{i}.internal\"\nport = {}\nratio = {}%\n",
+            8000 + (i % 1000),
+            i % 97
+        ));
+    }
+    let path = dir.join("big.active");
+    write(&path, source.as_bytes());
+    let mut child = cli()
+        .args(["encode", path.to_str().expect("utf8 path")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cli");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut head = [0u8; 20];
+    stdout.read_exact(&mut head).expect("read head");
+    drop(stdout);
+    let output = child.wait_with_output().expect("wait");
+    assert!(
+        output.status.success(),
+        "encode with closed stdout must exit 0, got {} (stderr: {})",
+        output.status,
+        stderr(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        !err.contains("panicked"),
+        "stderr must not contain a panic: {err}"
+    );
+    assert!(
+        !err.contains("Broken pipe"),
+        "stderr must not mention Broken pipe: {err}"
+    );
+}
+
+/// R2-INF-CLI-04, small-output leg: `validate | true` panicked the same way
+/// (exit 101) when the reader closed before the one-line write. A small
+/// write is a race -- it can land before the close -- so this repeats the
+/// spawn up to 25 times and fails on ANY panic or non-zero exit: on fixed
+/// code every attempt exits 0 (write lands, or EPIPE is swallowed); on
+/// broken code the attempts that hit EPIPE exit 101, and the probe showed
+/// that outcome is the common one, not a rarity.
+#[test]
+fn closed_stdout_validate_exits_zero_without_panic() {
+    let dir = sandbox("closed-stdout-validate");
+    let path = dir.join("canon.ainf");
+    write(&path, &image(0));
+    for _ in 0..25 {
+        let mut child = cli()
+            .args(["validate", path.to_str().expect("utf8 path")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cli");
+        drop(child.stdout.take().expect("piped stdout"));
+        let output = child.wait_with_output().expect("wait");
+        assert!(
+            output.status.success(),
+            "validate with closed stdout must exit 0, got {} (stderr: {})",
+            output.status,
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            !err.contains("panicked"),
+            "stderr must not contain a panic: {err}"
+        );
+    }
 }

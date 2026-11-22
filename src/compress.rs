@@ -217,6 +217,10 @@ fn decompress_streaming(
 /// streams into a buffer that grows with the bytes actually produced, so a
 /// size-less frame costs the decoded bytes plus decoder state, never the
 /// ceiling (INF-COMPRESS-01).
+///
+/// A ceiling above `isize::MAX` is accepted: the streaming decoder never
+/// reserves the ceiling, so no ceiling value can panic with a capacity
+/// overflow (R2-INF-COMP-01).
 pub fn decompress(bytes: &[u8], max_output: usize) -> Result<Vec<u8>> {
     if bytes.is_empty() {
         return Err(Error::Compression("empty compressed input"));
@@ -249,6 +253,9 @@ pub fn compress_with_dictionary(bytes: &[u8], level: i32, dictionary: &[u8]) -> 
 /// As with [`decompress`], the ceiling bounds the decoded output, not the
 /// allocation: decoding streams into a buffer that grows with the bytes
 /// actually produced (INF-COMPRESS-01).
+///
+/// A ceiling above `isize::MAX` is accepted, as with [`decompress`]
+/// (R2-INF-COMP-01).
 pub fn decompress_with_dictionary(
     bytes: &[u8],
     max_output: usize,
@@ -759,6 +766,90 @@ mod tests {
         reader.read_to_end(&mut dict_frame).expect("encode");
         let error =
             decompress_with_dictionary(&dict_frame, 8, &dictionary).expect_err("ceiling exceeded");
+        assert_eq!(error.code(), "infinity/compression", "{error}");
+    }
+
+    #[test]
+    fn r2_inf_comp_01_huge_ceiling_never_panics() {
+        // R2-INF-COMP-01: the audit probe (`r2_huge_ceiling_panics`,
+        // W13-R2-B12, audited head 6aad041) showed `decompress` /
+        // `decompress_with_dictionary` PANIC (`capacity overflow`, zstd
+        // `bulk/decompressor.rs:137`) on a size-less frame or garbage
+        // input with a `usize::MAX` ceiling, because the old bulk call
+        // did `Vec::with_capacity(max_output)` when the frame recorded
+        // no content size. That call is gone: both functions decode
+        // through the streaming reader (INF-COMPRESS-01, afe0ae3), which
+        // never reserves the ceiling, so no ceiling value can panic.
+        // These tests pin that: a direct call fails the test if it
+        // panics, so passing here IS the no-panic proof. No ceiling
+        // bound check was added: the audit's recommended check would
+        // turn a previously accepted `usize::MAX` ceiling into an
+        // error, contradicting the streaming design; see the fix
+        // record for the escalation to the coordinator.
+        let payload = b"hello world, this is a small frame";
+        let sized = compress(payload, 3).expect("compress");
+        let restored = decompress(&sized, usize::MAX).expect("sized frame at usize::MAX");
+        assert_eq!(restored.as_slice(), payload);
+        let sizeless = sizeless_frame(payload);
+        let restored = decompress(&sizeless, usize::MAX).expect("size-less frame at usize::MAX");
+        assert_eq!(restored.as_slice(), payload);
+        // Boundary: `isize::MAX` is accepted exactly like `usize::MAX`;
+        // there is no ceiling validation to trip over.
+        let restored =
+            decompress(&sizeless, isize::MAX as usize).expect("size-less frame at isize::MAX");
+        assert_eq!(restored.as_slice(), payload);
+        // Garbage that is not a clean frame sequence: refused, not a
+        // panic. The content magic makes `carries_content_frame` pass
+        // it to the decoder, and the streaming decoder rejects the junk.
+        let garbage = {
+            let mut garbage = vec![0x28, 0xB5, 0x2F, 0xFD]; // content-frame magic
+            garbage.extend_from_slice(b"not a real frame at all, just junk bytes");
+            garbage
+        };
+        let error = decompress(&garbage, usize::MAX).expect_err("garbage at usize::MAX");
+        assert_eq!(error.code(), "infinity/compression", "{error}");
+    }
+
+    #[test]
+    fn r2_inf_comp_01_huge_ceiling_never_panics_with_dictionary() {
+        // R2-INF-COMP-01, dictionary path: same no-panic pin as the
+        // plain path (see `r2_inf_comp_01_huge_ceiling_never_panics`).
+        let payload = b"hello world, this is a small frame";
+        let samples: Vec<Vec<u8>> = (0..32u8)
+            .map(|seed| {
+                let mut sample = payload.to_vec();
+                sample.push(seed);
+                sample
+            })
+            .collect();
+        let dictionary = train_dictionary(&samples, 4_096).expect("train");
+        let sized = compress_with_dictionary(payload, 3, &dictionary).expect("compress");
+        let restored = decompress_with_dictionary(&sized, usize::MAX, &dictionary)
+            .expect("sized frame at usize::MAX");
+        assert_eq!(restored.as_slice(), payload);
+        let mut reader = zstd::stream::read::Encoder::with_dictionary(
+            std::io::Cursor::new(payload.as_slice()),
+            3,
+            &dictionary,
+        )
+        .expect("streaming dictionary encoder");
+        let mut sizeless = Vec::new();
+        reader.read_to_end(&mut sizeless).expect("encode");
+        assert_eq!(
+            sizeless[4] & 0x20,
+            0,
+            "streaming encoder must not record a content size"
+        );
+        let restored = decompress_with_dictionary(&sizeless, usize::MAX, &dictionary)
+            .expect("size-less frame at usize::MAX");
+        assert_eq!(restored.as_slice(), payload);
+        let garbage = {
+            let mut garbage = vec![0x28, 0xB5, 0x2F, 0xFD]; // content-frame magic
+            garbage.extend_from_slice(b"not a real frame at all, just junk bytes");
+            garbage
+        };
+        let error = decompress_with_dictionary(&garbage, usize::MAX, &dictionary)
+            .expect_err("garbage at usize::MAX");
         assert_eq!(error.code(), "infinity/compression", "{error}");
     }
 }

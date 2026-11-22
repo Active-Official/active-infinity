@@ -2164,6 +2164,44 @@ fn a_valid_env_seed_signs_and_store_signature_exits_zero() {
     );
 }
 
+/// CAND-R2-INF-CLI02-R1-F5-R1-L2: an invalid env seed must not print a
+/// note claiming a completed signature. The env-seed note in `signing_seed`
+/// was emitted before `parse_seed`, so with
+/// `ACTIVE_INFINITY_SIGN_SEED=zz` the command exited 2 while stderr said
+/// it signed. The fix emits the note only after the seed parses. The test
+/// asserts exit 2, the 64-hex usage error, and that stderr contains no
+/// completed-signature claim -- neither the env note nor any other
+/// "signed with" text -- and that no store root is created.
+#[test]
+fn an_invalid_env_seed_exits_two_without_claiming_a_signature() {
+    let dir = sandbox("store-invalid-env-seed-note");
+    let path = dir.join("image.ainf");
+    write(&path, &image(6));
+    let root = dir.join("never");
+    let output = run_env(
+        &[
+            "store",
+            "put",
+            path.to_str().expect("utf8"),
+            "--root",
+            root.to_str().expect("utf8"),
+        ],
+        &[("ACTIVE_INFINITY_SIGN_SEED", "zz")],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("signing seed must be 64 hex characters"),
+        "the failure must be the seed-parse usage error, got: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("signed with"),
+        "stderr must not claim a completed signature, got: {}",
+        stderr(&output)
+    );
+    assert!(!root.exists(), "an invalid env seed created the store root");
+}
+
 /// A seed on argv is refused unless the leak is acknowledged, and the refusal
 /// happens before the store exists (audit AI-02).
 #[test]

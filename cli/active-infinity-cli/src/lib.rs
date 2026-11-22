@@ -1542,8 +1542,13 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
         Ok(seed) => {
             // Signing from the environment is still signing: say so, or an
             // operator cannot tell a signed object from an unsigned one.
+            // But the note claims a completed signature, so it is emitted
+            // only after the seed parses (CAND-R2-INF-CLI02-R1-F5-R1-L2):
+            // with an invalid seed the command exits 2, and stderr must
+            // not say it signed.
+            let seed = parse_seed(&seed).map(Some)?;
             note_stderr("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
-            parse_seed(&seed).map(Some)
+            Ok(seed)
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
         // A set-but-non-Unicode value is not "unset": silently storing

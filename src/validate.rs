@@ -925,6 +925,60 @@ impl<'a> Validated<'a> {
         Ok(out)
     }
 
+    /// Number of name bindings, without materialising the table: the
+    /// bindings section holds the root entry plus one entry per binding,
+    /// so the count is the section count minus one. The decoded-bytes
+    /// budget (`check_decoded_budget`, `src/decode.rs`) needs the count
+    /// to walk the entries one at a time through `binding_entry`
+    /// instead of allocating the whole table with `bindings`.
+    /// Errors exactly like `bindings` when the section is absent.
+    pub(crate) fn binding_count(&self) -> Result<u32> {
+        let count = self.header.span(Section::Bindings).count;
+        if count == 0 {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: self.header.span(Section::Bindings).offset as u64,
+            });
+        }
+        Ok(count - 1)
+    }
+
+    /// Read one binding record (name string id, node id) by binding
+    /// index (0 is the first binding; the root entry is not a binding
+    /// and has no index here), without materialising the table. This is
+    /// the non-allocating accessor the decoded-bytes budget pre-pass
+    /// uses (CAND-R2-INF-DEC-03-R3-F3): the old pre-pass loop called
+    /// `bindings`, which allocates one `(&str, NodeId)` (24 bytes)
+    /// per binding before charging a byte, contradicting the pre-pass
+    /// doc claim that it "allocates nothing but the per-type member
+    /// table". The record layout mirrors `bindings` exactly (8 bytes
+    /// per entry, name id then node id, row 0 is the root), including
+    /// its node-range check, so the two can never disagree about which
+    /// record an index names.
+    pub(crate) fn binding_entry(&self, index: u32) -> Result<(u32, NodeId)> {
+        let count = self.header.span(Section::Bindings).count;
+        if count == 0 {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: self.header.span(Section::Bindings).offset as u64,
+            });
+        }
+        if index >= count - 1 {
+            return Err(Error::Node {
+                id: index,
+                reason: "binding index out of range",
+            });
+        }
+        let base = self.header.span(Section::Bindings).offset as usize;
+        let offset = base + (index as usize + 1) * 8;
+        let name = read_u32(self.buf, offset)?;
+        let node = read_u32(self.buf, offset + 4)?;
+        if node >= self.node_count() {
+            return Err(Error::NodeRef(node));
+        }
+        Ok((name, NodeId(node)))
+    }
+
     fn check_bindings(&self) -> Result<()> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {

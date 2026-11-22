@@ -13,7 +13,8 @@
 
 use active_infinity::{
     decode, decode_with, encode, validate, validate_with, DecodeOpts, InfinityModule, Inode,
-    Limits, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
+    Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec,
+    UnitTag,
 };
 
 use active_infinity::decode::{
@@ -870,6 +871,127 @@ fn r2_dec03r2_schema_table_fields_charged_like_table() {
     let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
     assert_eq!(schema_tables, 8_192);
     assert_eq!(schema_fields, 8_192);
+}
+
+/// `count` bindings, each a zero-padded hex name of `width` chars, all
+/// pointing at the one Null node, under that node as root. Built with
+/// `from_parts` (not `bind`, which scans the vec per call -- O(n^2) for
+/// 209,715 bindings). Names ascend with `i`, so they are already sorted
+/// as the validator requires (strictly increasing, `check_bindings`).
+fn bindings_flood_image(count: u32, width: usize) -> Vec<u8> {
+    let bindings: Vec<(String, NodeId)> = (0..count)
+        .map(|i| (format!("{:0width$x}", i, width = width), NodeId(0)))
+        .collect();
+    let module = InfinityModule::from_parts(
+        vec![Inode::Null],
+        Some(NodeId(0)),
+        bindings,
+        Vec::new(),
+        None,
+    );
+    encode(&module).expect("encode bindings flood module")
+}
+
+#[test]
+fn r2_dec03r2_bindings_refuse_name_flood() {
+    // R2-INF-DEC-03 rework 2 review finding F3 (MEDIUM), filed as
+    // CAND-R2-INF-DEC-03-R3-F3: ~209,715 unique 5-char binding names.
+    // Before the fix `check_decoded_budget` charged only the name
+    // lengths, so the pre-pass charged 209,715 x 5 = 1,048,575 bytes --
+    // just under the 1 MiB budget, which trips only when the total
+    // EXCEEDS it -- and `decode_with` returned Ok while materialising
+    // 209,715 x (24 + 32) = 11,744,040 bytes of tuples: one `(&str,
+    // NodeId)` per binding from `Validated::bindings()` (24 bytes) and
+    // one `(String, NodeId)` per binding from `decode_validated`
+    // (32 bytes). The fix charges both tuple sizes per binding, so the
+    // total charge is 1,048,575 + 11,744,040 = 12,792,615 bytes and the
+    // 1 MiB budget refuses; the exact boundary pins the charge in the
+    // companion test below.
+    //
+    // NOTE on the profile: the binding count leg (`max_bindings`
+    // 1<<20) and the string legs (`max_strings` 1<<22,
+    // `max_string_bytes` 64 MiB) all admit the fixture, so the plain
+    // 1 MiB profile reaches the decoded-budget leg directly -- no limit
+    // has to be raised. The fixture charges nothing else: one Null root
+    // costs 0, there are no annotations, no provenance and no extensions.
+    let image = bindings_flood_image(209_715, 5);
+    assert!(
+        image.len() < 5_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge
+    // lives in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 12,792,615 bytes of binding names + tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 12,792,615 bytes of binding names + tuples",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // ... and the no-opts/default path still succeeds: 12,792,615 bytes
+    // is far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    assert_eq!(decoded.bindings().len(), 209_715);
+    assert_eq!(decoded.bindings().first().unwrap().0, "00000");
+    assert_eq!(decoded.bindings().last().unwrap().0, "33332");
+}
+
+#[test]
+fn r2_dec03r2_bindings_boundary_pins_tuple_charge() {
+    // Boundary pin for the same fix: 16,384 bindings x 8-char names.
+    // Per binding the charge is 8 (name) + 24 (`(&str, NodeId)`) + 32
+    // (`(String, NodeId)`) = 64 bytes, so the total is exactly
+    // 16,384 x 64 = 1,048,576 = 1 MiB. A 1,048,576-byte budget admits
+    // exactly that (the charge trips only when the total EXCEEDS it);
+    // one byte less refuses. A 131,072-byte budget -- the names-only
+    // charge, which admitted pre-fix -- refuses, pinning that the tuple
+    // charge is present at all; the exact 1,048,576 admission pins its
+    // size at 56 bytes per binding (a 32-byte-only charge would total
+    // 16,384 x 40 = 655,360 and admit at 1,048,575).
+    let image = bindings_flood_image(16_384, 8);
+    assert!(
+        image.len() < 1_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    let decoded = decode_with(&image, with_budget(1_048_576))
+        .expect("a 1,048,576-byte budget must admit exactly 16,384 x 64 bytes");
+    assert_eq!(decoded.bindings().len(), 16_384);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_048_575)),
+        "a 1,048,575-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+    ));
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(131_072)),
+        "a 131,072-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+    ));
+    let decoded = decode(&image).expect("default decode still succeeds");
+    assert_eq!(decoded.bindings().len(), 16_384);
 }
 
 #[test]

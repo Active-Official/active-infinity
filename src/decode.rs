@@ -154,16 +154,20 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// payloads and provenance strings are charged the same way. On top of the
 /// payload bytes, each annotation charges `size_of::<Annotation>()`, each
 /// provenance entry charges `size_of::<ProvEntry>()`, each extension
-/// charges `size_of::<(u64, Vec<u8>)>()`, and each table/schema-table field
-/// charges `size_of::<(String, NodeId)>()`: a record with no string payload
-/// (`AiImmutable`, `Int`/`Flag`/`Hash`, an empty extension payload, an empty
-/// field name) still allocates a full struct on push, and charging only
-/// payload bytes let 50,000 zero-payload annotations (2,000,000 bytes of
-/// structs) pass a 1 MiB budget (R2-INF-DEC-03 rework 2, F1) -- and 65,536
-/// zero-payload extensions (2,097,152 bytes of tuples) the same until
-/// CAND-R2-INF-DEC-03-R3-F1, and 262,144 four-field tables (33,554,432 bytes
-/// of field Vecs under a 1,048,576-byte name charge) the same until
-/// CAND-R2-INF-DEC-03-R3-F2. This intentionally diverges from
+/// charges `size_of::<(u64, Vec<u8>)>()`, each table/schema-table field
+/// charges `size_of::<(String, NodeId)>()`, and each binding charges
+/// `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
+/// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
+/// empty extension payload, an empty field name) still allocates a full
+/// struct on push, and charging only payload bytes let 50,000 zero-payload
+/// annotations (2,000,000 bytes of structs) pass a 1 MiB budget
+/// (R2-INF-DEC-03 rework 2, F1) -- and 65,536 zero-payload extensions
+/// (2,097,152 bytes of tuples) the same until CAND-R2-INF-DEC-03-R3-F1,
+/// and 262,144 four-field tables (33,554,432 bytes of field Vecs under a
+/// 1,048,576-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F2,
+/// and 209,715 five-char bindings (11,744,040 bytes of tuples under a
+/// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3.
+/// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
 /// record structs, while `decoded_payload_bytes` measures payload per
@@ -316,8 +320,21 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
             charge(&mut total, validated.string(a)?.len() as u64)?;
         }
     }
-    for (name, _id) in validated.bindings()? {
-        charge(&mut total, name.len() as u64)?;
+    // CAND-R2-INF-DEC-03-R3-F3 (MEDIUM): every binding materialises two
+    // tuples -- one `(&str, NodeId)` (24 bytes) from `Validated::bindings()`
+    // and one `(String, NodeId)` (32 bytes) from `decode_validated` -- on
+    // top of the name length, so 56 bytes per binding are charged here.
+    // Charging only the name lengths let 209,715 five-char names
+    // (1,048,575 bytes of names, just under a 1 MiB budget) pass while
+    // materialising 11,744,040 bytes of tuples. The loop reads one record
+    // at a time through `binding_entry` instead of `Validated::bindings()`,
+    // so the pre-pass itself allocates nothing here -- the old loop
+    // allocated the whole `Vec<(&str, NodeId)>` before charging a byte.
+    for index in 0..validated.binding_count()? {
+        let (name, _id) = validated.binding_entry(index)?;
+        charge(&mut total, size_of::<(&str, NodeId)>() as u64)?;
+        charge(&mut total, size_of::<(String, NodeId)>() as u64)?;
+        charge(&mut total, validated.string(name)?.len() as u64)?;
     }
     charge(&mut total, validated.provenance_string_bytes()?)?;
     // R2-INF-DEC-03 rework 2 (F1, HIGH, provenance analogue): every entry

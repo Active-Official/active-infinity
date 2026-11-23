@@ -1443,9 +1443,29 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// source relative to the CLI crate's own manifest. This gate keeps only
 /// the `docs/spec/store.md` half, so every path it reads ships in the
 /// package.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8: the two lexical pins below were
+/// over-broad -- the blanket `forbid(unsafe_code)` ban rejected an accurate
+/// cross-reference to the crate attribute (`#![forbid(unsafe_code)]`,
+/// `src/lib.rs:61`), and `!spec.contains("closes on Unix")` caught one
+/// capitalisation of one wording of the false closure claim. The closure
+/// check is now the case-insensitive `spec_carries_the_unix_closure_claim`
+/// helper, the unsafe-ban check is the clause-scoped
+/// `spec_presents_the_unsafe_ban_as_a_dacl_block` helper, and the intended
+/// sentence ("not because it is technically impossible") is pinned
+/// positively. The probe test
+/// `store_spec_acl_residual_probe_catches_reworded_claims` reintroduces
+/// both false claims reworded and confirms the gate fails on them.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert_store_spec_acl_residual(&spec);
+}
+
+/// The assertions of `store_spec_states_the_non_posix_acl_residual`,
+/// extracted verbatim so the L8 probe test below can run the exact gate
+/// logic against mutated spec text and confirm it fails on a reworded
+/// false claim (see `store_spec_acl_residual_probe_catches_reworded_claims`).
+fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("mode-bit test only"),
         "store spec must state that the writable-root check is a mode-bit test only"
@@ -1455,8 +1475,8 @@ fn store_spec_states_the_non_posix_acl_residual() {
         "store spec must scope the re-check's closure to Linux, not Unix"
     );
     assert!(
-        !spec.contains("closes on Unix"),
-        "store spec must not keep the false 'closes on Unix' claim"
+        !spec_carries_the_unix_closure_claim(spec),
+        "store spec must not keep the false 'closes on Unix' claim in any wording"
     );
     assert!(
         spec.contains("macOS"),
@@ -1475,9 +1495,181 @@ fn store_spec_states_the_non_posix_acl_residual() {
         "store spec must state that declining the DACL read is a policy choice, not a technical block"
     );
     assert!(
-        !spec.contains("forbid(unsafe_code)"),
+        spec.contains("not because it is technically impossible"),
+        "store spec must state that declining the DACL read is not because it is technically impossible"
+    );
+    assert!(
+        !spec_presents_the_unsafe_ban_as_a_dacl_block(spec),
         "store spec must not present the unsafe ban as a technical block on the DACL read"
     );
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
+/// for the two helpers below. Clauses end at ". ", "! ", "? " and ";" (a
+/// bare "." does not split, so `src/lib.rs` stays one clause).
+fn spec_clauses(lower: &str) -> Vec<String> {
+    lower
+        .replace(". ", "\n")
+        .replace(".\n", "\n")
+        .replace("! ", "\n")
+        .replace("!\n", "\n")
+        .replace("? ", "\n")
+        .replace("?\n", "\n")
+        .replace(';', "\n")
+        .split('\n')
+        .map(|clause| clause.to_string())
+        .collect()
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8: the false "closes the window on Unix"
+/// claim, in every wording the gate must catch. The old
+/// `!spec.contains("closes on Unix")` pin caught one capitalisation of one
+/// wording only, and even a three-needle list misses combinations ("closes
+/// the window on every Unix" passed the first revision of this fix -- the
+/// fix-level control FC1a caught it). The claim is therefore matched on
+/// its shape, per clause: a clause ties "closes" to "unix" with a window
+/// or a scope word ("the window", "every", "all", "each") or with the
+/// direct "closes on unix" adjacency. That covers "closes the window on
+/// Unix" (with or without "That"), "closes on every Unix", "closes the
+/// window on every Unix" and "closes on Unix", in any capitalisation (the
+/// spec is lowercased first). The corrected "closes on Linux" has no
+/// "unix" and matches nothing, and an unrelated "closes ... on Unix"
+/// clause without a window or scope word does not match either. ("The
+/// window" is matched with its article so the OS name "Windows" does not
+/// count.)
+fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
+    const SCOPE: [&str; 5] = ["the window", "every", "all", "each", "closes on unix"];
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("closes")
+            && clause.contains("unix")
+            && SCOPE.iter().any(|word| clause.contains(word))
+    })
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8: the blanket
+/// `!spec.contains("forbid(unsafe_code)")` pin rejected an accurate
+/// cross-reference to the crate attribute (`#![forbid(unsafe_code)]`,
+/// `src/lib.rs:61`). Only the false claim is forbidden: a clause that ties
+/// the attribute to the DACL read with a blocking or causal word -- i.e.
+/// presents the unsafe ban as the technical block on the DACL read. A bare
+/// cross-reference ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`")
+/// names the attribute without claiming it blocks anything, so it passes,
+/// even in the DACL paragraph itself.
+/// Known limits, by design: a causal claim split across two clauses ("the
+/// DACL read is impossible; this is because of forbid(unsafe_code)") or
+/// two sentences is not caught, and a denial that names the attribute in
+/// the same clause as the DACL read ("not because of
+/// forbid(unsafe_code)") trips the pin -- rephrase the denial without the
+/// literal, or file a follow-up. The positive pin on "not because it is
+/// technically impossible" is the backstop for both limits.
+fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
+    const BLOCKING: [&str; 11] = [
+        "prevents",
+        "blocks",
+        "makes",
+        "renders",
+        "precludes",
+        "rules out",
+        "cannot",
+        "can't",
+        "unable",
+        "impossible",
+        "because",
+    ];
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("forbid(unsafe_code)")
+            && clause.contains("dacl")
+            && BLOCKING.iter().any(|word| clause.contains(word))
+    })
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8: probe -- the gate must catch the false
+/// "closes the window on Unix" claim reworded, and the unsafe-ban-as-block
+/// claim reworded, while passing an accurate cross-reference to
+/// `#![forbid(unsafe_code)]` (`src/lib.rs:61`). Each mutated copy runs the
+/// exact gate logic (`assert_store_spec_acl_residual`) under
+/// `catch_unwind`, and the probe asserts on the panic message, so a
+/// failure lands at the intended assertion, not at some other pin. Every
+/// rewording keeps the corrected wording ("closes on Linux", "policy
+/// choice", "not because it is technically impossible") intact, so the
+/// only assertion that can fail is the intended one.
+#[test]
+fn store_spec_acl_residual_probe_catches_reworded_claims() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    // Baseline: the shipped spec passes the gate.
+    assert_store_spec_acl_residual(&spec);
+
+    // The Unix-closure claim, reworded -- each must fail the gate at the
+    // closure pin.
+    for wording in [
+        "That closes the window on Unix",
+        "Closes the window on Unix",
+        "The re-check closes on every Unix",
+        "The re-check closes the window on every Unix",
+    ] {
+        let mutated = spec.replacen(
+            "closes on Linux stays open there",
+            &format!("closes on Linux stays open there. {wording}"),
+            1,
+        );
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' rewording must change the spec"
+        );
+        let message = gate_failure_message(&mutated)
+            .expect("gate must fail on the reworded Unix-closure claim");
+        assert!(
+            message.contains("must not keep the false 'closes on Unix' claim"),
+            "gate must fail at the closure pin on '{wording}', got: {message}"
+        );
+    }
+
+    // The unsafe-ban-as-block claim, reworded -- must fail at the forbid pin.
+    let mutated = spec.replacen(
+        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+        "(forbid(unsafe_code) makes a DACL read impossible)",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the unsafe-ban rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated).expect("gate must fail on the unsafe-ban claim");
+    assert!(
+        message.contains("must not present the unsafe ban as a technical block"),
+        "gate must fail at the unsafe-ban pin, got: {message}"
+    );
+
+    // An accurate cross-reference to the crate attribute -- must pass.
+    let mutated = spec.replacen(
+        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+        "(see `#![forbid(unsafe_code)]` in `src/lib.rs:61`)",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the cross-reference must change the spec"
+    );
+    assert_store_spec_acl_residual(&mutated);
+}
+
+/// Runs the ACL-residual gate logic and returns its panic message when it
+/// fails, `None` when it passes. (L8 probe helper.)
+fn gate_failure_message(spec: &str) -> Option<String> {
+    match std::panic::catch_unwind(|| assert_store_spec_acl_residual(spec)) {
+        Ok(()) => None,
+        Err(payload) => {
+            if let Some(message) = payload.downcast_ref::<&str>() {
+                Some((*message).to_string())
+            } else if let Some(message) = payload.downcast_ref::<String>() {
+                Some(message.clone())
+            } else {
+                Some("<non-string panic payload>".to_string())
+            }
+        }
+    }
 }
 
 /// CAND-R2-INF-CLI03-R3-F4: the store spec still claimed the INF-L09

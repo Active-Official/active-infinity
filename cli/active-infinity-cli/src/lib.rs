@@ -1358,6 +1358,25 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// `docs/spec/store.md`); the damage is bounded, because a substituted
 /// object fails the content-hash check and `get` reports it as absent or
 /// unreadable. All other call sites pass `None`: no store is in play there.
+///
+/// CAND-R2-INF-CLI03-R3-F3-R1-A2: the temp name itself is predictable
+/// (`.{name}.tmp.{pid}.{slot}` with the slot seeded from `subsec_nanos`
+/// plus a static counter), so a co-tenant with write to the destination
+/// directory can rename the temp away between creation and rename and
+/// plant a file or symlink at the same name; the rename would then
+/// publish attacker-chosen bytes -- or a link to them -- at `--output`
+/// and exit 0. On Unix the temp's identity (`dev`, `ino`, read from the
+/// open file) is recorded at creation and re-checked against
+/// `symlink_metadata` of the path immediately before the rename; a
+/// planted file, a planted symlink, or a missing temp refuses instead
+/// of publishing. That shrinks the window to the check-then-rename
+/// instant; it cannot close it entirely, because the check and the
+/// rename are two syscalls and a swap can still land between them, but
+/// the attacker then has to win a microsecond race instead of the
+/// whole write. On Windows there is no stable file identity on stable
+/// Rust (the same reason the store pins its root with a token file
+/// instead), so the check does not run there and the substitution stays
+/// a documented residual.
 fn write_output(
     output: Option<&str>,
     bytes: &[u8],
@@ -1441,6 +1460,26 @@ fn write_output(
     let Some(mut file) = file else {
         return Err("cannot create a temporary output file".to_string());
     };
+    // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): record the temp file's
+    // identity from the open handle now, before anything else can
+    // happen to the path: the name is predictable, and a co-tenant with
+    // write to the destination directory can rename the temp away and
+    // plant a file or symlink at the same name before the rename below.
+    // The identity is re-checked immediately before the rename. A temp
+    // whose identity cannot be established is not published: refusing
+    // costs a failed write, publishing costs attacker-chosen bytes at
+    // `--output`. On Windows there is no stable file identity on stable
+    // Rust (see `temp_file_identity`), so this is Unix-only and the
+    // substitution stays a documented residual there.
+    #[cfg(unix)]
+    let temp_identity = match temp_file_identity(&file) {
+        Some(identity) => identity,
+        None => {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err("cannot identify the temporary output file".to_string());
+        }
+    };
     // R2-INF-CLI-03 rework 1 (F1): re-check containment now that the temp
     // file exists, against the directory the filesystem actually resolved
     // -- the pre-write check ran before the (potentially long) store read,
@@ -1477,6 +1516,24 @@ fn write_output(
         let _ = fs::remove_file(&temp);
         return Err(error.to_string());
     }
+    // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): the temp is still the file
+    // this process created, or the write is refused. The rename below
+    // publishes whatever the temp path names at that instant -- a file
+    // or symlink planted at the predictable temp name after creation
+    // would land at `--output` and the CLI would exit 0. The check runs
+    // immediately before the rename so the window is the
+    // check-then-rename instant, not the whole write; a swap landing
+    // inside that instant is still possible (two syscalls), and is a
+    // residual. A refusal removes the temp path -- for a planted
+    // symlink that removes the link, not its target.
+    #[cfg(unix)]
+    if !temp_file_still_ours(&temp, temp_identity) {
+        let _ = fs::remove_file(&temp);
+        return Err(
+            "refusing to publish --output: the temporary output file was replaced before the rename"
+                .to_string(),
+        );
+    }
     // `rename` replaces the destination entry (it does not write through a
     // symbolic link), so a crash leaves the old file intact.
     if let Err(error) = fs::rename(&temp, path) {
@@ -1484,6 +1541,44 @@ fn write_output(
         return Err(error.to_string());
     }
     Ok(())
+}
+
+/// A stable identity for a file, when the platform exposes one
+/// (CAND-R2-INF-CLI03-R3-F3-R1-A2): the open handle's `(dev, ino)` on
+/// Unix. The identity is read from the handle, never the path, so it is
+/// the file this process created even if the path has already been
+/// swapped underneath it. On Windows there is no file-index identity on
+/// stable Rust: `MetadataExt::file_index` and `volume_serial_number`
+/// are nightly-only (`windows_by_handle`, rust-lang/rust#63010), and
+/// this crate forbids `unsafe` code, so the Win32
+/// `GetFileInformationByHandle` route is closed too -- the same reason
+/// the store pins its root with a token file instead. The pre-rename
+/// check therefore does not run on Windows, and the temp-name
+/// substitution stays a documented residual there.
+#[cfg(unix)]
+fn temp_file_identity(file: &fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Whether the path still names the temp file this process created
+/// (CAND-R2-INF-CLI03-R3-F3-R1-A2): on Unix the `(dev, ino)` recorded
+/// at creation must match `symlink_metadata` of the path now, and the
+/// path must not be a symlink. `symlink_metadata` (not `metadata`) so a
+/// planted symlink is seen as a link, not followed to its target.
+/// Anything else refuses: a planted file has a different inode, a
+/// planted symlink fails the link check, a renamed-away temp fails the
+/// lookup. A hard link to the same file passes by construction -- it IS
+/// the same file, same bytes -- so it is not a substitution. The check
+/// is the seam the unit tests pin; `write_output` calls it immediately
+/// before the rename.
+#[cfg(unix)]
+fn temp_file_still_ours(temp: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(temp) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.dev() == identity.0 && meta.ino() == identity.1
 }
 
 /// Refuse an output path that names an input: a truncating write would destroy
@@ -2033,5 +2128,60 @@ mod tests {
             Some(unrelated.to_str().expect("unrelated path")),
             expected
         ));
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A2: the pre-rename seam
+    /// (`temp_file_still_ours`) pins the temp file's identity. The race
+    /// itself -- a swap between creation and rename inside
+    /// `write_output` -- has no hook a test can drive deterministically,
+    /// so these tests pin the exact check the rename path calls, in
+    /// every substitution shape the finding names: an untouched temp
+    /// still passes, a rename-away plus a planted file refuses, a
+    /// rename-away plus a planted symlink refuses, and a missing temp
+    /// refuses. A wrong identity (another file's `(dev, ino)`) refuses
+    /// too, so the check compares identities, not mere existence. A
+    /// hard link to the same file passes: it IS the same file, same
+    /// bytes, so publishing it is not a substitution. On Windows the
+    /// check does not exist (no stable file identity), so this test is
+    /// Unix-only.
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_identity_check_pins_the_created_temp_file() {
+        let dir = temp_dir("temp-identity-check");
+        let temp = dir.path.join(".out.ainf.tmp.123.456");
+        let file = fs::File::create_new(&temp).expect("create temp");
+        let identity = temp_file_identity(&file).expect("identity");
+        // Untouched: the check passes.
+        assert!(temp_file_still_ours(&temp, identity));
+        // A wrong identity -- another file's (dev, ino) -- refuses, so
+        // the check compares identities, not mere existence.
+        let other = dir.path.join("other");
+        let other_file = fs::File::create_new(&other).expect("create other");
+        let other_identity = temp_file_identity(&other_file).expect("other identity");
+        assert_ne!(
+            identity, other_identity,
+            "test setup: distinct files share no identity"
+        );
+        assert!(!temp_file_still_ours(&temp, other_identity));
+        drop(other_file);
+        // A hard link to the same file passes: same inode, same bytes.
+        let hard = dir.path.join("hard-link");
+        fs::hard_link(&temp, &hard).expect("hard link");
+        assert!(temp_file_still_ours(&hard, identity));
+        // Rename-away plus a planted file at the same name refuses: the
+        // planted file has a different inode.
+        let stash = dir.path.join("stashed-temp");
+        fs::rename(&temp, &stash).expect("rename temp away");
+        fs::write(&temp, b"attacker bytes").expect("plant file");
+        assert!(!temp_file_still_ours(&temp, identity));
+        // Rename-away plus a planted symlink at the same name refuses:
+        // the check sees the link, not its target.
+        fs::remove_file(&temp).expect("remove planted file");
+        std::os::unix::fs::symlink(&stash, &temp).expect("plant symlink");
+        assert!(!temp_file_still_ours(&temp, identity));
+        // A missing temp refuses.
+        fs::remove_file(&temp).expect("remove planted symlink");
+        assert!(!temp_file_still_ours(&temp, identity));
+        drop(file);
     }
 }

@@ -60,8 +60,21 @@ Store::len() / Store::try_len()
 - `get` reports every failure with the one message
   "object is absent or unreadable", whether the name is absent, the bytes
   fail the content-hash check, or the object cannot be read, so a lookup
-  is not an existence oracle. A service that sits in front of a store must
-  map every `infinity/store` failure to one response and must not forward
+  is not a message oracle: the failure message never says which case
+  happened. It is still a timing oracle (CAND-R2-INF-CLI03-R3-F4-R1-A1):
+  an absent name costs one metadata call (tens of microseconds on the
+  measured Windows host), while a present name pays the read plus the
+  full canonical validation, about 150 microseconds for a 352-byte image
+  and about 4.3 milliseconds for a 1 MiB image in a release build, so
+  the two are distinguishable by wall-clock time. No minimal store-side
+  change closes that gap: the present cost grows with the object size,
+  and an absent name has no size to match, so fixed dummy work would
+  equalize one size and miss every other, and dummy work sized to the
+  ceiling would make every failed lookup take seconds. The residual is
+  accepted: existence is already directly observable through `contains`,
+  `len`, and the success bit, so locally the timing signal reveals
+  nothing new. A service that sits in front of a store must map
+  every `infinity/store` failure to one response and must not forward
   `Display`. `contains` is a snapshot and does not reserve the object for
   a later `get`.
 - `len` counts regular files named `<64 lowercase hex>.ainf`; `try_len` fails

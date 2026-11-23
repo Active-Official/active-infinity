@@ -1703,6 +1703,19 @@ fn store_spec_states_the_single_message_get_contract() {
         !spec.contains("does not match its key"),
         "store spec must not keep the stale claim that get reports a wrong-key object distinctly"
     );
+    // CAND-R2-INF-CLI03-R3-F4-R1-A1: the one-message contract closes the
+    // message oracle only. The spec must scope the claim to messages and
+    // record the measured timing residual (absent vs present names are
+    // distinguishable by wall-clock time; no minimal store-side close
+    // exists), not claim a lookup is not an existence oracle at all.
+    assert!(
+        spec.contains("It is still a timing oracle (CAND-R2-INF-CLI03-R3-F4-R1-A1)"),
+        "store spec must record the measured timing residual for absent vs present names"
+    );
+    assert!(
+        !spec.contains("so a lookup is not an existence oracle"),
+        "store spec must not claim a lookup is not an existence oracle without scoping it to messages"
+    );
 }
 
 /// R2-INF-ENC-01 rework 2 (F3/F4): `docs/spec/layout.md` states the blob-table

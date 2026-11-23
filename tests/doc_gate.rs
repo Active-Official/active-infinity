@@ -254,6 +254,29 @@ fn hardening_documents_exist_and_state_their_rules() {
     assert!(compatibility.contains("Deprecation window"));
 }
 
+/// CAND-R2-INF-CLI04-R3-F2-R1-A4: the `ci-contract` gate -- the
+/// in-tree guard that `cli` and `cli-windows` stay named in the
+/// `cli-gate` aggregate (scripts/check_ci_jobs.py, contract items
+/// 1-7) -- must be registered in the hardening matrix, in both
+/// places: the `[gates]` table of invariant-map.toml and the
+/// generated gates table of STATUS.md. The 983 review found the gate
+/// unregistered in both; this pin fails if either registration is
+/// dropped again.
+#[test]
+fn ci_contract_gate_is_registered_in_the_hardening_matrix() {
+    let map =
+        fs::read_to_string(repo_path("docs/hardening/invariant-map.toml")).expect("invariant map");
+    assert!(
+        map.contains("ci-contract = \"python3 scripts/check_ci_jobs.py\""),
+        "invariant-map.toml must register the ci-contract gate with the exact CI command"
+    );
+    let status = fs::read_to_string(repo_path("docs/hardening/STATUS.md")).expect("status");
+    assert!(
+        status.contains("| `ci-contract` | `python3 scripts/check_ci_jobs.py` |"),
+        "STATUS.md must list the ci-contract gate in the generated gates table"
+    );
+}
+
 #[test]
 fn security_spec_lists_every_invariant() {
     let spec = fs::read_to_string(repo_path("docs/spec/security.md")).expect("security spec");

@@ -174,6 +174,7 @@ Run: `python scripts/negative_controls.py --check`. CI job `negative-controls`.
 | 32-bit i686 lane | pass | `scripts/check_32bit.sh`, Docker |
 | Benchmark matrix | checked in | `benches/codec.rs`, `docs/spec/performance.md` |
 | Perf budgets | pass | `cargo test --test perf_budget` |
+| CI-contract gate | pass | CI job `ci-contract` |
 
 ## Phase H3–H9 evidence
 
@@ -616,6 +617,7 @@ Negative control (implemented): Delete one bounds check in validate (for example
 | `audit` | `cargo audit` |
 | `baseline-tag` | `git rev-parse --verify hardening-baseline^{commit}` |
 | `bench` | `cargo bench --locked --bench codec --no-run` |
+| `ci-contract` | `python3 scripts/check_ci_jobs.py` |
 | `clippy` | `cargo clippy --locked --all-targets --all-features -- -D warnings` |
 | `clippy-nodefault` | `cargo clippy --locked --all-targets --no-default-features -- -D warnings` |
 | `deny` | `cargo deny check` |

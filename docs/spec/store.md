@@ -45,8 +45,9 @@ Store::len() / Store::try_len()
   (it forbids `unsafe` in its own code and adds no new dependency for this),
   not because it is technically impossible -- a dependency may use `unsafe`
   internally. A shared root therefore stays a documented residual
-  on Windows and on macOS, bounded because a substituted object fails the
-  content-hash check and `get` reports it as absent or unreadable.
+  on Windows, macOS, and Linux mounts with non-POSIX ACLs (NFSv4/SMB),
+  bounded because a substituted object fails the content-hash check and
+  `get` reports it as absent or unreadable.
 - One object has one envelope: re-storing the identical `SignedImage` is a
   no-op; a second envelope for the same image (another signer, another
   signature) is refused rather than replacing evidence a reader may have pinned.

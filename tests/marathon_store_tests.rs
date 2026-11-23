@@ -97,6 +97,35 @@ fn get_refuses_an_object_larger_than_the_read_limit() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F4-R1-A2: `contains` is a name-presence snapshot,
+/// not a validity check. A planted file that is not a valid image still
+/// answers `true`; only `get` proves the bytes. (The oversized planted file
+/// above pins the same presence semantics for a file `get` refuses on size;
+/// this pins it for small garbage bytes.)
+#[test]
+fn contains_reports_a_planted_non_image() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Store::open(directory.path()).expect("store");
+    let hash = [0x33u8; 32];
+    fs::write(
+        object_path(directory.path(), &hash),
+        b"planted garbage, not an image",
+    )
+    .expect("plant");
+    assert!(
+        store.contains(&hash),
+        "contains answers from the name alone; a planted non-image is present"
+    );
+    let error = store
+        .get(&hash)
+        .expect_err("get must refuse planted garbage");
+    assert_eq!(error.code(), "infinity/store", "{error}");
+    assert!(
+        !store.contains(&[0x44u8; 32]),
+        "an absent name still answers false"
+    );
+}
+
 #[test]
 fn put_refuses_an_oversized_occupant_with_the_store_code() {
     let directory = tempfile::tempdir().expect("tempdir");

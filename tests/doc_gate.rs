@@ -1718,6 +1718,34 @@ fn store_spec_states_the_single_message_get_contract() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F4-R1-A2: the store spec and the `contains` rustdoc
+/// must state that `contains` is a name-presence snapshot, not a validity
+/// check: a planted file that is not a valid image still answers `true`,
+/// and only `get` proves the bytes. The pins are exact single-line phrases,
+/// nothing broader: a wider pin would reject accurate prose, the failure mode
+/// the L8 lexical pins showed. No negative pin is added: no stale
+/// contains-validity sentence exists in the spec or the rustdoc to forbid --
+/// the rustdoc's first line is ambiguous, not false, and is clarified rather
+/// than removed -- and the marathon test is the behavioural guard: if a
+/// future maintainer "fixes" `contains` to validate, it fails.
+#[test]
+fn store_spec_states_contains_is_a_name_presence_snapshot() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("including planted bytes that are not a valid image"),
+        "store spec must state that a planted non-image still answers contains true"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A2)"),
+        "store spec must cite the finding that pins the contains snapshot semantics"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("not read or validate the bytes"),
+        "the contains rustdoc must state that it does not read or validate the bytes"
+    );
+}
+
 /// R2-INF-ENC-01 rework 2 (F3/F4): `docs/spec/layout.md` states the blob-table
 /// rule the encoder implements (rework 2, option A -- the 206545b rule):
 /// records are identified by their full `(hash, offset, length)` tuple and

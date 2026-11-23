@@ -76,7 +76,10 @@ Store::len() / Store::try_len()
   nothing new. A service that sits in front of a store must map
   every `infinity/store` failure to one response and must not forward
   `Display`. `contains` is a snapshot and does not reserve the object for
-  a later `get`.
+  a later `get`: it answers from the name alone, so a regular file at the
+  name -- including planted bytes that are not a valid image -- answers
+  `true`, and only `get` proves the bytes are the canonical image for this
+  hash (CAND-R2-INF-CLI03-R3-F4-R1-A2).
 - `len` counts regular files named `<64 lowercase hex>.ainf`; `try_len` fails
   when the directory cannot be read, while `len` reports zero.
 

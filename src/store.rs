@@ -253,7 +253,10 @@ impl Store {
     /// Whether the store contains a regular object file for this hash.
     ///
     /// This is a snapshot: a `contains` answer does not reserve the object, so
-    /// a later `get` can still fail. It never reports a symbolic link or a
+    /// a later `get` can still fail. It answers from the name alone and does
+    /// not read or validate the bytes, so a planted file that is not a valid
+    /// image still answers `true`; only `get` proves the bytes are the
+    /// canonical image for this hash. It never reports a symbolic link or a
     /// directory as an object.
     pub fn contains(&self, hash: &[u8; 32]) -> bool {
         fs::symlink_metadata(self.path_for(hash)).is_ok_and(|meta| meta.is_file())

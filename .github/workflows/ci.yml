@@ -918,6 +918,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Package (the tarball must build on its own)
         run: cargo package --locked
+      - name: Packaged crate tests (a downstream cargo test must pass)
+        run: |
+          # CAND-R2-INF-CLI03-R3-F3-R1-L6: `cargo package` only verifies
+          # the tarball builds -- it never runs its tests. The core doc
+          # gate used to read `cli/active-infinity-cli/src/lib.rs`, a path
+          # the package excludes, so a downstream `cargo test` on the
+          # unpacked crate panicked while this job stayed green. Unpack
+          # the tarball and run the packaged doc gate in it, exactly as a
+          # downstream consumer would. No --locked: no lockfile ships in
+          # the package, so the resolver runs fresh (that is also what a
+          # downstream consumer gets). The globs avoid pinning the version
+          # in this file.
+          # NOTE: this runs only the doc gate, not the full suite. A full
+          # downstream `cargo test` cannot pass yet: tests/fuzz_helper_tests.rs
+          # is packaged but the fuzz/fuzz_targets/common.rs it includes is
+          # not (fuzz/ is a nested package, so cargo package does not ship
+          # it), and tests/fuzz_manifest_tests.rs likewise reads fuzz/
+          # paths that are not shipped -- the unpacked suite fails to
+          # compile before any test runs. That is a separate pre-existing
+          # packaging gap (same class as this finding, different file);
+          # widen this step to a full `cargo test` when it is fixed.
+          rm -rf /tmp/packaged-crate
+          mkdir -p /tmp/packaged-crate
+          tar -xzf target/package/active-infinity-*.crate -C /tmp/packaged-crate
+          cd /tmp/packaged-crate/active-infinity-*
+          cargo test --test doc_gate
 
   fuzz:
     runs-on: ubuntu-latest

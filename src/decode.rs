@@ -155,7 +155,8 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// payload bytes, each annotation charges `size_of::<Annotation>()`, each
 /// provenance entry charges `size_of::<ProvEntry>()`, each extension
 /// charges `size_of::<(u64, Vec<u8>)>()`, each table/schema-table field
-/// charges `size_of::<(String, NodeId)>()`, each type-enum member charges
+/// charges `size_of::<(String, NodeId)>()`, each array child charges
+/// `size_of::<NodeId>()`, each type-enum member charges
 /// `size_of::<String>()` per referencing `SchemaField`, and each binding
 /// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
 /// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
@@ -171,7 +172,13 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3,
 /// and one 65,536-empty-member enum named by one SchemaField (1,572,864
 /// bytes of member `String`s under a 0-byte member-text charge) the same
-/// until CAND-R2-INF-DEC-03-R3-F2-R1-F1.
+/// until CAND-R2-INF-DEC-03-R3-F2-R1-F1, and one Array root holding
+/// 2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a
+/// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN.
+/// Residual: the Interpolate `Expr`-parts analogue (each `Expr` part
+/// materialises one `InterpPart`, 24 bytes measured, charged 0) is still
+/// uncharged -- filed as CAND-R2-INF-DEC-03-R3-F2-PARTS (registry line
+/// 1121), not charged here.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
@@ -242,6 +249,23 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 &mut total,
                 validated.unit_name_len(node_u32(rec.a, index)?)?,
             )?,
+            7 => {
+                let start = node_u32(rec.a, index)?;
+                let end = node_range_end(start, node_u32(rec.b, index)?, index)?;
+                // CAND-R2-INF-DEC-03-R3-F2-CHILDREN (HIGH): every child
+                // materialises one `NodeId` (4 bytes measured) in the
+                // elements Vec even when the child node itself costs 0 (a
+                // Null child charges nothing), so the slot cost is charged
+                // per child. Charging nothing let one Array root holding
+                // 2,097,152 copies of one Null pass a 1 MiB budget while
+                // materialising 8,388,608 bytes of elements Vec.
+                // `capacity_hint` is exact (the min of the child count and
+                // the children-table size), so the per-child charge is the
+                // materialised size, not a lower bound.
+                for _offset in start..end {
+                    charge(&mut total, size_of::<NodeId>() as u64)?;
+                }
+            }
             8 | 20 => {
                 let start = node_u32(rec.a, index)?;
                 let end = node_range_end(start, node_u32(rec.b, index)?, index)?;

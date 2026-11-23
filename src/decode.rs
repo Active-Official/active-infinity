@@ -155,10 +155,12 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// payload bytes, each annotation charges `size_of::<Annotation>()`, each
 /// provenance entry charges `size_of::<ProvEntry>()`, each extension
 /// charges `size_of::<(u64, Vec<u8>)>()`, each table/schema-table field
-/// charges `size_of::<(String, NodeId)>()`, and each binding charges
-/// `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
+/// charges `size_of::<(String, NodeId)>()`, each type-enum member charges
+/// `size_of::<String>()` per referencing `SchemaField`, and each binding
+/// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
 /// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
-/// empty extension payload, an empty field name) still allocates a full
+/// empty extension payload, an empty field name, an empty enum member)
+/// still allocates a full
 /// struct on push, and charging only payload bytes let 50,000 zero-payload
 /// annotations (2,000,000 bytes of structs) pass a 1 MiB budget
 /// (R2-INF-DEC-03 rework 2, F1) -- and 65,536 zero-payload extensions
@@ -166,7 +168,10 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// and 262,144 four-field tables (33,554,432 bytes of field Vecs under a
 /// 1,048,576-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F2,
 /// and 209,715 five-char bindings (11,744,040 bytes of tuples under a
-/// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3.
+/// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3,
+/// and one 65,536-empty-member enum named by one SchemaField (1,572,864
+/// bytes of member `String`s under a 0-byte member-text charge) the same
+/// until CAND-R2-INF-DEC-03-R3-F2-R1-F1.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
@@ -196,9 +201,12 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     };
     // Materialised bytes of each type entry's enum members, computed once
     // per type (not once per referencing node): only code 8 (`Enum`) clones
-    // strings, and only its `AUX_TYPE_ENUM_ITEM` aux records do. The sum is
-    // saturated, not budget-checked, here: it is only a per-type figure, and
-    // the budget trips when a `SchemaField` actually charges it below.
+    // strings, and only its `AUX_TYPE_ENUM_ITEM` aux records do. Each member
+    // costs one `String` slot (24 bytes) plus its text, per referencing
+    // `SchemaField` -- the slot is charged here so the per-type figure
+    // matches what `decode_type` clones per node. The sum is saturated, not
+    // budget-checked, here: it is only a per-type figure, and the budget
+    // trips when a `SchemaField` actually charges it below.
     let type_count = validated.span(crate::layout::Section::Types).count;
     let mut type_cost: Vec<u64> = Vec::with_capacity(type_count as usize);
     for index in 0..type_count {
@@ -209,7 +217,16 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
             for offset in start..end {
                 let (tag, value) = validated.aux(offset)?;
                 if tag == crate::layout::AUX_TYPE_ENUM_ITEM {
-                    cost = cost.saturating_add(validated.string(value)?.len() as u64);
+                    // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL): every member
+                    // materialises one `String` (24 bytes measured) per
+                    // referencing `SchemaField`, even when it is empty, so the
+                    // slot cost is charged per member on top of the member
+                    // text. Charging only the text let one 65,536-empty-member
+                    // enum pass a 1 MiB budget while materialising 1,572,864
+                    // bytes of member Strings per referencing field.
+                    cost = cost.saturating_add(
+                        size_of::<String>() as u64 + validated.string(value)?.len() as u64,
+                    );
                 }
             }
         }
@@ -699,7 +716,15 @@ fn decode_type(validated: &Validated<'_>, index: u32) -> Result<TypeSpec> {
             closed: flags & 1 != 0,
         },
         8 => {
-            let mut items = Vec::new();
+            // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL): reserve exactly the
+            // member count, so the allocation matches the per-member slot
+            // charge in `type_cost` (`check_decoded_budget`) one-for-one.
+            // `len` is the type entry's aux-record count, and every aux
+            // record of an enum is an `AUX_TYPE_ENUM_ITEM` (any other tag
+            // errors below), so capacity == member count exactly. `len` is
+            // bounded by the aux table (`check_types` refuses an out-of-range
+            // aux range), so the reservation cannot exceed `max_aux` entries.
+            let mut items = Vec::with_capacity(len as usize);
             let end = type_range_end(start, len, index)?;
             for offset in start..end {
                 let (tag, value) = validated.aux(offset)?;

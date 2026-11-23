@@ -994,6 +994,122 @@ fn r2_dec03r2_bindings_boundary_pins_tuple_charge() {
     assert_eq!(decoded.bindings().len(), 16_384);
 }
 
+/// `fields` SchemaField nodes, each naming one interned enum type with
+/// `members` empty members, under an Array root. The encoder interns the
+/// identical enum to one type entry (asserted by the test via meta.types).
+fn type_enum_flood_image(fields: u32, members: usize) -> Vec<u8> {
+    let members_vec = vec![String::new(); members];
+    let mut module = InfinityModule::new();
+    let mut elems = Vec::with_capacity(fields as usize);
+    for _ in 0..fields {
+        let id = module.push(Inode::SchemaField(SchemaFieldSpec::bare(TypeSpec::Enum(
+            members_vec.clone(),
+        ))));
+        elems.push(id);
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    encode(&module).expect("encode type-enum module")
+}
+
+/// (schema fields, type-enum members) in a decoded module.
+fn count_type_enum_slots(module: &InfinityModule) -> (usize, usize) {
+    let mut fields = 0usize;
+    let mut members = 0usize;
+    for node in module.nodes() {
+        if let Inode::SchemaField(spec) = node {
+            fields += 1;
+            if let TypeSpec::Enum(items) = &spec.typ {
+                members += items.len();
+            }
+        }
+    }
+    (fields, members)
+}
+
+#[test]
+fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL, review of the 1028 fix,
+    // finding 1): one interned enum type with 65,536 empty members,
+    // referenced by one SchemaField. The member strings carry 0 payload
+    // bytes, but decode clones one `String` (24 bytes measured) per member
+    // per referencing node: 65,536 x 24 = 1,572,864 bytes under a 1 MiB
+    // budget. Pre-fix `type_cost` summed only member text (0), so the
+    // image decoded; post-fix the slot charge refuses it.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the aux
+    // count leg (max_aux 1<<24) both admit the fixture, so the plain 1 MiB
+    // profile reaches the decoded-budget leg directly -- no limit has to be
+    // raised. The fixture charges nothing else: the Array root (kind 7) is
+    // uncharged, there are no bindings, no annotations, no provenance and
+    // no extensions, and the SchemaField carries no deprecated string.
+    let image = type_enum_flood_image(1, 65_536);
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    let meta = validate(&image).expect("the image is structurally valid");
+    assert_eq!(meta.types, 1, "the enum type must be interned to one entry");
+    // Flood refusal, lenient path: 1,572,864 bytes of member Strings under a
+    // 1 MiB budget.
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,864 bytes of type-enum member Strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 1,572,864 bytes of type-enum member Strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Exact boundary: 65,536 x 24 = 1,572,864 bytes. A budget of exactly
+    // that admits (the charge trips only when the total EXCEEDS the budget);
+    // one byte less refuses.
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let (fields, members) = count_type_enum_slots(&decoded);
+    assert_eq!(fields, 1);
+    assert_eq!(members, 65_536);
+    let all_empty = decoded.nodes().iter().all(|node| match node {
+        Inode::SchemaField(spec) => match &spec.typ {
+            TypeSpec::Enum(items) => items.iter().all(|s| s.is_empty()),
+            _ => true,
+        },
+        _ => true,
+    });
+    assert!(all_empty, "every boundary enum member must be empty");
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of type-enum member Strings",
+    ));
+    // ... and the no-opts/default path still succeeds: 1,572,864 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let (fields, members) = count_type_enum_slots(&decoded);
+    assert_eq!(fields, 1);
+    assert_eq!(members, 65_536);
+}
+
 #[test]
 fn r2_dec03r2_provenance_projection_includes_producer_model_tool() {
     // R2-INF-DEC-03 rework 2 (F2, MEDIUM): one 64 MiB string, provenance

@@ -157,8 +157,10 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// charges `size_of::<(u64, Vec<u8>)>()`, each table/schema-table field
 /// charges `size_of::<(String, NodeId)>()`, each array child charges
 /// `size_of::<NodeId>()`, each type-enum member charges
-/// `size_of::<String>()` per referencing `SchemaField`, and each binding
-/// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
+/// `size_of::<String>()` per referencing `SchemaField`, each binding
+/// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`,
+/// and each Interpolate part charges `size_of::<InterpPart>()` on top of its
+/// literal text: a
 /// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
 /// empty extension payload, an empty field name, an empty enum member)
 /// still allocates a full
@@ -174,11 +176,10 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// bytes of member `String`s under a 0-byte member-text charge) the same
 /// until CAND-R2-INF-DEC-03-R3-F2-R1-F1, and one Array root holding
 /// 2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a
-/// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN.
-/// Residual: the Interpolate `Expr`-parts analogue (each `Expr` part
-/// materialises one `InterpPart`, 24 bytes measured, charged 0) is still
-/// uncharged -- filed as CAND-R2-INF-DEC-03-R3-F2-PARTS (registry line
-/// 1121), not charged here.
+/// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN,
+/// and one Interpolate node with 65,536 `Expr` parts (1,572,864 bytes of
+/// parts Vec under a 0-byte charge) the same until
+/// CAND-R2-INF-DEC-03-R3-F2-PARTS.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
@@ -292,6 +293,24 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 let end = node_range_end(start, node_u32(rec.b, index)?, index)?;
                 for offset in start..end {
                     let (tag, value) = validated.part(offset)?;
+                    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH): every part
+                    // materialises one `InterpPart` (24 bytes measured) in
+                    // the parts Vec even when the part itself costs 0 (an
+                    // `Expr` part charges nothing else; an empty `Literal`
+                    // part charges no payload), so the slot cost is charged
+                    // per part on top of the literal text. Charging only the
+                    // text let one Interpolate node with 65,536 `Expr` parts
+                    // pass a 1 MiB budget while materialising 1,572,864
+                    // bytes of parts Vec. The slot charge is NOT a double
+                    // count for `Literal` parts: the text charge covers the
+                    // String's heap payload (its length) while the slot
+                    // charge covers the 24-byte `InterpPart` enum itself in
+                    // the Vec -- disjoint memory, the same split the field
+                    // arm makes between the `(String, NodeId)` tuple and the
+                    // name length. `capacity_hint` is exact (the min of the
+                    // part count and the parts-table size), so the per-part
+                    // charge is the materialised size, not a lower bound.
+                    charge(&mut total, size_of::<InterpPart>() as u64)?;
                     if tag == crate::layout::PART_LITERAL {
                         charge(&mut total, validated.string(value)?.len() as u64)?;
                     }

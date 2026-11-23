@@ -13,8 +13,8 @@
 
 use active_infinity::{
     decode, decode_with, encode, validate, validate_with, DecodeOpts, InfinityModule, Inode,
-    Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec,
-    UnitTag,
+    InterpPart, Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes,
+    TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -1348,4 +1348,185 @@ fn r2_dec03r2_array_children_refuse_null_flood() {
         })
         .expect("the decoded module has an Array root");
     assert_eq!(elems_len, 2_097_152);
+}
+
+#[test]
+fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH), found by F1 during the
+    // 1028 fix and filed from the F2 fix record section 7: kind 14
+    // (Interpolate) charged only PART_LITERAL strings in its parts loop,
+    // so `Expr` parts charged 0 while each allocates one `InterpPart`
+    // (24 bytes measured -- see the probe in RUN 01 of the fix record).
+    // One Null, one Interpolate root with 65,536 `Expr` parts, all
+    // pointing at the one Null: image 524,592 bytes, `decode_with`
+    // returned Ok under a 1 MiB budget while materialising 65,536 x 24 =
+    // 1,572,864 bytes of parts Vec. The fix charges one `InterpPart`
+    // (24 bytes) per part, so the total charge is exactly 1,572,864
+    // bytes and the 1 MiB budget refuses; the exact boundary pins the
+    // charge (65,536 x 24 = 1,572,864 admits, one byte less refuses).
+    // `capacity_hint` is exact (the min of the part count and the
+    // parts-table size), so the per-part charge IS the materialised
+    // size, not a lower bound.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the
+    // parts count leg (max_parts 1<<22) both admit the fixture, so the
+    // plain 1 MiB profile reaches the decoded-budget leg directly -- no
+    // limit has to be raised. The fixture charges nothing else: the one
+    // Null costs 0, there are no bindings, no annotations, no provenance
+    // and no extensions.
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let parts = vec![InterpPart::Expr(null); 65_536];
+    let root = module.push(Inode::Interpolate { parts });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode interpolate parts flood module");
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge lives
+    // in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,864 bytes of Interpolate parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 1,572,864 bytes of Interpolate parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes (the
+    // charge trips only when the total EXCEEDS the budget), one byte less
+    // refuses.
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts",
+    ));
+    // ... and the no-opts/default path still succeeds: 1,572,864 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+}
+
+#[test]
+fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH), the Literal half of the
+    // row's explicit decision: kind 14 charged only the literal TEXT
+    // (the String payload, by length), so an empty `Literal` part
+    // charged 0 while still materialising one 24-byte `InterpPart` in
+    // the parts Vec. The fix charges the 24-byte slot per part for
+    // BOTH variants, on top of the literal text -- and that is NOT a
+    // double count: the text charge covers the String's heap payload
+    // (its length), while the slot charge covers the 24-byte
+    // `InterpPart` enum itself in the Vec, disjoint memory (the same
+    // split the kind-8|20 field arm makes between the `(String,
+    // NodeId)` tuple and the name length). This test pins the Literal
+    // slot charge in isolation: 65,536 EMPTY literals carry a zero text
+    // charge, so the total is exactly 65,536 x 24 = 1,572,864 bytes and
+    // the boundary pin (1,572,864 admits, one byte less refuses) can
+    // only pass if the slot charge exists for `Literal` parts. The
+    // `Expr` pin in the sibling test isolates the same slot charge for
+    // `Expr` parts; the two pins together determine the per-part slot
+    // charge for both variants exactly.
+    //
+    // NOTE on the profile: as in the sibling test, the node count leg
+    // (max_nodes 1<<22) and the parts count leg (max_parts 1<<22) both
+    // admit the fixture, so the plain 1 MiB profile reaches the
+    // decoded-budget leg directly. The fixture charges nothing else:
+    // the Interpolate root is the only node in the module (no Null is
+    // built at all -- the literals point at the empty string), and
+    // there are no bindings, no annotations, no provenance and no
+    // extensions.
+    let mut module = InfinityModule::new();
+    let parts: Vec<InterpPart> = (0..65_536)
+        .map(|_| InterpPart::Literal(String::new()))
+        .collect();
+    let root = module.push(Inode::Interpolate { parts });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode interpolate literal flood module");
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,864 bytes of empty Literal parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes, one
+    // byte less refuses. The text charge is 0 throughout, so this pin
+    // isolates the Literal slot charge.
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of empty Literal parts",
+    ));
+    // ... and the no-opts/default path still succeeds.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
 }

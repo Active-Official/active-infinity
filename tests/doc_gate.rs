@@ -1779,6 +1779,45 @@ fn store_spec_states_contains_is_a_name_presence_snapshot() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F4-R1-A4: `get` reads under this handle's ceiling,
+/// not under the default codec ceiling. The spec must say so: a handle opened
+/// with `open_with_limits` / `with_limits` enforces its own
+/// `Limits::max_total_bytes` (8 MiB for `Limits::strict()`), and the default
+/// 1 GiB is only the ceiling a default handle carries. The envelope bound is
+/// the same ceiling plus the fixed 4096-byte envelope overhead, not the same
+/// bound. The pins are exact single-line phrases, nothing broader: a wider
+/// pin would reject accurate prose, the failure mode the L8 lexical pins
+/// showed. The negative pin forbids the stale phrase: the sentence it came
+/// from was false for a non-default handle, not merely silent. The code
+/// comment itself is pinned too, so a future edit that drops the
+/// handle qualifier from `get` fails here instead of silently widening the
+/// claim.
+#[test]
+fn store_spec_states_get_reads_under_this_handles_ceiling() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("`get` reads under this handle's ceiling"),
+        "store spec must state that get reads under this handle's ceiling"
+    );
+    assert!(
+        spec.contains("signature envelope gets the ceiling plus the fixed 4096-byte overhead"),
+        "store spec must state that the envelope bound is the ceiling plus the fixed overhead"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A4)"),
+        "store spec must cite the finding that pins the handle-ceiling wording"
+    );
+    assert!(
+        !spec.contains("default codec ceiling"),
+        "store spec must not keep the stale claim that get reads under the default codec ceiling"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("The bytes are read under this handle's size ceiling"),
+        "the get rustdoc must state that the read is under this handle's size ceiling"
+    );
+}
+
 /// R2-INF-ENC-01 rework 2 (F3/F4): `docs/spec/layout.md` states the blob-table
 /// rule the encoder implements (rework 2, option A -- the 206545b rule):
 /// records are identified by their full `(hash, offset, length)` tuple and

@@ -23,9 +23,11 @@ Store::len() / Store::try_len()
   on Windows alike; a race is resolved by comparing bytes, so identical content
   is a no-op and different content is an error. Filesystems without hard links
   fall back to a rename guarded by an existence check.
-- `get` reads under the default codec ceiling *before* allocating, proves the
-  canonical form (not just structural validity), and checks the result against
-  the requested key. The same bound applies to a signature envelope.
+- `get` reads under this handle's ceiling (`Limits::max_total_bytes`, 1 GiB
+  by default) *before* allocating, proves the canonical form (not just
+  structural validity), and checks the result against the requested key. A
+  signature envelope gets the ceiling plus the fixed 4096-byte overhead
+  (CAND-R2-INF-CLI03-R3-F4-R1-A4).
 - Only regular files are objects. A symbolic link at an object or envelope path
   is refused, and `Store::open` refuses a root that is a symbolic link or not a
   directory. On Windows this includes junctions: the standard library reports

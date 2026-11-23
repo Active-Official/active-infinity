@@ -7,9 +7,11 @@ the gate must run on any `python3` the CI runner has.
 Run: python3 scripts/test_check_ci_jobs.py
   or: python3 -m unittest discover -s scripts -p "test_*.py"
 """
+import io
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -94,6 +96,23 @@ class CheckCiJobsTest(unittest.TestCase):
     def test_block_form_missing_leg_fails(self):
         problems = self.check_text(workflow("    needs:\n      - cli"))
         self.assertTrue(any("missing `cli-windows`" in p for p in problems), problems)
+
+    def test_non_utf8_file_yields_violation_and_exit_1(self):
+        # CAND-R2-INF-CLI04-R3-F2-R1-L8: a non-UTF-8 file must yield a
+        # violation and exit 1, not an uncaught UnicodeDecodeError.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "probe.yml"
+            path.write_bytes(
+                b"name: probe\njobs:\n  cli:\n    runs-on: ubuntu-latest\n"
+                b"# invalid utf-8 bytes follow: \xff\xfe\xfd\n")
+            problems = check_ci_jobs.check(path)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("cannot read", problems[0])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = check_ci_jobs.main(["check_ci_jobs.py", str(path)])
+            self.assertEqual(rc, 1)
+            self.assertIn("RESULT: violations=1", buf.getvalue())
 
 
 if __name__ == "__main__":

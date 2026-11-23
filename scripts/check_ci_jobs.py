@@ -109,7 +109,7 @@ def check(path):
     problems = []
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return [f"{path}: cannot read ci.yml ({exc})"]
     jobs = parse_jobs(text)
     if AGGREGATE not in jobs:

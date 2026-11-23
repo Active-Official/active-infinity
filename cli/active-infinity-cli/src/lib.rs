@@ -1248,14 +1248,17 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// not true in Rust, and the probe disproves it: a call site can call
 /// `write_output` directly with `None`, or this helper can stop passing
 /// the root, and no test fails (checks-log runs 03/05/06). The helper is
-/// the convention, not the enforcement; the enforcement is the debug-only
-/// seam in `write_output` (see `expected_store_root`) plus the run()-level
-/// e2e test that arms it.
+/// the convention, not the enforcement; the enforcement is the seam
+/// in `write_output` (see `expected_store_root`) plus the run()-level
+/// e2e test that arms it. The seam is consulted in every build, debug
+/// and release alike (CAND-R2-INF-CLI03-R3-F1-R1-L3: it used to be
+/// debug-only, so a release binary ignored the variable entirely and
+/// the pin was vacuous there).
 fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     write_output(output, bytes, Some(root))
 }
 
-/// The expected store root carried by the debug-only test seam for the
+/// The expected store root carried by the test seam for the
 /// `store get` root pin (CAND-R2-INF-CLI03-R3-F1-R1-L2).
 ///
 /// When `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is set to a non-empty
@@ -1268,9 +1271,14 @@ fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<()
 /// probe: checks-log legs P1/P2). Carrying the expected root in the seam
 /// closes that: the armed test must set the variable to the store it
 /// actually uses, and a wrong root refuses.
-/// The seam is consulted only in debug builds (`cfg!(debug_assertions)`
-/// at the call site in `write_output`): a release binary ignores the
-/// variable entirely, so shipped behaviour cannot change under it. Its
+/// The seam is consulted in every build (CAND-R2-INF-CLI03-R3-F1-R1-L3:
+/// it used to be consulted only in debug builds, `cfg!(debug_assertions)`
+/// at the call site in `write_output`, so a release binary ignored the
+/// variable entirely and the pin was vacuous there). It can only deny,
+/// never allow: when the variable is unset or empty the binary behaves
+/// exactly as before, and when it is armed a `store get` whose root is
+/// missing or mismatched is refused -- no write the re-check would
+/// refuse is ever allowed. Its
 /// only purpose is to let the run()-level e2e tests prove that `store
 /// get`'s write path carries the root through the production path -- the
 /// helper unit test alone cannot, because a refactor can drop the root at
@@ -1279,14 +1287,19 @@ fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<()
 /// commands pass `None` legitimately (no store is in play there); the seam
 /// is armed only for the `store get` invocations in the pin tests, as an
 /// environment variable on those child processes -- never process-wide, so
-/// it cannot leak into any other test.
+/// it cannot leak into any other test. The pin tests include a
+/// release-profile case
+/// (`store_get_seam_refuses_a_mismatched_root_in_release_builds` in
+/// tests/cli_tests.rs) that exists only in release test binaries, and
+/// the CI CLI jobs run the suite under `--release` too, so the pin is
+/// gated in both profiles.
 fn expected_store_root() -> Option<String> {
     std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT")
         .ok()
         .filter(|value| !value.is_empty())
 }
 
-/// Whether `forbidden_root` is the root the debug-only seam expects
+/// Whether `forbidden_root` is the root the seam expects
 /// (CAND-R2-INF-CLI03-R3-F1-R1-L2). Both sides go through
 /// `resolve_output_path`, so spellings of the same directory (a trailing
 /// separator, a `.`/`..` step, a case-variant spelling on Windows) still
@@ -1349,32 +1362,34 @@ fn write_output(
     bytes: &[u8],
     forbidden_root: Option<&str>,
 ) -> Result<(), String> {
-    // CAND-R2-INF-CLI03-R3-F1-R1-L2 (debug-only test seam): fail closed
-    // when the caller carries no forbidden root, or a root that does not
-    // resolve to the expected store root, while the seam is armed. The
-    // re-check below can only run when it knows the root; a `store get`
-    // that silently passes `None` -- or a wrong root -- re-opens the
+    // CAND-R2-INF-CLI03-R3-F1-R1-L2/L3 (test seam): fail closed when the
+    // caller carries no forbidden root, or a root that does not resolve
+    // to the expected store root, while the seam is armed. The re-check
+    // below can only run when it knows the root; a `store get` that
+    // silently passes `None` -- or a wrong root -- re-opens the
     // post-precheck destination swap the re-check exists to close, and
     // no test caught it until this seam. Placed before the stdout branch
     // on purpose: the pin is about the wiring (the root reaching
-    // `write_output`), not the destination.
-    if cfg!(debug_assertions) {
-        if let Some(expected) = expected_store_root() {
-            if forbidden_root.is_none() {
-                return Err(concat!(
-                    "internal error: store get reached write_output without the store root ",
-                    "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
-                    "re-check cannot run without the root",
-                )
-                .to_string());
-            }
-            if !forbidden_root_matches_expected(forbidden_root, &expected) {
-                return Err(format!(
-                    "internal error: store get reached write_output with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
-                    forbidden_root.unwrap_or(""),
-                    expected
-                ));
-            }
+    // `write_output`), not the destination. The check is unconditional
+    // since L3: it used to sit behind `cfg!(debug_assertions)`, so a
+    // release binary ignored the variable entirely and the pin was
+    // vacuous there. It can only deny, never allow -- unarmed it
+    // changes nothing.
+    if let Some(expected) = expected_store_root() {
+        if forbidden_root.is_none() {
+            return Err(concat!(
+                "internal error: store get reached write_output without the store root ",
+                "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
+                "re-check cannot run without the root",
+            )
+            .to_string());
+        }
+        if !forbidden_root_matches_expected(forbidden_root, &expected) {
+            return Err(format!(
+                "internal error: store get reached write_output with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
+                forbidden_root.unwrap_or(""),
+                expected
+            ));
         }
     }
     let Some(path) = output else {

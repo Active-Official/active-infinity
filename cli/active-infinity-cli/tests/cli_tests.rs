@@ -819,7 +819,7 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
 /// The rework-2 claim that the root was "structurally forced" into the
 /// re-check is false: the probe (checks-log runs 03/05/06) dropped the
 /// root at the `get` arm and the whole suite still passed. What pins the
-/// wiring is this test plus the debug-only seam it arms: with
+/// wiring is this test plus the seam it arms: with
 /// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` set to the store root,
 /// `write_output` refuses any call whose forbidden root is missing or
 /// does not resolve to that root, so a `store get` that passes `None` --
@@ -830,6 +830,11 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
 /// seam used to pin only `Some(_)`, so this test armed it with `"1"` and
 /// a wrong root still passed; the variable now carries the expected root,
 /// and the armed negative control next door pins the mismatch refusal.)
+/// The release-profile case is
+/// `store_get_seam_refuses_a_mismatched_root_in_release_builds` below
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L3): it exists only in release test
+/// binaries, and the mismatch arm is the one that detects a vacuous pin
+/// -- this success test passes whether the seam is consulted or not.
 ///
 /// What this test does NOT pin, stated honestly: the re-check's refusal
 /// itself (that is the `store_get_output` unit test in `src/lib.rs`),
@@ -970,6 +975,96 @@ fn store_get_refuses_when_the_seam_expects_a_different_root() {
         fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
         bytes
     );
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L3: the release-profile case for the
+/// store-root seam. This test exists only in release test binaries
+/// (`#[cfg(not(debug_assertions))]`): under `cargo test` (debug) it
+/// does not compile in, and the same scenario is covered there by
+/// `store_get_refuses_when_the_seam_expects_a_different_root`.
+///
+/// Why a release-only test, and why the mismatch arm is the detecting
+/// one: the seam used to be consulted only in debug builds
+/// (`cfg!(debug_assertions)` at the call site in `write_output`), so a
+/// release binary ignored the variable entirely. The armed-success test
+/// cannot detect that -- a `store get` succeeds whether the seam is
+/// consulted or not, so it passes in release even with the root dropped
+/// (probe: checks-log legs P1a/P1c). Only the mismatch arm detects it:
+/// armed with a root that is not the store, a release binary that
+/// ignores the seam lets the get succeed, and this test fails at the
+/// exit-code assertion (probe: leg P1b). With the seam unconditional,
+/// the mismatch arm refuses in release exactly as in debug. The
+/// correct-root arm is the control: the seam refuses a mismatch, not
+/// every armed call. The `.` arm from the debug test is not repeated
+/// here: after the fix the check is profile-independent, so one
+/// mismatch arm proves the release path is consulted. The CI CLI jobs
+/// run the suite under `--release` too, so this test is gated, not
+/// just runnable.
+#[cfg(not(debug_assertions))]
+#[test]
+fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
+    let dir = sandbox("store-get-output-release-seam");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(88);
+    write(&image_path, &bytes);
+    let store = dir.join("Store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let restored = dir.join("restored.ainf");
+    let get_args: [&str; 7] = [
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ];
+    // The detecting arm: the seam names an unrelated directory that is
+    // not the store, so `write_output` must refuse before writing
+    // anything -- in a release binary that ignored the seam, this get
+    // would succeed and the test would fail at the exit-code assertion.
+    let unrelated = dir.join("unrelated");
+    let refused = run_env(
+        &get_args,
+        &[(
+            "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+            unrelated.to_str().expect("unrelated path"),
+        )],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("does not match the expected store root"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        !restored.exists(),
+        "the refused write must not create the output file"
+    );
+    assert_eq!(
+        fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
+        bytes
+    );
+
+    // The control: the same get with the seam armed with the real store
+    // root succeeds, which proves the seam refuses a mismatch, not
+    // every armed call.
+    let armed = run_env(
+        &get_args,
+        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
+    );
+    assert!(armed.status.success(), "{}", stderr(&armed));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
 }
 
 #[test]

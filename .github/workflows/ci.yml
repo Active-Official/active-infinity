@@ -725,6 +725,15 @@ jobs:
       - name: CLI tests
         working-directory: cli/active-infinity-cli
         run: cargo test --locked
+      # CAND-R2-INF-CLI03-R3-F1-R1-L3: the CLI suite used to run in
+      # debug only, so the store-root seam (then debug-only) was never
+      # exercised in a release build and the pin was vacuous there. The
+      # release leg runs the whole suite under --release, which also
+      # runs the release-only seam test
+      # (store_get_seam_refuses_a_mismatched_root_in_release_builds).
+      - name: CLI tests (release profile)
+        working-directory: cli/active-infinity-cli
+        run: cargo test --release --locked
       - name: CLI lint
         working-directory: cli/active-infinity-cli
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -752,6 +761,15 @@ jobs:
       - name: CLI tests
         working-directory: cli/active-infinity-cli
         run: cargo test --locked
+      # CAND-R2-INF-CLI03-R3-F1-R1-L3: the CLI suite used to run in
+      # debug only, so the store-root seam (then debug-only) was never
+      # exercised in a release build and the pin was vacuous there. The
+      # release leg runs the whole suite under --release, which also
+      # runs the release-only seam test
+      # (store_get_seam_refuses_a_mismatched_root_in_release_builds).
+      - name: CLI tests (release profile)
+        working-directory: cli/active-infinity-cli
+        run: cargo test --release --locked
       - name: CLI lint
         working-directory: cli/active-infinity-cli
         run: cargo clippy --locked --all-targets -- -D warnings

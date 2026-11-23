@@ -200,6 +200,8 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// `decode_annotations_with`) run this same pre-pass, so they refuse on
 /// the total charge even for record classes they never materialise
 /// (CAND-R2-INF-DEC-03-R3-F1-R1-L5).
+/// Binding tuples are charged here too (CAND-R2-INF-DEC-03-R3-F3-R1-L4),
+/// so a binding flood refuses through those accessors as well.
 fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     let budget = validated.limits_snapshot().max_decoded_bytes;
     let mut total: u64 = 0;
@@ -832,6 +834,9 @@ pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
 /// though this accessor never materialises those records. This is
 /// fail-closed by design: the budget is defined on the total decoded form,
 /// and one shared pre-pass enforces it for every caller.
+/// Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4):
+/// an image whose binding table pushes the total over the budget is refused
+/// here even though this accessor never materialises a binding tuple.
 pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.
@@ -873,6 +878,9 @@ pub fn decode_annotations(bytes: &[u8]) -> Result<Vec<Annotation>> {
 /// though this accessor never materialises those records. This is
 /// fail-closed by design: the budget is defined on the total decoded form,
 /// and one shared pre-pass enforces it for every caller.
+/// Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4):
+/// an image whose binding table pushes the total over the budget is refused
+/// here even though this accessor never materialises a binding tuple.
 pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Annotation>> {
     let validated = Validated::new(bytes, opts)?;
     // R2-INF-DEC-03 rework 1 (F1, HIGH): charge the decoded-bytes budget

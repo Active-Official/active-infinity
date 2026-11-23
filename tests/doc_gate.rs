@@ -2103,3 +2103,41 @@ fn binding_tuple_charge_is_architecture_neutral() {
         );
     }
 }
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L4: the binding charge must be documented
+/// in the metadata-only accessor docs (review of the 1029 fix, finding
+/// L4). The L5 pin covers the shared-pre-pass sentence; this pin covers
+/// the binding sentence the L4 fix adds: the binding-charge sentence must
+/// appear in BOTH `decode_provenance_with` and `decode_annotations_with`
+/// docs (counted, not merely present, so editing one accessor's doc back
+/// to naming only the extension tuples fails the gate), and the
+/// `check_decoded_budget` doc must state the same binding charge reaches
+/// the accessors. The phrases are pinned exactly and flattened so the pin
+/// is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in a
+/// file, not which doc block each sits in -- a phrase moved to a different
+/// section of the same file still passes.
+#[test]
+fn metadata_accessors_document_the_binding_charge() {
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let binding_sentence =
+        "Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4): an image whose binding table pushes the total over the budget is refused here even though this accessor never materialises a binding tuple.";
+    assert_eq!(
+        flat.matches(binding_sentence).count(),
+        2,
+        "both metadata-only accessor docs must state the binding charge"
+    );
+    assert!(
+        flat.contains(
+            "Binding tuples are charged here too (CAND-R2-INF-DEC-03-R3-F3-R1-L4), so a binding flood refuses through those accessors as well"
+        ),
+        "check_decoded_budget must state the binding charge reaches the accessors"
+    );
+}

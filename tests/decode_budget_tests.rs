@@ -802,6 +802,86 @@ fn r2_dec03r3_f1r1_l5_accessors_refuse_extension_flood() {
     ));
 }
 
+#[test]
+fn r2_dec03r3_f3r1_l4_accessors_refuse_binding_flood() {
+    // CAND-R2-INF-DEC-03-R3-F3-R1-L4 (LOW, review of the 1029 fix,
+    // finding L4, behavior note): the metadata-only accessors run the
+    // shared `check_decoded_budget` pre-pass, so they refuse a valid image
+    // with 209,715 bindings under a 1 MiB budget even though they never
+    // materialise a binding tuple. This is fail-closed by design, and the
+    // sibling test's "both paths agree" setup already treats it as
+    // intended -- but no test pinned the ACCESSOR side, and the accessor
+    // docs still named only the extension tuples, which a reader could
+    // take to mean only that class is charged. The accessor docs now state
+    // the binding charge too; this test pins the intended refusal (and the
+    // boundary admit) for both accessors on the same fixture the sibling
+    // test uses: 209,715 bindings with unique 5-char names, one Null root,
+    // nothing else charged.
+    let image = bindings_flood_image(209_715, 5);
+    assert!(
+        image.len() < 5_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple sizes, not hard-coded
+    // (L1): per binding the charge is `width` (name) +
+    // size_of::<(&str, NodeId)>() + size_of::<(String, NodeId)>(), which is
+    // 5 + 24 + 32 = 61 bytes on this 64-bit host, so the total is exactly
+    // 209,715 x 61 = 12,792,615. On i686 the tuples are 12 + 16 = 28 bytes,
+    // so the same fixture charges 209,715 x 33 = 6,920,595 bytes and a
+    // hard-coded 12,792,615 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). A boundary budget admits exactly that (the
+    // charge trips only when the total EXCEEDS it); one byte less refuses.
+    let width = 5usize;
+    let count = 209_715u64;
+    let per_binding = width as u64
+        + std::mem::size_of::<(&str, NodeId)>() as u64
+        + std::mem::size_of::<(String, NodeId)>() as u64;
+    let boundary = count * per_binding;
+    // The intended refusal: both accessors refuse under a 1 MiB budget,
+    // on the decoded-bytes limit, even though neither materialises a
+    // binding tuple.
+    let err = assert_refuses(
+        decode_annotations_with(&image, with_budget(1 << 20)),
+        "decode_annotations_with(1 MiB) must refuse 209,715 bindings it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    let err = assert_refuses(
+        decode_provenance_with(&image, with_budget(1 << 20)),
+        "decode_provenance_with(1 MiB) must refuse 209,715 bindings it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 209,715 bindings admit (the charge trips only
+    // when the total EXCEEDS the budget), one byte less refuses. The
+    // fixture charges nothing else: the accessors return an empty
+    // annotation list and no provenance.
+    let anns = decode_annotations_with(&image, with_budget(boundary))
+        .expect("a boundary budget must admit exactly 209,715 bindings");
+    assert_eq!(anns.len(), 0);
+    let prov = decode_provenance_with(&image, with_budget(boundary))
+        .expect("a boundary budget must admit exactly 209,715 bindings");
+    assert!(prov.is_none());
+    assert_limit(&assert_refuses(
+        decode_annotations_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 209,715 bindings",
+    ));
+    assert_limit(&assert_refuses(
+        decode_provenance_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 209,715 bindings",
+    ));
+}
+
 /// `tables` Table (or SchemaTable, when `schema`) nodes, each with the same
 /// `names` as field names, all pointing at one Null, under an Array root.
 fn table_field_flood_image(tables: u32, names: &[&str], schema: bool) -> Vec<u8> {

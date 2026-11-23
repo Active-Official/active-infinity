@@ -1723,14 +1723,27 @@ const MIN_FRAGMENT_LEN: usize = 4;
 ///
 /// Every scan below is charged to the shared fragment-scan budget
 /// ([`MAX_FRAGMENT_SCAN_BYTES`]); when it is spent the encode is
-/// refused with `Error::Limit { kind: "fragment scan" }`.
+/// refused with `Error::Limit { kind: "fragment scan" }`. A fragment
+/// skipped by a length floor is still charged for the iteration
+/// (`text.len()`, floored at one) before it is skipped
+/// (CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1), so the floors bound
+/// what a fragment can veto, never what the veto can cost.
 fn contains_fragment(
     text: &str,
     fragments: &[(NodeId, String)],
     budget: &std::cell::Cell<usize>,
 ) -> Result<bool> {
     for (_, fragment) in fragments {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: charge the skipped
+        // iteration BEFORE the floor check can skip it: below-floor
+        // fragments never reach the scan charge below, so an uncharged
+        // `continue` here let each stored label iterate the whole
+        // fragment list for free (2.k.N against a budget that stayed
+        // full). The scan charge already pays the iteration for
+        // fragments that reach it, so only the skipped iteration is
+        // charged here -- one charge per iteration, never two.
         if fragment.len() < MIN_FRAGMENT_LEN {
+            charge_fragment_scan(budget, text.len().max(1))?;
             continue;
         }
         charge_fragment_scan(budget, text.len().saturating_add(fragment.len()))?;
@@ -1861,10 +1874,14 @@ fn check_fragment_count(count: usize) -> Result<()> {
 /// `filter().count()` multiplicity recomputed it per distinct text --
 /// also O(k^2) -- and neither was charged. Each grouped fragment
 /// charges one unit to the budget before it is grouped, so the dedup
-/// work is paid for as it is built. Every substring scan is charged
-/// to the shared fragment-scan budget ([`MAX_FRAGMENT_SCAN_BYTES`]),
-/// so the per-text pass is bounded by the budget, not by labels x
-/// fragments: when the budget is spent the encode is refused with
+/// work is paid for as it is built. A fragment skipped by the 2-byte
+/// floor is charged `text.len()` (floored at one) for the iteration
+/// before it is skipped (CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1),
+/// so the floor bounds what a fragment can combine, never what the
+/// pass can cost. Every substring scan is charged to the shared
+/// fragment-scan budget ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-text
+/// pass is bounded by the budget, not by labels x fragments: when the
+/// budget is spent the encode is refused with
 /// `Error::Limit { kind: "fragment scan" }`.
 /// Sources are visited in ascending `NodeId` order (`BTreeMap`), so
 /// which refusal surfaces first when the budget runs out mid-count is
@@ -1886,7 +1903,15 @@ fn contains_chunked_fragments(
     // the old Vec + `iter_mut().find` was O(sources) per fragment.
     let mut seen: BTreeMap<NodeId, Vec<&str>> = BTreeMap::new();
     for (source, fragment) in fragments {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: charge the skipped
+        // iteration BEFORE the 2-byte floor can skip it (same hole as
+        // `contains_fragment` above: the second free iteration per
+        // label). The scan charge below already pays the iteration
+        // for fragments that reach it, and the grouping charge below
+        // pays only for fragments that are grouped -- so only the
+        // skipped iteration is charged here, one charge per iteration.
         if fragment.len() < 2 {
+            charge_fragment_scan(budget, text.len().max(1))?;
             continue;
         }
         charge_fragment_scan(budget, text.len().saturating_add(fragment.len()))?;
@@ -1980,9 +2005,21 @@ fn reject_chunked_fragments_across_heap(
     // charge here, and with an empty heap they never run. Within one
     // source, multiplicity is counted in one linear pass
     // (`BTreeMap<&str, usize>`), iterating in sorted fragment order.
+    // A fragment skipped by the 3-byte floor charges one unit before
+    // it is skipped (CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1) -- the
+    // same unit as the grouping charge -- so the floor bounds what a
+    // fragment can combine, never what the pass can cost.
     let mut seen: BTreeMap<NodeId, Vec<&str>> = BTreeMap::new();
     for (source, fragment) in fragments {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: charge the skipped
+        // iteration BEFORE the 3-byte floor can skip it: the filter
+        // runs before the grouping charge below, so below-floor
+        // fragments were filtered out before any charge. One unit per
+        // skipped fragment -- the same unit as the grouping charge
+        // (there is no text in scope here; the iteration is one
+        // length check).
         if fragment.len() < 3 {
+            charge_fragment_scan(budget, 1)?;
             continue;
         }
         // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: grouping is charged,
@@ -9236,5 +9273,184 @@ mod fragment_scan_budget_tests {
                 "one counted match must encode regardless of input order"
             );
         }
+    }
+
+    #[test]
+    fn below_floor_fragment_charges_the_skip_in_contains_fragment() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: the single-fragment
+        // check skipped fragments below MIN_FRAGMENT_LEN (4 bytes)
+        // with an uncharged `continue`, so each stored label iterated
+        // the whole fragment list for free. The skipped iteration is
+        // now charged `text.len().max(1)` before the `continue` --
+        // the scan charge below already pays the iteration for
+        // fragments that reach it, so only the skipped iteration is
+        // charged here (one charge per iteration, never two).
+        //
+        // The row's missing test, verbatim: a 1-byte fragment with a
+        // budget of 1 must refuse with Limit (fragment scan).
+        let fragments = vec![(NodeId(0), "a".to_string())];
+        let budget = std::cell::Cell::new(1);
+        let error = contains_fragment("label", &fragments, &budget)
+            .expect_err("one 1-byte fragment must exhaust a budget of 1");
+        assert_fragment_scan_limit(error);
+        // Exact arithmetic: one below-floor fragment costs
+        // text.len() = 5 in EACH of the two passes (the
+        // single-fragment loop, then the chunk rule it falls through
+        // to), 10 total -- the established two-pass model, one charge
+        // per iteration. A budget of 10 is spent exactly; 11 leaves 1.
+        let budget = std::cell::Cell::new(10);
+        assert!(
+            !contains_fragment("label", &fragments, &budget).expect("budgeted fragment check"),
+            "a label without a fragment still encodes"
+        );
+        assert_eq!(
+            budget.get(),
+            0,
+            "one fragment must charge 5 in each of the two passes"
+        );
+        let budget = std::cell::Cell::new(11);
+        assert!(
+            !contains_fragment("label", &fragments, &budget).expect("budgeted fragment check"),
+            "a label without a fragment still encodes"
+        );
+        assert_eq!(
+            budget.get(),
+            1,
+            "one fragment must charge 5 in each of the two passes"
+        );
+        // An empty fragment is skipped the same way: it charges
+        // text.len(), not 0, in each pass -- 10 total.
+        let empty = vec![(NodeId(0), String::new())];
+        let budget = std::cell::Cell::new(10);
+        assert!(
+            !contains_fragment("label", &empty, &budget).expect("budgeted fragment check"),
+            "an empty fragment never vetoes"
+        );
+        assert_eq!(
+            budget.get(),
+            0,
+            "an empty fragment must still charge 5 in each pass"
+        );
+        let budget = std::cell::Cell::new(1);
+        let error = contains_fragment("label", &empty, &budget)
+            .expect_err("one empty fragment must exhaust a budget of 1");
+        assert_fragment_scan_limit(error);
+        // The `.max(1)` floor: an empty text still charges 1, not 0,
+        // in each pass -- 2 total.
+        let budget = std::cell::Cell::new(2);
+        assert!(
+            !contains_fragment("", &fragments, &budget).expect("budgeted fragment check"),
+            "an empty text holds no fragment"
+        );
+        assert_eq!(
+            budget.get(),
+            0,
+            "an empty text must still charge 1 in each pass"
+        );
+        let budget = std::cell::Cell::new(1);
+        let error = contains_fragment("", &fragments, &budget)
+            .expect_err("one 1-byte fragment must exhaust a budget of 1 on an empty text");
+        assert_fragment_scan_limit(error);
+        let budget = std::cell::Cell::new(0);
+        let error = contains_fragment("", &fragments, &budget)
+            .expect_err("a zero budget must refuse before the skip");
+        assert_fragment_scan_limit(error);
+        // Scale control (no over-refusal): 100 one-byte fragments
+        // against one 14-byte label charge 100 x 14 in each of the
+        // two passes (single-fragment + chunk), 2800 total -- a
+        // legitimate below-floor module still encodes.
+        let many: Vec<(NodeId, String)> = (0..100)
+            .map(|i| (NodeId(i as u32), "a".to_string()))
+            .collect();
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            !contains_fragment("lbl-00000-qqqq", &many, &budget).expect("budgeted fragment check"),
+            "one hundred 1-byte fragments must not veto a plain label"
+        );
+        assert_eq!(
+            budget.get(),
+            MAX_FRAGMENT_SCAN_BYTES - 2800,
+            "100 skips x 14 bytes in each of the two passes"
+        );
+    }
+
+    #[test]
+    fn below_floor_fragment_charges_the_skip_in_chunked_check() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: the chunk rule
+        // skipped fragments below 2 bytes with an uncharged
+        // `continue` before the scan charge -- the second free
+        // iteration per label. The skipped iteration is now charged
+        // `text.len().max(1)` before the `continue`.
+        //
+        // Pure skip: two 1-byte fragments against "label" (5 bytes)
+        // charge 10; a budget of 10 is spent exactly, 9 refuses.
+        let fragments = vec![(NodeId(0), "a".to_string()), (NodeId(0), "b".to_string())];
+        let budget = std::cell::Cell::new(10);
+        assert!(
+            !contains_chunked_fragments("label", &fragments, &budget)
+                .expect("budgeted chunk check"),
+            "two 1-byte fragments never combine"
+        );
+        assert_eq!(
+            budget.get(),
+            0,
+            "two skips must charge exactly 2 x text.len()"
+        );
+        let budget = std::cell::Cell::new(9);
+        let error = contains_chunked_fragments("label", &fragments, &budget)
+            .expect_err("two 1-byte fragments must exhaust a budget of 9");
+        assert_fragment_scan_limit(error);
+        // Mixed case (no double-count): text "xabx" (4 bytes),
+        // fragments "a" (skipped, charges 4) and "ab" (scan 4 + 2,
+        // grouping 1, counting 4 + 2) -- 17 total. A budget of 17 is
+        // spent exactly; 16 refuses. If the skip charge were taken
+        // unconditionally at the top of the loop, "ab" would cost an
+        // extra 4 (21 total) and the budget-17 call would refuse, so
+        // this pins the one-charge-per-iteration rule.
+        let mixed = vec![(NodeId(0), "a".to_string()), (NodeId(0), "ab".to_string())];
+        let budget = std::cell::Cell::new(17);
+        assert!(
+            !contains_chunked_fragments("xabx", &mixed, &budget).expect("budgeted chunk check"),
+            "one counted match must encode"
+        );
+        assert_eq!(
+            budget.get(),
+            0,
+            "skip 4 + scan 6 + grouping 1 + counting 6 must total 17"
+        );
+        let budget = std::cell::Cell::new(16);
+        let error = contains_chunked_fragments("xabx", &mixed, &budget)
+            .expect_err("the mixed shape must exhaust a budget of 16");
+        assert_fragment_scan_limit(error);
+    }
+
+    #[test]
+    fn heap_grouping_loop_charges_below_floor_fragments() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: the heap
+        // grouping loop's length filter (fragments below 3 bytes)
+        // ran before its grouping charge, so below-floor fragments
+        // were filtered out before any charge. Each skipped fragment
+        // now charges 1 before the `continue` -- the same unit as
+        // the grouping charge for a grouped fragment (there is no
+        // text in scope here; the iteration is one length check).
+        // Fragments "a" (skip 1), "ab" (skip 1), "abc" (group 1):
+        // 3 total against an empty heap.
+        let fragments = vec![
+            (NodeId(0), "a".to_string()),
+            (NodeId(0), "ab".to_string()),
+            (NodeId(0), "abc".to_string()),
+        ];
+        let budget = std::cell::Cell::new(3);
+        reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+            .expect("an empty heap holds no fragment");
+        assert_eq!(
+            budget.get(),
+            0,
+            "two skips plus one grouping charge must total 3 (budget was 3)"
+        );
+        let budget = std::cell::Cell::new(2);
+        let error = reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+            .expect_err("three fragments must exhaust a budget of 2");
+        assert_fragment_scan_limit(error);
     }
 }

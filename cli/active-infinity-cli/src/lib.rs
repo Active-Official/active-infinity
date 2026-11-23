@@ -1348,8 +1348,9 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// mode-bit test cannot see is the same residual as on Windows:
 /// non-POSIX ACLs -- macOS (`chmod +a "everyone allow write"` leaves
 /// `0755`), NFSv4/SMB mounts -- and a writable parent directory of the
-/// destination. On macOS `Store::open` accepts such a root (the test is
-/// `cfg(unix)`, so macOS runs the same mode-bit test), and the
+/// destination. On macOS `Store::open` accepts such a root: on Unix the
+/// mode-bit test refuses a mode-writable root, but on macOS it is blind
+/// to ACLs, so an ACL-broadened `0755` root is accepted, and the
 /// post-creation swap stays open there. On Windows the refusal does not
 /// exist at all (R2-INF-CLI-03 rework 2, F1): `Store::open` accepts any
 /// root, and the directory inherits the parent ACL, so a shared Windows

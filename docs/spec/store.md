@@ -36,9 +36,11 @@ Store::len() / Store::try_len()
   but it cannot see non-POSIX ACLs -- macOS (`chmod +a "everyone allow
   write"` leaves `0755`), NFSv4/SMB mounts -- or a writable parent directory
   of the destination, which the root check says nothing about.
-  On macOS `Store::open` accepts such a root (the test is `cfg(unix)`),
-  so the post-creation temp-name swap the CLI's re-check closes on Linux
-  stays open there, the same residual as on Windows. A real Windows
+  On macOS `Store::open` accepts such a root: on Unix the mode-bit test
+  refuses a mode-writable root, but on macOS it is blind to ACLs, so an
+  ACL-broadened `0755` root is accepted. The post-creation temp-name swap
+  the CLI's re-check closes on Linux stays open there, the same residual
+  as on Windows. A real Windows
   check would need a DACL read; the project declines that as a policy choice
   (it forbids `unsafe` in its own code and adds no new dependency for this),
   not because it is technically impossible -- a dependency may use `unsafe`

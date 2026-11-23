@@ -469,7 +469,7 @@ fn a_group_or_world_writable_root_is_refused() {
         // CAND-R2-INF-CLI03-R3-F3: macOS ACLs are not visible to the
         // mode-bit test -- `chmod +a "everyone allow write"` leaves the
         // mode at `0755`, so `Store::open` accepts the broadened root
-        // (the test is `cfg(unix)`). This arm pins that boundary the
+        // (the mode-bit test is blind to ACLs). This arm pins that boundary the
         // way the Windows arm pins its own: the root really is broadened
         // (the ACE is verified via `ls -le`), the store still opens and
         // round-trips, and if a DACL-style check ever lands this test

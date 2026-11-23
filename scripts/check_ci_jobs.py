@@ -32,6 +32,15 @@ Contract, per `.github/workflows/ci.yml` file checked:
      result other than `success` (`!= "success"`).
   5. `cli` and `cli-windows` are both defined jobs in the same file, so
      the aggregate cannot reference a phantom.
+  6. `cli-gate` is defined in exactly one workflow file. Required-check
+     matching is by name, so a second workflow defining `cli-gate` would
+     spoof the required check (GitHub itself warns that reusing a job name
+     across workflows gives ambiguous status-check results). A duplicate
+     is a property of the file set, so this check runs in main(), not in
+     the per-file check(): with no arguments the scan covers every
+     `.github/workflows/*.yml` file, while the full contract above still
+     runs only on ci.yml; with explicit arguments it scans exactly the
+     files given.
 
 Parsing is stdlib-only regex over the raw text, like
 `scripts/check_action_pins.py` -- no PyYAML dependency, so the gate runs
@@ -177,12 +186,34 @@ def check(path):
     return problems
 
 
+def duplicate_aggregate_files(files):
+    """Return the files defining AGGREGATE, when more than one does.
+
+    A duplicate is a property of the file set, not of one file, so this
+    runs in main() over the scanned set. Files that cannot be read are
+    skipped here: check() already reports them when they are contract
+    files, and an unreadable file must not be double-reported as a
+    duplicate. The same file listed twice is counted once.
+    """
+    defining = []
+    for f in dict.fromkeys(str(p) for p in files):
+        try:
+            text = Path(f).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if AGGREGATE in parse_jobs(text):
+            defining.append(f)
+    return defining if len(defining) > 1 else []
+
+
 def main(argv):
+    root = Path(__file__).resolve().parent.parent
     if argv[1:]:
         files = [Path(a) for a in argv[1:]]
+        scan_files = files
     else:
-        files = [Path(__file__).resolve().parent.parent
-                 / ".github" / "workflows" / "ci.yml"]
+        files = [root / ".github" / "workflows" / "ci.yml"]
+        scan_files = sorted((root / ".github" / "workflows").glob("*.yml"))
     all_problems = []
     for f in files:
         problems = check(f)
@@ -195,6 +226,14 @@ def main(argv):
             print(f"  ok: `{AGGREGATE}` needs exactly "
                   f"{', '.join('`' + leg + '`' for leg in REQUIRED)}, "
                   f"runs always, enforces success")
+    duplicates = duplicate_aggregate_files(scan_files)
+    if duplicates:
+        message = (
+            f"duplicate aggregate job `{AGGREGATE}` defined in "
+            f"{', '.join(duplicates)} -- required-check matching is by "
+            f"name, so a second `{AGGREGATE}` spoofs the required check")
+        all_problems.append(message)
+        print(f"  FAIL {message}")
     print()
     print(f"RESULT: violations={len(all_problems)}")
     if all_problems:

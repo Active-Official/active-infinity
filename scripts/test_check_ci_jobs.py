@@ -114,6 +114,54 @@ class CheckCiJobsTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("RESULT: violations=1", buf.getvalue())
 
+    def run_main(self, paths):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = check_ci_jobs.main(["check_ci_jobs.py"] + [str(p) for p in paths])
+        return rc, buf.getvalue()
+
+    def test_duplicate_cli_gate_rejected(self):
+        # CAND-R2-INF-CLI04-R3-F2-R1-A2: a second workflow defining
+        # cli-gate must be rejected -- required-check matching is by name.
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "first.yml"
+            second = Path(td) / "second.yml"
+            valid = workflow("    needs:\n      - cli\n      - cli-windows")
+            first.write_text(valid, encoding="utf-8")
+            second.write_text(valid, encoding="utf-8")
+            rc, out = self.run_main([first, second])
+            self.assertEqual(rc, 1)
+            self.assertIn("duplicate aggregate job `cli-gate`", out)
+            self.assertIn(str(first), out)
+            self.assertIn(str(second), out)
+            self.assertIn("RESULT: violations=1", out)
+
+    def test_no_duplicate_when_only_one_file_defines_cli_gate(self):
+        # No false positive: a second workflow that does NOT define
+        # cli-gate (like the real fuzz-nightly/nightly/release files)
+        # must not trip the duplicate scan.
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "first.yml"
+            second = Path(td) / "second.yml"
+            first.write_text(workflow("    needs:\n      - cli\n      - cli-windows"), encoding="utf-8")
+            second.write_text(
+                "name: other\non: [push]\njobs:\n"
+                "  build:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: echo build\n",
+                encoding="utf-8")
+            self.assertEqual(
+                check_ci_jobs.duplicate_aggregate_files([first, second]), [])
+
+    def test_same_file_twice_is_not_a_duplicate(self):
+        # The same file listed twice is one definition, not a duplicate.
+        with tempfile.TemporaryDirectory() as td:
+            first = Path(td) / "first.yml"
+            first.write_text(workflow("    needs:\n      - cli\n      - cli-windows"), encoding="utf-8")
+            rc, out = self.run_main([first, first])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("duplicate", out)
+            self.assertIn("RESULT: violations=0", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1025,13 +1025,13 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     // lengths, so the pre-pass charged 209,715 x 5 = 1,048,575 bytes --
     // just under the 1 MiB budget, which trips only when the total
     // EXCEEDS it -- and `decode_with` returned Ok while materialising
-    // 209,715 x (24 + 32) = 11,744,040 bytes of tuples: one `(&str,
-    // NodeId)` per binding from `Validated::bindings()` (24 bytes) and
-    // one `(String, NodeId)` per binding from `decode_validated`
-    // (32 bytes). The fix charges both tuple sizes per binding, so the
-    // total charge is 1,048,575 + 11,744,040 = 12,792,615 bytes and the
-    // 1 MiB budget refuses; the exact boundary pins the charge in the
-    // companion test below.
+    // 209,715 x (size_of::<(&str, NodeId)>() + size_of::<(String,
+    // NodeId)>()) bytes of tuples: one `(&str, NodeId)` per binding from
+    // `Validated::bindings()` and one `(String, NodeId)` per binding from
+    // `decode_validated`. On a 64-bit host that is 209,715 x (24 + 32) =
+    // 11,744,040 bytes of tuples, so the total charge is 1,048,575 +
+    // 11,744,040 = 12,792,615 bytes and the 1 MiB budget refuses; the
+    // exact boundary pins the charge in the companion test below.
     //
     // NOTE on the profile: the binding count leg (`max_bindings`
     // 1<<20) and the string legs (`max_strings` 1<<22,
@@ -1050,7 +1050,7 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     // lives in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 12,792,615 bytes of binding names + tuples",
+        "a 1 MiB budget must refuse 209,715 bindings of names + tuples",
     );
     assert_limit(&err);
     assert!(
@@ -1070,14 +1070,14 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 12,792,615 bytes of binding names + tuples",
+        "a 1 MiB budget with verify_canonical must refuse 209,715 bindings of names + tuples",
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // ... and the no-opts/default path still succeeds: 12,792,615 bytes
+    // ... and the no-opts/default path still succeeds: the binding charge
     // is far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.bindings().len(), 209_715);
@@ -1088,32 +1088,44 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
 #[test]
 fn r2_dec03r2_bindings_boundary_pins_tuple_charge() {
     // Boundary pin for the same fix: 16,384 bindings x 8-char names.
-    // Per binding the charge is 8 (name) + 24 (`(&str, NodeId)`) + 32
-    // (`(String, NodeId)`) = 64 bytes, so the total is exactly
-    // 16,384 x 64 = 1,048,576 = 1 MiB. A 1,048,576-byte budget admits
-    // exactly that (the charge trips only when the total EXCEEDS it);
-    // one byte less refuses. A 131,072-byte budget -- the names-only
-    // charge, which admitted pre-fix -- refuses, pinning that the tuple
-    // charge is present at all; the exact 1,048,576 admission pins its
-    // size at 56 bytes per binding (a 32-byte-only charge would total
-    // 16,384 x 40 = 655,360 and admit at 1,048,575).
-    let image = bindings_flood_image(16_384, 8);
+    // The boundary value is computed from the tuple sizes, not hard-coded
+    // (L1): per binding the charge is `width` (name) +
+    // size_of::<(&str, NodeId)>() + size_of::<(String, NodeId)>(), which is
+    // 8 + 24 + 32 = 64 bytes on this 64-bit host, so the total is exactly
+    // 16,384 x 64 = 1,048,576 = 1 MiB. On i686 the tuples are 12 + 16 =
+    // 28 bytes, so the same fixture charges 16,384 x 36 = 589,824 bytes
+    // and a hard-coded 1,048,576 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). A boundary budget admits exactly that (the
+    // charge trips only when the total EXCEEDS it); one byte less refuses.
+    // A names-only budget (16,384 x 8 = 131,072 bytes) -- which admitted
+    // pre-fix -- refuses, pinning that the tuple charge is present at all;
+    // the exact boundary admission pins its size on every target.
+    let width = 8usize;
+    let count = 16_384u64;
+    let per_binding = width as u64
+        + std::mem::size_of::<(&str, NodeId)>() as u64
+        + std::mem::size_of::<(String, NodeId)>() as u64;
+    let boundary = count * per_binding;
+    let image = bindings_flood_image(count as u32, width);
     assert!(
         image.len() < 1_000_000,
         "image must stay small: {}",
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
-    let decoded = decode_with(&image, with_budget(1_048_576))
-        .expect("a 1,048,576-byte budget must admit exactly 16,384 x 64 bytes");
+    let decoded = decode_with(&image, with_budget(boundary)).expect(
+        "a boundary budget must admit exactly 16,384 bindings at the derived per-binding charge",
+    );
     assert_eq!(decoded.bindings().len(), 16_384);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_048_575)),
-        "a 1,048,575-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+        decode_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 16,384 bindings at the derived per-binding charge",
     ));
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(131_072)),
-        "a 131,072-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+        decode_with(&image, with_budget(count * (width as u64))),
+        "a names-only budget must refuse 16,384 bindings at the derived per-binding charge",
     ));
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.bindings().len(), 16_384);

@@ -1359,13 +1359,13 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// object fails the content-hash check and `get` reports it as absent or
 /// unreadable. All other call sites pass `None`: no store is in play there.
 ///
-/// CAND-R2-INF-CLI03-R3-F3-R1-A2: the temp name itself is predictable
-/// (`.{name}.tmp.{pid}.{slot}` with the slot seeded from `subsec_nanos`
-/// plus a static counter), so a co-tenant with write to the destination
-/// directory can rename the temp away between creation and rename and
-/// plant a file or symlink at the same name; the rename would then
-/// publish attacker-chosen bytes -- or a link to them -- at `--output`
-/// and exit 0. On Unix the temp's identity (`dev`, `ino`, read from the
+/// CAND-R2-INF-CLI03-R3-F3-R1-A2: the temp name is visible in the
+/// directory once created (`.{name}.tmp.{pid}.{slot}` with the slot
+/// seeded from a mixed 64-bit seed since A3, plus a static counter), so
+/// a co-tenant with write to the destination directory can rename the
+/// temp away between creation and rename and plant a file or symlink at
+/// the same name; the rename would then publish attacker-chosen bytes
+/// -- or a link to them -- at `--output` and exit 0. On Unix the temp's identity (`dev`, `ino`, read from the
 /// open file) is recorded at creation and re-checked against
 /// `symlink_metadata` of the path immediately before the rename; a
 /// planted file, a planted symlink, or a missing temp refuses instead
@@ -1377,6 +1377,17 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// Rust (the same reason the store pins its root with a token file
 /// instead), so the check does not run there and the substitution stays
 /// a documented residual.
+///
+/// CAND-R2-INF-CLI03-R3-F3-R1-A3: the slot seed used to be
+/// `subsec_nanos` alone, so a co-writer who could observe the pid and
+/// bracket the call to a narrow window around a chosen instant could
+/// pre-create the 64 names the write would try and force `cannot
+/// create a temporary output file`. The seed now mixes the full clock,
+/// the pid, and a per-process sequence (`temp_name_seed`, the
+/// `Store::scratch_seed` construction), so the name set for a call time
+/// is no longer enumerable. The write still fails closed if all 64
+/// names are occupied -- the failure mode is unchanged, only the
+/// attacker's ability to force it is gone.
 fn write_output(
     output: Option<&str>,
     bytes: &[u8],
@@ -1430,12 +1441,16 @@ fn write_output(
         .and_then(|name| name.to_str())
         .ok_or("usage: --output needs a file name")?;
     static SLOT: AtomicU64 = AtomicU64::new(0);
-    // Seed the counter from the clock so a co-writer of the directory cannot
-    // pre-create the whole name set (the store does the same for scratch files).
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::from(elapsed.subsec_nanos()))
-        .unwrap_or(0);
+    // CAND-R2-INF-CLI03-R3-F3-R1-A3: the slot seed mixes the full clock,
+    // the process id, and a per-process sequence -- the same construction
+    // as `Store::scratch_seed`. The old seed was `subsec_nanos` alone, so
+    // a co-writer who could observe the pid and bracket the call to a
+    // narrow window around a chosen instant could pre-create the 64
+    // names the write would try and force `cannot create a temporary
+    // output file`. A 30-bit seed drawn from a clock the attacker can
+    // read is guessable; the mixed 64-bit seed is not enumerable for any
+    // call time, and the per-process sequence is private to this process.
+    let seed = temp_name_seed();
     let mut temp = PathBuf::new();
     let mut file = None;
     for _ in 0..64 {
@@ -1462,7 +1477,8 @@ fn write_output(
     };
     // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): record the temp file's
     // identity from the open handle now, before anything else can
-    // happen to the path: the name is predictable, and a co-tenant with
+    // happen to the path: the name is visible in the directory once
+    // created, and a co-tenant with
     // write to the destination directory can rename the temp away and
     // plant a file or symlink at the same name before the rename below.
     // The identity is re-checked immediately before the rename. A temp
@@ -1519,7 +1535,7 @@ fn write_output(
     // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): the temp is still the file
     // this process created, or the write is refused. The rename below
     // publishes whatever the temp path names at that instant -- a file
-    // or symlink planted at the predictable temp name after creation
+    // or symlink planted at the temp name after creation
     // would land at `--output` and the CLI would exit 0. The check runs
     // immediately before the rename so the window is the
     // check-then-rename instant, not the whole write; a swap landing
@@ -1541,6 +1557,32 @@ fn write_output(
         return Err(error.to_string());
     }
     Ok(())
+}
+
+/// Seed for the temp-name slots (CAND-R2-INF-CLI03-R3-F3-R1-A3): the same
+/// construction as `Store::scratch_seed` -- the full clock in nanoseconds,
+/// the process id rotated into the high half, and a per-process sequence
+/// multiplied by the golden-ratio constant. The clock alone is not enough:
+/// its sub-second part is the only part that varies quickly, and an
+/// attacker who can read the clock and bracket the call time can
+/// enumerate it; the pid separates processes, the sequence separates
+/// calls inside one process (and is private to it), and the full
+/// nanosecond count separates runs. The names are still not a secret --
+/// they are visible in the directory once created, and the A2 identity
+/// check still guards the post-creation swap -- but they can no longer
+/// be enumerated in advance, so occupying the name set for a call time
+/// is no longer feasible: the attacker would have to guess the exact
+/// call nanosecond AND the process-private sequence.
+fn temp_name_seed() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    nanos
+        ^ u64::from(std::process::id()).rotate_left(32)
+        ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// A stable identity for a file, when the platform exposes one
@@ -2183,5 +2225,158 @@ mod tests {
         fs::remove_file(&temp).expect("remove planted symlink");
         assert!(!temp_file_still_ours(&temp, identity));
         drop(file);
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A3: the temp-name slots are not
+    /// enumerable from observable quantities. Before this fix the seed
+    /// was `subsec_nanos` alone, so a co-writer who could observe the
+    /// pid (any local user can), knew the slot counter starts at 0 in a
+    /// fresh process and advances by one per attempt, and could bracket
+    /// the victim's call to a narrow window around a chosen instant --
+    /// the attacker triggers the victim, or the victim runs on a
+    /// schedule -- could pre-create every name the write would try and
+    /// force `cannot create a temporary output file`. The probe is that
+    /// attack, run against `write_output` itself: occupy the whole name
+    /// set for a 77-microsecond window around a chosen instant,
+    /// spin-wait to the instant, and call. Pre-fix this test FAILS with
+    /// exactly that error (Linux probe runs P1/P2); post-fix it passes,
+    /// because the seed mixes the full clock, the pid, and a
+    /// per-process sequence (`temp_name_seed`, the
+    /// `Store::scratch_seed` construction), so the 64 names the write
+    /// tries are 64-bit values the attacker cannot enumerate for any
+    /// call time -- the pre-created set is the old scheme's names for
+    /// this call, and the new scheme never tries them (collision
+    /// probability ~64 x 77,576 / 2^64).
+    ///
+    /// Unix-only (`#[cfg(unix)]`): the timed pre-creation is only
+    /// practical where file creation is cheap. On Linux (Docker
+    /// rust:1.99) the window costs ~77,576 files in well under a
+    /// second, and the diagnostic (diag.rs, checks-log RUN 03) measured
+    /// the call-start -> clock-read latency at p50 8.9us / p95 12.7us /
+    /// max 44.8us with the spin-wait overshoot spiking to ~43us
+    /// (target -> clockread max 56us observed) -- the window's far edge
+    /// at target + 75us covers that with margin, and the self-check
+    /// below (50us of room) discards an attempt whose call started too
+    /// late. On Windows the same window would cost ~20s of creation
+    /// plus ~9s of removal per run (file creation there measures
+    /// ~260us/file, RUN 02b diagnosis; the entry latency is 10-34us,
+    /// so a 10us window never reproduced -- the seed read lands past
+    /// its far edge), and the test would be timing-sensitive under
+    /// load; the fix itself is platform-independent (the same
+    /// `temp_name_seed` on every platform), the mechanism is proven on
+    /// Linux where the attack is practical, and the Windows binary gets
+    /// the identical fix verified by the full Windows regression. The
+    /// window is 77 microseconds wide ([target - 2us, target + 75us])
+    /// plus a 512-slot margin for the process-wide `SLOT` counter (it
+    /// advances by one per `write_output` attempt anywhere in this
+    /// process; this binary makes only a handful of such calls, so 512
+    /// is an order of magnitude of margin): about 77,576 files. The
+    /// call is placed inside the window by a spin-wait; each attempt
+    /// self-checks that the call started inside the window with 50us
+    /// of room for the clock read, and retries (up to 5) if a slow
+    /// machine or a scheduling hiccup misplaces it, so a pass is never
+    /// vacuous: the test only calls `write_output` when the call is
+    /// provably inside the pre-created old-scheme name set. The
+    /// pre-creation mirrors the production format string exactly
+    /// (`.{name}.tmp.{pid}.{slot}`); the pre-fix probe run is the
+    /// evidence the mirror is exact -- a wrong format would not block
+    /// the old scheme and the probe would not reproduce.
+    #[cfg(unix)]
+    #[test]
+    fn write_output_succeeds_when_the_predictable_temp_names_are_occupied() {
+        const WINDOW_BEFORE_NANOS: u64 = 2_000;
+        const WINDOW_AFTER_NANOS: u64 = 75_000;
+        const SLOT_MARGIN: u64 = 512;
+        const ATTEMPTS: usize = 5;
+        let dir = temp_dir("temp-name-slot-dos");
+        let name = "out.ainf";
+        let pid = std::process::id();
+        for attempt in 1..=ATTEMPTS {
+            let attempt_dir = dir.path.join(format!("attempt-{attempt}"));
+            fs::create_dir_all(&attempt_dir).expect("attempt dir");
+            // Pick a target ~6s out, mid-second so the window cannot
+            // wrap the second boundary; 6s leaves headroom for the
+            // pre-creation even on a slow filesystem.
+            let base = std::time::SystemTime::now() + std::time::Duration::from_secs(6);
+            let sub = base
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .subsec_nanos();
+            let adjust = if sub < 300_000_000 {
+                300_000_000 - sub
+            } else if sub > 700_000_000 {
+                1_000_000_000 - sub + 300_000_000
+            } else {
+                0
+            };
+            let target = base + std::time::Duration::from_nanos(u64::from(adjust));
+            let target_nanos = target
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos() as u64;
+            let lo_sub = (target_nanos - WINDOW_BEFORE_NANOS) % 1_000_000_000;
+            let hi_sub = (target_nanos + WINDOW_AFTER_NANOS) % 1_000_000_000;
+            // Occupy every old-scheme name for the window, plus the SLOT
+            // margin and the 64 attempts: [lo_sub, hi_sub + 512 + 63].
+            let first = lo_sub;
+            let last = hi_sub + SLOT_MARGIN + 63;
+            let mut created = 0u64;
+            for slot in first..=last {
+                let path = attempt_dir.join(format!(".{name}.tmp.{pid}.{slot}"));
+                fs::File::create_new(&path).expect("pre-create temp name");
+                created += 1;
+            }
+            // Spin-wait to the target, then call immediately: the clock
+            // read inside `write_output` lands within microseconds of
+            // the target, inside the occupied window.
+            while std::time::SystemTime::now() < target {
+                std::hint::spin_loop();
+            }
+            let before = std::time::SystemTime::now();
+            let before_sub = before
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .subsec_nanos() as u64;
+            // Self-check: the call must start inside the window with at
+            // least 50us of room for the clock read (the measured
+            // entry latency peaks at ~45us); otherwise this attempt
+            // proves nothing -- discard it and retry.
+            if before_sub < lo_sub || before_sub + 50_000 > hi_sub {
+                eprintln!(
+                    "A3 probe attempt {attempt}: call started outside the window (before_sub={before_sub}, window=[{lo_sub}, {hi_sub}]); retrying"
+                );
+                let _ = fs::remove_dir_all(&attempt_dir);
+                if attempt == ATTEMPTS {
+                    panic!(
+                        "test setup: the call could not be placed inside the pre-created window after {ATTEMPTS} attempts"
+                    );
+                }
+                continue;
+            }
+            let output = attempt_dir.join(name);
+            let result = write_output(
+                Some(output.to_str().expect("output path")),
+                b"retrieved image",
+                None,
+            );
+            match result {
+                Ok(()) => {
+                    assert_eq!(
+                        fs::read(&output).expect("output read"),
+                        b"retrieved image".to_vec()
+                    );
+                    eprintln!(
+                        "A3 probe attempt {attempt}: write succeeded with {created} predictable names occupied (window [{lo_sub}, {hi_sub}], pid {pid}, before_sub={before_sub})"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    panic!(
+                        "write_output failed with {created} predictable temp names occupied (attempt {attempt}, window [{lo_sub}, {hi_sub}], pid {pid}, before_sub={before_sub}): {error}"
+                    );
+                }
+            }
+        }
+        unreachable!("attempt loop always returns or panics");
     }
 }

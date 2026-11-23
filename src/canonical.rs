@@ -8753,10 +8753,10 @@ mod framed_secret_digest_memo_tests {
 mod fragment_scan_budget_tests {
     use super::{
         check_fragment_count, contains_chunked_fragments, contains_fragment, contains_fragment_any,
-        reject_chunked_fragments_across_heap, reject_fragments_in_labels, Error,
-        MAX_FRAGMENT_COUNT, MAX_FRAGMENT_SCAN_BYTES,
+        promote_secret_locators, reject_chunked_fragments_across_heap, reject_fragments_in_labels,
+        Error, MAX_FRAGMENT_COUNT, MAX_FRAGMENT_SCAN_BYTES,
     };
-    use crate::ir::{Inode, NodeId};
+    use crate::ir::{InfinityModule, Inode, InterpPart, NodeId};
 
     /// One 9-byte fragment and one 11-byte label holding no fragment.
     ///
@@ -8915,6 +8915,57 @@ mod fragment_scan_budget_tests {
         assert!(
             !contains_fragment(text, &fragments, &budget).expect("budgeted fragment check"),
             "a label without a fragment still encodes"
+        );
+    }
+
+    #[test]
+    fn promotion_call_site_allows_exactly_max_fragment_count() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6: pins the promotion
+        // call-site arithmetic (canonical.rs:2446:
+        // `fragments.len() + literals.len() + 1`) at its exact
+        // boundary. One interpolation with MAX_FRAGMENT_COUNT - 1
+        // literal parts charges exactly the cap, so the check passes:
+        // the promoted list holds exactly MAX_FRAGMENT_COUNT - 1
+        // fragments (the skeleton is the empty join, so it is skipped),
+        // one `Secret` node is appended per part, and no literal part
+        // remains. Charging one more (see the companion end-to-end
+        // test) refuses, so the two tests together pin the `+ 1`
+        // skeleton term exactly: dropping it would let
+        // MAX_FRAGMENT_COUNT parts pass, and adding one more would
+        // refuse this module. Empty literals keep the shape cheap: the
+        // count is what the call site charges, and an empty part clones
+        // no heap bytes.
+        let mut module = InfinityModule::new();
+        let interp = module.push(Inode::Interpolate {
+            parts: (0..MAX_FRAGMENT_COUNT - 1)
+                .map(|_| InterpPart::Literal(String::new()))
+                .collect(),
+        });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        let root = module.push(Inode::Array {
+            elements: vec![secret_ref],
+        });
+        module.set_root(Some(root));
+        let nodes: Vec<Inode> = module.nodes().to_vec();
+        let (out_nodes, fragments) =
+            promote_secret_locators(nodes, &module).expect("exactly the cap must promote");
+        assert_eq!(
+            fragments.len(),
+            MAX_FRAGMENT_COUNT - 1,
+            "one fragment per literal part; the empty skeleton is skipped"
+        );
+        assert_eq!(
+            out_nodes.len(),
+            3 + (MAX_FRAGMENT_COUNT - 1),
+            "one Secret node appended per part"
+        );
+        assert!(
+            out_nodes.iter().all(|node| match node {
+                Inode::Interpolate { parts } =>
+                    parts.iter().all(|part| matches!(part, InterpPart::Expr(_))),
+                _ => true,
+            }),
+            "no literal part may remain after promotion"
         );
     }
 

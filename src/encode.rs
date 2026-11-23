@@ -1301,6 +1301,7 @@ fn encode_extensions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canonical::BlobPayload;
     use crate::ir::{ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec};
     use crate::unit::UnitTag;
 
@@ -1698,6 +1699,120 @@ mod tests {
             }
             other => panic!(
                 "one byte past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
+            ),
+        }
+    }
+
+    /// A `Prepared` whose only content is one blob entry declaring a
+    /// `payload_len` of `payload` bytes, with no other sections.
+    ///
+    /// The size function's whole input is the counts it reads from the
+    /// prepared module and tables, and `payload_len` is the declared
+    /// length it reads for the blob term -- so a fabricated entry pins
+    /// the wiring without building a real gigabyte module (see the
+    /// tests below for why no honest module reaches the ceiling).
+    fn over_ceiling_prepared(payload: u64) -> Prepared {
+        Prepared {
+            blobs: vec![BlobPayload {
+                hash: [0; 32],
+                size: payload,
+                has_payload: true,
+                payload_len: payload,
+                source: None,
+            }],
+            ..Prepared::default()
+        }
+    }
+
+    /// The payload length that makes the exact size land exactly on the
+    /// default total-bytes ceiling: header + one blob entry + the
+    /// bindings root entry. Every term is a multiple of 8, so the blob
+    /// section carries no pad and the arithmetic is exact.
+    fn payload_at_total_bytes_ceiling() -> u64 {
+        let limit = Limits::default().max_total_bytes;
+        let overhead = HEADER_SIZE as u64 + BLOB_ENTRY_SIZE as u64 + 8;
+        assert_eq!(overhead % 8, 0, "the ceiling overhead must be 8-aligned");
+        let payload = limit - overhead;
+        assert_eq!(payload % 8, 0, "the at-ceiling payload must be 8-aligned");
+        payload
+    }
+
+    fn empty_tables() -> NodeTables {
+        NodeTables {
+            records: Vec::new(),
+            children: Vec::new(),
+            fields: Vec::new(),
+            parts: Vec::new(),
+            aux: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn exact_size_check_refuses_past_max_total_bytes_at_the_call_site() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6: pins the exact_image_size
+        // -> check_total_bytes link (src/encode.rs:332). The helper test
+        // pins the function; this test pins the call: deleting the call
+        // makes the over-ceiling case return Ok and fail here.
+        let limit = Limits::default().max_total_bytes;
+        let payload = payload_at_total_bytes_ceiling();
+        let tables = empty_tables();
+        let edges: &[(u32, u32)] = &[];
+        assert_eq!(
+            exact_image_size(&over_ceiling_prepared(payload), &tables, edges),
+            Ok(limit),
+            "an image exactly at the total-bytes ceiling fits"
+        );
+        let error = exact_image_size(&over_ceiling_prepared(payload + 8), &tables, edges)
+            .expect_err("8 bytes past the total-bytes ceiling must refuse");
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
+        match error {
+            Error::Limit { kind, limit: got } => {
+                assert_eq!(kind, "total bytes");
+                assert_eq!(got, limit);
+            }
+            other => panic!(
+                "8 bytes past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn encode_prepared_calls_the_exact_size_check_before_allocating() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6: pins the
+        // encode_prepared_into -> exact_image_size link
+        // (src/encode.rs:488) -- the finding's probe (deleting the call
+        // leaves the suite green). A module past the ceiling must be
+        // refused with infinity/limit (kind "total bytes") before the
+        // encoder allocates the image, and no partial image may survive.
+        //
+        // The prepared module is fabricated (see
+        // `over_ceiling_prepared`): no honest module reaches the 1 GiB
+        // ceiling without holding about a gigabyte itself -- the
+        // largest honest shape is bounded by 4M nodes x 32 B plus the
+        // per-section tables, well under the ceiling -- so a real
+        // >1 GiB encode would allocate a gigabyte in the test for no
+        // extra signal, the same reason `image_size_from_counts` takes
+        // counts directly. The size check reads only the declared
+        // lengths, so the fabrication pins the wiring, not the
+        // arithmetic (the arithmetic is pinned by the
+        // `image_size_from_counts` boundary tests).
+        let limit = Limits::default().max_total_bytes;
+        let prepared = over_ceiling_prepared(payload_at_total_bytes_ceiling() + 8);
+        let mut image = Vec::new();
+        let error = encode_prepared_into(&prepared, EncodeOpts::default(), &mut image)
+            .expect_err("an image past the total-bytes ceiling must be refused");
+        assert!(
+            image.is_empty(),
+            "a refused encode must leave no partial image behind"
+        );
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
+        match error {
+            Error::Limit { kind, limit: got } => {
+                assert_eq!(kind, "total bytes");
+                assert_eq!(got, limit);
+            }
+            other => panic!(
+                "an image past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
             ),
         }
     }

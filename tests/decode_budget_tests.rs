@@ -645,10 +645,11 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     // CAND-R2-INF-DEC-03-R3-F1: 65,536 extensions with empty payloads.
     // Before the fix `check_decoded_budget` charged only the payload
     // lengths, so the pre-pass charged 0 and `decode_with` returned Ok
-    // while materialising a 2,097,152-byte Vec<(u64, Vec<u8>)> (65,536 x
-    // 32 bytes at size_of::<(u64, Vec<u8>)>()) under a 1 MiB budget. The
-    // fix charges one tuple per extension, so the 1 MiB budget refuses
-    // and the exact boundary pins the charge: 65,536 x 32 = 2,097,152.
+    // while materialising a Vec<(u64, Vec<u8>)> of 65,536 tuples
+    // (65,536 x size_of::<(u64, Vec<u8>)>() bytes, 2,097,152 on 64-bit
+    // targets) under a 1 MiB budget. The fix charges one tuple per
+    // extension, so the 1 MiB budget refuses and the exact boundary pins
+    // the charge: 65,536 x size_of::<(u64, Vec<u8>)>().
     //
     // NOTE on the profile: the extension count leg (`validate_counts`,
     // `count > max_extensions`, default 65,536) admits exactly 65,536
@@ -670,11 +671,19 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple size, not hard-coded:
+    // size_of::<(u64, Vec<u8>)>() is 32 on 64-bit targets but 24 on
+    // 32-bit/wasm targets (Vec is 12 bytes there, and the tuple's
+    // alignment of 8 rounds 8 + 12 = 20 up to 24 - measured on wasm32,
+    // see the fix record), so a hard-coded 2,097,152 would pin the wrong
+    // boundary there. On this 64-bit host the computed value is still
+    // exactly 2,097,152.
+    let tuple_bytes = 65_536u64 * std::mem::size_of::<(u64, Vec<u8>)>() as u64;
     // Setup: the full decode refuses under the same budget (the charge
     // lives in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 2,097,152 bytes of extension tuples",
+        "a 1 MiB budget must refuse 65,536 extension tuples",
     );
     assert_limit(&err);
     assert!(
@@ -694,28 +703,29 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 2,097,152 bytes of extension tuples",
+        "a 1 MiB budget with verify_canonical must refuse 65,536 extension tuples",
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // Boundary pin: exactly 65,536 x 32 = 2,097,152 bytes decodes (the
-    // charge trips only when the total EXCEEDS the budget), one byte less
-    // refuses.
-    let decoded = decode_with(&image, with_budget(2_097_152))
-        .expect("a 2,097,152-byte budget must admit exactly 65,536 x 32 bytes");
+    // Boundary pin: exactly 65,536 extension tuples decodes (the charge
+    // trips only when the total EXCEEDS the budget), one byte less
+    // refuses. The budget is the computed `tuple_bytes` above, so the
+    // pin tracks the tuple size on every target.
+    let decoded = decode_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
     assert_eq!(decoded.extensions().len(), 65_536);
     assert!(
         decoded.extensions().iter().all(|(_, p)| p.is_empty()),
         "every extension payload must be empty"
     );
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(2_097_151)),
-        "a 2,097,151-byte budget must refuse 2,097,152 bytes of extension tuples",
+        decode_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
     ));
-    // ... and the no-opts/default path still succeeds: 2,097,152 bytes is
+    // ... and the no-opts/default path still succeeds: the tuple charge is
     // far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.extensions().len(), 65_536);

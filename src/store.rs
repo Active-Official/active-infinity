@@ -72,6 +72,10 @@ impl Store {
     ///
     /// A root that is a symbolic link or not a directory is refused: following
     /// a link would let whoever controls the link choose where objects land.
+    /// A root `open` creates is checked again after creation with the same
+    /// checks, so a link or a writable directory planted while it was being
+    /// created is refused the same way, and a root that cannot be inspected
+    /// after creation is an error rather than an empty identity.
     /// The directory is created owner-only on Unix. On non-Unix the store
     /// also pins its root with a token file (`.active-store-pin`) created at
     /// open: every write re-checks it, so a directory swapped in at the same
@@ -102,25 +106,21 @@ impl Store {
         limits.check()?;
         let root = root.into();
         let identity = match fs::symlink_metadata(&root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(Error::Store("store root is a symbolic link"));
-                }
-                if !meta.is_dir() {
-                    return Err(Error::Store("store root is not a directory"));
-                }
-                if is_group_or_world_writable(&meta) {
-                    // Anyone who can write the directory can plant or replace
-                    // objects; a shared store is not a store.
-                    return Err(Error::Store("store root is group- or world-writable"));
-                }
-                root_identity(&meta)
-            }
+            Ok(meta) => validate_root_metadata(&meta)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 create_store_dir(&root)?;
-                fs::symlink_metadata(&root)
-                    .ok()
-                    .and_then(|meta| root_identity(&meta))
+                // The root was just created: re-run the same validation on
+                // what is actually there now. A link, a non-directory, or
+                // a group- or world-writable directory planted between the
+                // first check and the creation is refused the same way, a
+                // metadata failure after creation is an error instead of
+                // an empty identity, and on Unix a root whose identity
+                // cannot be established is refused: an empty `root_id`
+                // leaves `ensure_root` unable to detect a later directory
+                // swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
+                let meta = fs::symlink_metadata(&root)
+                    .map_err(|_| Error::Store("cannot inspect store directory"))?;
+                validate_root_metadata(&meta)?
             }
             Err(_) => return Err(Error::Store("cannot inspect store directory")),
         };
@@ -565,6 +565,33 @@ impl Store {
     }
 }
 
+/// The checks every store root must pass, whether it already existed or
+/// was just created: not a symbolic link, a directory, and not writable
+/// by anyone but its owner. Returns the root's stable identity; on Unix
+/// that identity must always be present — a created root whose identity
+/// cannot be established is refused rather than opened with an empty
+/// `root_id`, which would leave `ensure_root` unable to detect a later
+/// directory swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
+fn validate_root_metadata(meta: &fs::Metadata) -> Result<Option<(u64, u64)>> {
+    if meta.file_type().is_symlink() {
+        return Err(Error::Store("store root is a symbolic link"));
+    }
+    if !meta.is_dir() {
+        return Err(Error::Store("store root is not a directory"));
+    }
+    if is_group_or_world_writable(meta) {
+        // Anyone who can write the directory can plant or replace
+        // objects; a shared store is not a store.
+        return Err(Error::Store("store root is group- or world-writable"));
+    }
+    let identity = root_identity(meta);
+    #[cfg(unix)]
+    if identity.is_none() {
+        return Err(Error::Store("cannot identify store directory"));
+    }
+    Ok(identity)
+}
+
 /// A stable identity for the store directory, when the platform exposes one.
 #[cfg(unix)]
 fn root_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
@@ -946,5 +973,79 @@ mod commit_fallback_tests {
             .commit_fallback(&temp, &dest, bytes, 1024)
             .expect("an identical occupant is a deduplicated no-op");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+    }
+}
+
+#[cfg(test)]
+mod validate_root_metadata_tests {
+    use super::*;
+
+    fn metadata(path: &Path) -> fs::Metadata {
+        fs::symlink_metadata(path).expect("metadata")
+    }
+
+    #[test]
+    fn accepts_a_plain_directory_and_reports_its_identity() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::create_dir(&root).expect("create");
+        let identity =
+            validate_root_metadata(&metadata(&root)).expect("a plain directory is accepted");
+        // On Unix the identity must always be present: a root opened
+        // without one would leave `ensure_root` blind to a later swap.
+        #[cfg(unix)]
+        assert!(identity.is_some(), "a Unix root must carry an identity");
+        #[cfg(not(unix))]
+        assert!(identity.is_none(), "no stable identity exists off Unix");
+    }
+
+    #[test]
+    fn refuses_a_non_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::write(&root, b"not a directory").expect("file fixture");
+        let error =
+            validate_root_metadata(&metadata(&root)).expect_err("a non-directory is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is not a directory"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("target");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let error = validate_root_metadata(&metadata(&link)).expect_err("a symlink is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is a symbolic link"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_group_or_world_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::create_dir(&root).expect("create");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("chmod");
+        let error = validate_root_metadata(&metadata(&root))
+            .expect_err("a group- or world-writable directory is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is group- or world-writable"),
+            "{error}"
+        );
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
+        validate_root_metadata(&metadata(&root)).expect("a 0755 directory is accepted");
     }
 }

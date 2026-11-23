@@ -279,6 +279,48 @@ fn acl_entries_macos(path: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// Grant Everyone write access on `path` with inheritance (macOS only),
+/// via `chmod +a`: the ACE is copied to every directory and file created
+/// under `path` (`file_inherit`/`directory_inherit`). Panics when `chmod`
+/// cannot run or the grant fails: a test that cannot broaden the parent
+/// must fail closed, not pass vacuously.
+#[cfg(target_os = "macos")]
+fn grant_everyone_write_inheritable_macos(path: &Path) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg("everyone allow add_file,add_subdirectory,file_inherit,directory_inherit")
+        .arg(path)
+        .output()
+        .expect("spawn chmod");
+    assert!(
+        output.status.success(),
+        "chmod +a inheritable grant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The ACL entries on the directory `path` itself (macOS only), via
+/// `ls -led`: `-d` lists the directory, not its contents — plain `ls -le`
+/// on a directory lists the entries inside it, so an empty root shows no
+/// ACE lines at all (CAND-R2-INF-CLI03-R3-F3 finding 1). Panics when `ls`
+/// cannot run or the query fails: a test that cannot inspect the ACL must
+/// fail closed, not pass vacuously.
+#[cfg(target_os = "macos")]
+fn acl_entries_of_dir_macos(path: &Path) -> String {
+    let output = std::process::Command::new("ls")
+        .arg("-led")
+        .arg(path)
+        .output()
+        .expect("spawn ls");
+    assert!(
+        output.status.success(),
+        "ls -led failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// Grant Everyone full control on `path` (Windows only). SID form, as in
 /// the CLI tests' `grant_everyone_read` (XPL-INF-07).
 #[cfg(windows)]
@@ -520,6 +562,43 @@ fn a_group_or_world_writable_root_is_refused() {
         let hash = store.put(&image).expect("put");
         assert_eq!(store.get(&hash).expect("get"), image);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_created_root_under_a_directory_inherit_parent_is_accepted_with_the_inherited_ace() {
+    // CAND-R2-INF-CLI03-R3-F3-R1-A1 (macOS half): a parent carrying an
+    // inheritable directory-write ACE broadens every root created under
+    // it, but the ACL is invisible to the mode-bit test, so the
+    // post-creation re-validation still accepts the root. This pins that
+    // documented acceptance (not a refusal): the created root really is
+    // broadened (the inherited ACE is verified via `ls -led`), its mode
+    // bits are still `0700`, the store opens and round-trips, and if a
+    // DACL-style check ever lands this test must flip to assert the
+    // refusal. Compile-verified only: no Mac exists in the lab, so this
+    // arm has never executed (see the fix record); the gates-macos CI job
+    // runs it on every push.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let parent = directory.path().join("shared");
+    fs::create_dir(&parent).expect("create parent");
+    grant_everyone_write_inheritable_macos(&parent);
+    let root = parent.join("store");
+    let store = Store::open(&root).expect(
+        "a created root under an inheritable-ACL parent is accepted (the mode-bit check is ACL-blind)",
+    );
+    assert!(
+        acl_entries_of_dir_macos(&root).contains("everyone allow add_file"),
+        "the inheritable ACE did not reach the created root; the tripwire is vacuous"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "an inherited macOS ACE leaves the mode bits at 0700"
+    );
+    let image = encode(&module()).expect("encode");
+    let hash = store.put(&image).expect("put");
+    assert_eq!(store.get(&hash).expect("get"), image);
 }
 
 #[test]

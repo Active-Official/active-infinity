@@ -958,7 +958,9 @@ impl<'a> Validated<'a> {
     /// table". The record layout mirrors `bindings` exactly (8 bytes
     /// per entry, name id then node id, row 0 is the root), including
     /// its node-range check, so the two can never disagree about which
-    /// record an index names.
+    /// record an index names. An out-of-range index is an offset fault
+    /// (`Error::Offset`, section `bindings`), never a node fault: the
+    /// index is not a node id.
     pub(crate) fn binding_entry(&self, index: u32) -> Result<(u32, NodeId)> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {
@@ -968,13 +970,47 @@ impl<'a> Validated<'a> {
             });
         }
         if index >= count - 1 {
-            return Err(Error::Node {
-                id: index,
-                reason: "binding index out of range",
+            // A binding-table range fault is an offset fault, not a node
+            // fault: the index is not a node id, and a caller routing on
+            // the code must not be handed a binding index disguised as
+            // one -- the same shape `hash_entry` and `extension_entry`
+            // already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
             });
         }
         let base = self.header.span(Section::Bindings).offset as usize;
-        let offset = base + (index as usize + 1) * 8;
+        // Checked arithmetic throughout: `(index + 1) * 8` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let row = (index as usize).checked_add(1).ok_or(Error::Offset {
+            section: "bindings",
+            offset: u64::from(index),
+        })?;
+        let offset = base
+            .checked_add(row.checked_mul(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(8).ok_or(Error::Offset {
+            section: "bindings",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            });
+        }
         let name = read_u32(self.buf, offset)?;
         let node = read_u32(self.buf, offset + 4)?;
         if node >= self.node_count() {
@@ -3392,4 +3428,70 @@ pub fn provenance_hash_of(prov: Option<&Provenance>) -> Option<[u8; 32]> {
 /// Report whether a value is a hash provenance entry (helper for projections).
 pub fn is_hash_entry(entry: &crate::ir::ProvEntry) -> bool {
     matches!(entry.value, ProvValue::Hash(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::encode;
+    use crate::ir::{InfinityModule, Inode};
+    use crate::layout::DecodeOpts;
+
+    /// `binding_entry` at the last index reads back the last binding, and
+    /// at `u32::MAX` reports an offset fault, never a node fault and never
+    /// a panic (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+    #[test]
+    fn binding_entry_last_and_u32_max() {
+        // Bindings are a module-level list, not table fields: build the
+        // module with `from_parts`, mirroring `bindings_flood_image` in
+        // tests/decode_budget_tests.rs (one Null node; both bindings name it).
+        let module = InfinityModule::from_parts(
+            vec![Inode::Null],
+            Some(NodeId(0)),
+            vec![
+                ("gateway".to_string(), NodeId(0)),
+                ("port".to_string(), NodeId(0)),
+            ],
+            Vec::new(),
+            None,
+        );
+        let bytes = encode(&module).expect("encode");
+        let validated = Validated::new(&bytes, DecodeOpts::default()).expect("valid");
+        let count = validated.binding_count().expect("binding count");
+        assert_eq!(count, 2, "two bindings");
+        // The last entry reads back, cross-checked against `bindings()`:
+        // the name id resolves to "port" and the node id matches.
+        let (name_id, node) = validated.binding_entry(count - 1).expect("last entry");
+        assert_eq!(validated.string(name_id).expect("name string"), "port");
+        assert_eq!(
+            node,
+            validated
+                .bindings()
+                .expect("bindings")
+                .last()
+                .expect("last binding")
+                .1
+        );
+        // `u32::MAX` is out of range on any image: the fault is an offset
+        // fault naming the bindings section, not a node fault.
+        let error = validated
+            .binding_entry(u32::MAX)
+            .expect_err("u32::MAX is out of range");
+        assert_eq!(error.code(), "infinity/offset", "{error}");
+        assert!(matches!(
+            error,
+            Error::Offset {
+                section: "bindings",
+                ..
+            }
+        ));
+        assert!(
+            format!("{error}").contains("bindings"),
+            "the fault names the bindings section: {error}"
+        );
+        assert!(
+            format!("{error}").contains("at 4294967295"),
+            "the fault carries the out-of-range index: {error}"
+        );
+    }
 }

@@ -1718,6 +1718,39 @@ fn store_spec_states_the_single_message_get_contract() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F4-R1-A3: the metadata-to-open swap check in
+/// `read_bounded` is Unix-only. The spec must say so, and must state the
+/// bound: a swapped file fails the content-hash check, so the worst case is
+/// a failed `get`, never a wrong one. The pins are exact single-line
+/// phrases, nothing broader: a wider pin would reject accurate prose, the
+/// failure mode the L8 lexical pins showed. No negative pin is added: no
+/// stale sentence claims the check works off Unix -- the code comments
+/// already scope it to Unix, and the spec was silent, not false. The code
+/// comment itself is pinned too, so a future edit that drops the Unix
+/// qualifier from `read_bounded` fails here instead of silently widening
+/// the claim.
+#[test]
+fn store_spec_states_the_swap_check_is_unix_only() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("The metadata-to-open swap check in `read_bounded` is Unix-only"),
+        "store spec must state that the swap check is Unix-only"
+    );
+    assert!(
+        spec.contains("The worst case is a failed `get`, never a wrong `get`"),
+        "store spec must state the bound on a swapped file"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A3)"),
+        "store spec must cite the finding that pins the Unix-only swap check"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("On Unix the device/inode pair also catches"),
+        "the read_bounded comment must scope the swap check to Unix"
+    );
+}
+
 /// CAND-R2-INF-CLI03-R3-F4-R1-A2: the store spec and the `contains` rustdoc
 /// must state that `contains` is a name-presence snapshot, not a validity
 /// check: a planted file that is not a valid image still answers `true`,

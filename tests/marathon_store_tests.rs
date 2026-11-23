@@ -126,6 +126,48 @@ fn contains_reports_a_planted_non_image() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F4-R1-A3: the metadata-to-open swap check in
+/// `read_bounded` is Unix-only, so on Windows a file swapped under a name
+/// is read, not refused -- but `get` still bounds what it returns. A valid
+/// image swapped under another hash's name fails the content-hash check and
+/// `get` answers with the one message; the worst case is a failed `get`,
+/// never a wrong `get`. (The swap itself is a race; this pins the
+/// deterministic bound that makes the inert check safe.)
+#[test]
+fn get_refuses_a_valid_image_swapped_under_another_hash() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Store::open(directory.path()).expect("store");
+    let first = encode(&module()).expect("encode first");
+    let first_hash = store.put(&first).expect("put first");
+    // A second, distinct valid image: the same shape with a different name.
+    let mut swapped = InfinityModule::new();
+    let name = swapped.push(Inode::Str("swapped".into()));
+    let secret = swapped.push(Inode::Secret(active_infinity::SecretBytes::from(
+        "store-canary",
+    )));
+    let root = swapped.push(Inode::Table {
+        fields: vec![("name".into(), name), ("secret".into(), secret)],
+    });
+    swapped.set_root(Some(root));
+    let second = encode(&swapped).expect("encode second");
+    assert_ne!(second, first, "the swapped image must differ");
+    // The swap: the second image's bytes now sit at the first image's name.
+    fs::write(object_path(directory.path(), &first_hash), &second).expect("swap object");
+    assert!(
+        store.contains(&first_hash),
+        "the swapped file is still a regular file at the name"
+    );
+    let error = store
+        .get(&first_hash)
+        .expect_err("a swapped object must fail get");
+    assert_eq!(error.code(), "infinity/store", "{error}");
+    assert_eq!(
+        error.to_string(),
+        "store failed: object is absent or unreadable",
+        "a swapped object must answer with the one generic message, got: {error}"
+    );
+}
+
 #[test]
 fn put_refuses_an_oversized_occupant_with_the_store_code() {
     let directory = tempfile::tempdir().expect("tempdir");

@@ -80,6 +80,22 @@ Store::len() / Store::try_len()
   name -- including planted bytes that are not a valid image -- answers
   `true`, and only `get` proves the bytes are the canonical image for this
   hash (CAND-R2-INF-CLI03-R3-F4-R1-A2).
+- The metadata-to-open swap check in `read_bounded` is Unix-only: on Unix the
+  device/inode pair catches a regular file swapped for another regular file
+  between the metadata call and the open. On Windows and other non-Unix
+  platforms the check is inert: on Windows, stable Rust exposes no file
+  identity (`MetadataExt::file_index` and `volume_serial_number` are
+  nightly-only, `windows_by_handle`, rust-lang/rust#63010; this crate
+  forbids `unsafe`, so the Win32 `GetFileInformationByHandle` route is
+  closed too), and the other non-Unix `root_identity` arm likewise returns
+  `None` for want of a stable identity. A new Win32-binding dependency
+  would be a contract change, not a minimal fix, so no minimal fix exists
+  on stable Rust. A file swapped in that window is read, not refused --
+  but the residual is bounded: `get` still proves the canonical form and
+  checks the content hash against the requested key, so a swapped file
+  fails the hash check and `get` reports it as absent or unreadable.
+  The worst case is a failed `get`, never a wrong `get`
+  (CAND-R2-INF-CLI03-R3-F4-R1-A3).
 - `len` counts regular files named `<64 lowercase hex>.ainf`; `try_len` fails
   when the directory cannot be read, while `len` reports zero.
 

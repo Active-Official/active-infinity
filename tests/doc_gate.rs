@@ -1903,6 +1903,9 @@ fn layout_spec_states_the_blob_table_key_rule() {
 /// to the unqualified claim; the phrases are pinned exactly, not
 /// paraphrased, and flattened so the pin is on the words, not the line
 /// breaks (rustdoc `///` / `//!` markers are stripped first).
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3 reworded the binding entry: the
+/// 64-bit literal "56 bytes per binding" is false on 32-bit, so the pin
+/// is on the architecture-neutral enumeration instead.
 #[test]
 fn decoded_budget_docs_enumerate_every_charged_slot() {
     let phrases = [
@@ -1911,7 +1914,7 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         "one `NodeId` per array child",
         "one `InterpPart` per Interpolate part",
         "one `String` slot per type-enum member per referencing `SchemaField`",
-        "56 bytes per binding",
+        "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
         "the `String` slot of each constraint enum item",
     ];
     // Spec section 11 (docs/spec/layout.md).
@@ -2014,4 +2017,89 @@ fn metadata_accessors_document_the_shared_prepass() {
         ),
         "check_decoded_budget must state the accessors refuse on the total charge"
     );
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3: the binding-tuple charge must be
+/// stated without architecture-specific byte counts (review of the 1029
+/// fix, finding L3). The prose used to state the 64-bit sizes
+/// unconditionally -- "56 bytes per binding" in spec section 11, the
+/// `Limits::max_decoded_bytes` field doc and the `decoded_payload_bytes`
+/// divergence doc, and "(24 bytes)" / "(32 bytes)" / "56 bytes per
+/// binding" in the `check_decoded_budget` binding comment -- but on
+/// 32-bit the tuples are 12 and 16 bytes (wasm32-wasip1 measurement by
+/// the L1 item: per-binding charge 36, not 56), so every one of those
+/// figures is false there while the code (which charges `size_of`) is
+/// correct. The pins below fail if any location reverts to the literal:
+/// the neutral phrase must appear exactly once in each of the three
+/// enumeration sites (counted per file, L5 precedent), the decode.rs
+/// binding comment must state the charge as `size_of` expressions, the
+/// worked-example figure must carry its "on 64-bit" qualifier, and the
+/// stale literal must occur nowhere in the five prose sites.
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes.
+#[test]
+fn binding_tuple_charge_is_architecture_neutral() {
+    let neutral = "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding";
+    // The neutral phrase must appear exactly once in each enumeration
+    // site: spec section 11, the Limits field doc, and the
+    // decoded_payload_bytes divergence doc.
+    for relative in ["docs/spec/layout.md", "src/layout.rs", "src/ir.rs"] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let flat = text
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            flat.matches(neutral).count(),
+            1,
+            "{relative} must state the architecture-neutral binding-tuple phrase exactly once"
+        );
+    }
+    // The decode.rs binding comment states the charge as size_of
+    // expressions, and the worked-example figure carries its qualifier.
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    // The binding comment uses `//`, not `///`, so strip both markers:
+    // otherwise the `//` token sits inside the pinned sentence.
+    let flat = decode
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "so `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()` per binding are charged here"
+        ),
+        "decode.rs binding comment must state the per-binding charge as size_of expressions"
+    );
+    assert!(
+        flat.contains("11,744,040 bytes of tuples on 64-bit"),
+        "decode.rs worked-example figure must carry its on-64-bit qualifier"
+    );
+    // Negative pins: the stale 64-bit literals must occur nowhere in
+    // the five prose sites.
+    for relative in [
+        "docs/spec/layout.md",
+        "src/layout.rs",
+        "src/ir.rs",
+        "src/decode.rs",
+        "src/validate.rs",
+    ] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        assert!(
+            !text.contains("56 bytes per binding"),
+            "{relative} must not state the stale 64-bit '56 bytes per binding'"
+        );
+        assert!(
+            !text.contains("`(&str, NodeId)` (24 bytes)"),
+            "{relative} must not state the stale 64-bit '(&str, NodeId) (24 bytes)'"
+        );
+        assert!(
+            !text.contains("`(String, NodeId)` (32 bytes)"),
+            "{relative} must not state the stale 64-bit '(String, NodeId) (32 bytes)'"
+        );
+    }
 }

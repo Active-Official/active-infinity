@@ -173,8 +173,9 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// (2,097,152 bytes of tuples) the same until CAND-R2-INF-DEC-03-R3-F1,
 /// and 262,144 four-field tables (33,554,432 bytes of field Vecs under a
 /// 1,048,576-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F2,
-/// and 209,715 five-char bindings (11,744,040 bytes of tuples under a
-/// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3,
+/// and 209,715 five-char bindings (11,744,040 bytes of tuples on 64-bit
+/// under a 1,048,575-byte name charge) the same until
+/// CAND-R2-INF-DEC-03-R3-F3,
 /// and one 65,536-empty-member enum named by one SchemaField (1,572,864
 /// bytes of member `String`s under a 0-byte member-text charge) the same
 /// until CAND-R2-INF-DEC-03-R3-F2-R1-F1, and one Array root holding
@@ -389,12 +390,16 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
         }
     }
     // CAND-R2-INF-DEC-03-R3-F3 (MEDIUM): every binding materialises two
-    // tuples -- one `(&str, NodeId)` (24 bytes) from `Validated::bindings()`
-    // and one `(String, NodeId)` (32 bytes) from `decode_validated` -- on
-    // top of the name length, so 56 bytes per binding are charged here.
-    // Charging only the name lengths let 209,715 five-char names
-    // (1,048,575 bytes of names, just under a 1 MiB budget) pass while
-    // materialising 11,744,040 bytes of tuples. The loop reads one record
+    // tuples -- one `(&str, NodeId)` from `Validated::bindings()` (the
+    // transient `Vec<(&str, NodeId)>` `decode_validated` maps into owned
+    // `String`s) and one `(String, NodeId)` from `decode_validated` -- on
+    // top of the name length, so `size_of::<(&str, NodeId)>()` plus
+    // `size_of::<(String, NodeId)>()` per binding are charged here. The
+    // charge uses `size_of`, never a literal: the tuple sizes are
+    // architecture-dependent, so no byte count is stated here. Charging
+    // only the name lengths let 209,715 five-char names (1,048,575 bytes
+    // of names, just under a 1 MiB budget) pass while materialising
+    // 11,744,040 bytes of tuples on 64-bit. The loop reads one record
     // at a time through `binding_entry` instead of `Validated::bindings()`,
     // so the pre-pass itself allocates nothing here -- the old loop
     // allocated the whole `Vec<(&str, NodeId)>` before charging a byte.

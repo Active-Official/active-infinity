@@ -2549,7 +2549,8 @@ impl InfinityModule {
     /// tuple per extension, one `(String, NodeId)` tuple per table or
     /// schema-table field, one `NodeId` per array child, one `InterpPart` per
     /// Interpolate part, one `String` slot per type-enum member per referencing
-    /// `SchemaField`, and 56 bytes per binding — a record
+    /// `SchemaField`, and one `(&str, NodeId)` tuple plus one `(String, NodeId)`
+    /// tuple per binding (charged at their `size_of`) — a record
     /// with no string payload still allocates a full struct or tuple, so the
     /// budget bounds materialised memory and this function measures payload.
     /// One slot is not yet charged by the budget either: the `String` slot of

@@ -1068,8 +1068,10 @@ and a type-enum member is charged once per `SchemaField` that names the type
 entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple
 per table or schema-table field, one `NodeId` per array child, one
 `InterpPart` per Interpolate part, one `String` slot per type-enum member per
-referencing `SchemaField`, and 56 bytes per binding (one `(&str, NodeId)` plus
-one `(String, NodeId)` tuple) — a record with no string payload still
+referencing `SchemaField`, and one `(&str, NodeId)` tuple plus one
+`(String, NodeId)` tuple per binding (charged at their `size_of`, so the
+per-binding charge is architecture-dependent) — a record with no string
+payload still
 allocates a full struct or tuple on push. One slot is not yet charged: the
 `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1,
 open). `validate()` (no materialisation) and the zero-copy `view` path are

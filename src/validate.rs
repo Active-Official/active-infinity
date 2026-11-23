@@ -952,8 +952,8 @@ impl<'a> Validated<'a> {
     /// and has no index here), without materialising the table. This is
     /// the non-allocating accessor the decoded-bytes budget pre-pass
     /// uses (CAND-R2-INF-DEC-03-R3-F3): the old pre-pass loop called
-    /// `bindings`, which allocates one `(&str, NodeId)` (24 bytes)
-    /// per binding before charging a byte, contradicting the pre-pass
+    /// `bindings`, which allocates one `(&str, NodeId)` per binding
+    /// before charging a byte, contradicting the pre-pass
     /// doc claim that it "allocates nothing but the per-type member
     /// table". The record layout mirrors `bindings` exactly (8 bytes
     /// per entry, name id then node id, row 0 is the root), including

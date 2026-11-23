@@ -476,8 +476,8 @@ pub struct Limits {
     /// `NodeId` per array child (CAND-R2-INF-DEC-03-R3-F2-CHILDREN), one
     /// `InterpPart` per Interpolate part (CAND-R2-INF-DEC-03-R3-F2-PARTS), one
     /// `String` slot per type-enum member per referencing `SchemaField`
-    /// (CAND-R2-INF-DEC-03-R3-F2-R1-F1), and 56 bytes per binding (one
-    /// `(&str, NodeId)` plus one `(String, NodeId)` tuple,
+    /// (CAND-R2-INF-DEC-03-R3-F2-R1-F1), and one `(&str, NodeId)` tuple plus one
+    /// `(String, NodeId)` tuple per binding (charged at their `size_of`,
     /// CAND-R2-INF-DEC-03-R3-F3): a record with no string payload still
     /// allocates a full struct or tuple on push — a string referenced by N
     /// nodes is charged N times, and a type-enum member is charged once per

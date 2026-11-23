@@ -239,3 +239,49 @@ fn stream_reassembly_rejects_truncation_in_bounded_time() {
         start.elapsed()
     );
 }
+
+#[test]
+fn heap_pass_with_many_distinct_fragments_still_encodes() {
+    // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: one interpolation with
+    // 32,000 distinct 3-byte literals and no stored labels. The heap
+    // pass sees an empty string heap, so nothing can veto -- but the
+    // pre-fix dedup/multiplicity loops still cost O(k^2) (the L6
+    // review measured 5.4 s for this shape at the unit level). The
+    // encode + decode round trip must succeed in bounded time, and
+    // the new one-unit-per-fragment grouping charge (32,000 units)
+    // must not refuse a legitimate module. The 30 s bound is
+    // generous, not a benchmark; the unit tests pin the fix itself.
+    use active_infinity::InterpPart;
+    let mut module = InfinityModule::new();
+    let parts: Vec<InterpPart> = (0..32_000)
+        .map(|i| {
+            InterpPart::Literal(
+                String::from_utf8(vec![
+                    32u8 + ((i >> 10) as u8),
+                    32u8 + (((i >> 5) & 31) as u8),
+                    32u8 + ((i & 31) as u8),
+                ])
+                .unwrap(),
+            )
+        })
+        .collect();
+    let interp = module.push(Inode::Interpolate { parts });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let root = module.push(Inode::Array {
+        elements: vec![secret_ref],
+    });
+    module.set_root(Some(root));
+    let start = Instant::now();
+    let image = encode(&module).expect("32k distinct fragments still encode");
+    let decoded = active_infinity::decode(&image).expect("round trip decodes");
+    assert_eq!(
+        active_infinity::encode(&decoded).expect("re-encode"),
+        image,
+        "decode must re-encode to the same image"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "32k-fragment round trip took {:?}",
+        start.elapsed()
+    );
+}

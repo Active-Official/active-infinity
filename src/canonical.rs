@@ -1853,11 +1853,19 @@ fn check_fragment_count(count: usize) -> Result<()> {
 /// grouping is linear in the fragment list (CAND-CANON03-NF-R1-F1: the
 /// old `seen.iter_mut().find` was linear in the number of distinct
 /// sources per fragment -- quadratic in sources -- and this function
-/// rebuilds the grouping once per stored text). Every substring scan
-/// is charged to the shared fragment-scan budget
-/// ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-text pass is bounded by
-/// the budget, not by labels x fragments: when the budget is spent the
-/// encode is refused with `Error::Limit { kind: "fragment scan" }`.
+/// rebuilds the grouping once per stored text). Within one source,
+/// multiplicity is counted in one linear pass over the grouped
+/// fragments (`BTreeMap<&str, usize>`,
+/// CAND-R2-INF-CANON03-NF-R1-F1-R1-F1): the old `Vec` + `contains`
+/// dedup was O(k^2) per source and the per-distinct-text
+/// `filter().count()` multiplicity recomputed it per distinct text --
+/// also O(k^2) -- and neither was charged. Each grouped fragment
+/// charges one unit to the budget before it is grouped, so the dedup
+/// work is paid for as it is built. Every substring scan is charged
+/// to the shared fragment-scan budget ([`MAX_FRAGMENT_SCAN_BYTES`]),
+/// so the per-text pass is bounded by the budget, not by labels x
+/// fragments: when the budget is spent the encode is refused with
+/// `Error::Limit { kind: "fragment scan" }`.
 /// Sources are visited in ascending `NodeId` order (`BTreeMap`), so
 /// which refusal surfaces first when the budget runs out mid-count is
 /// a function of the input alone, not of hash iteration order
@@ -1885,6 +1893,11 @@ fn contains_chunked_fragments(
         if !text.contains(fragment.as_str()) {
             continue;
         }
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: grouping is charged,
+        // one unit per grouped fragment, before the fragment is
+        // grouped -- the dedup below is one linear pass over the
+        // grouped fragments, and its work is paid for here.
+        charge_fragment_scan(budget, 1)?;
         seen.entry(*source).or_default().push(fragment.as_str());
     }
     // Per interpolation, count occurrences per distinct fragment text,
@@ -1893,17 +1906,22 @@ fn contains_chunked_fragments(
     // occurrence, and a repeated part counts once per occurrence.
     for texts in seen.values() {
         let mut counted = 0usize;
-        let mut distinct: Vec<&str> = Vec::new();
-        for text_part in texts {
-            if !distinct.contains(text_part) {
-                distinct.push(text_part);
-            }
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: multiplicity is counted
+        // in one linear pass over the source's fragments
+        // (`BTreeMap<&str, usize>` -- one insert per fragment, so no
+        // quadratic dedup), and the map iterates in sorted fragment
+        // order, so the counting order is a function of the input
+        // alone. The old `Vec` + `contains` dedup was O(k^2) per
+        // source and the `filter().count()` multiplicity recomputed
+        // it per distinct text -- also O(k^2) -- neither charged.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &text_part in texts {
+            *counts.entry(text_part).or_default() += 1;
         }
-        for part in distinct {
-            let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
+        for (part, multiplicity) in &counts {
             charge_fragment_scan(budget, text.len().saturating_add(part.len()))?;
             let occurrences = text.match_indices(part).count();
-            counted += occurrences.min(multiplicity);
+            counted += occurrences.min(*multiplicity);
             if counted >= 2 {
                 return Ok(true);
             }
@@ -1955,30 +1973,48 @@ fn reject_chunked_fragments_across_heap(
     // was O(sources) per fragment, paid once for the whole heap.
     // Every heap scan is charged to the shared fragment-scan budget
     // ([`MAX_FRAGMENT_SCAN_BYTES`]), so the per-image pass is bounded
-    // by the budget, not by parts x heap bytes.
+    // by the budget, not by parts x heap bytes. Each grouped fragment
+    // also charges one unit before it is grouped
+    // (CAND-R2-INF-CANON03-NF-R1-F1-R1-F1): without it the dedup below
+    // ran entirely uncharged -- the heap scans are the only other
+    // charge here, and with an empty heap they never run. Within one
+    // source, multiplicity is counted in one linear pass
+    // (`BTreeMap<&str, usize>`), iterating in sorted fragment order.
     let mut seen: BTreeMap<NodeId, Vec<&str>> = BTreeMap::new();
     for (source, fragment) in fragments {
         if fragment.len() < 3 {
             continue;
         }
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: grouping is charged,
+        // one unit per grouped fragment, before the fragment is
+        // grouped. The only other charge in this function sits inside
+        // `for heap in strings` below, so with an empty heap no
+        // charge was ever taken and the O(k^2) dedup ran free; this
+        // charge makes a spent budget refuse before the grouping work.
+        charge_fragment_scan(budget, 1)?;
         seen.entry(*source).or_default().push(fragment.as_str());
     }
     for texts in seen.values() {
         let mut counted = 0usize;
-        let mut distinct: Vec<&str> = Vec::new();
-        for text_part in texts {
-            if !distinct.contains(text_part) {
-                distinct.push(text_part);
-            }
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: multiplicity is counted
+        // in one linear pass over the source's fragments
+        // (`BTreeMap<&str, usize>` -- one insert per fragment, so no
+        // quadratic dedup), and the map iterates in sorted fragment
+        // order, so the counting order is a function of the input
+        // alone. The old `Vec` + `contains` dedup was O(k^2) per
+        // source and the `filter().count()` multiplicity recomputed
+        // it per distinct text -- also O(k^2) -- neither charged.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &text_part in texts {
+            *counts.entry(text_part).or_default() += 1;
         }
-        for part in distinct {
-            let multiplicity = texts.iter().filter(|text_part| **text_part == part).count();
+        for (part, multiplicity) in &counts {
             let mut occurrences: usize = 0;
             for heap in strings {
                 charge_fragment_scan(budget, heap.len().saturating_add(part.len()))?;
                 occurrences += heap.match_indices(part).count();
             }
-            counted += occurrences.min(multiplicity);
+            counted += occurrences.min(*multiplicity);
             if counted >= 2 {
                 return Err(Error::Encode("a secret fragment occurs in stored text"));
             }
@@ -9021,6 +9057,184 @@ mod fragment_scan_budget_tests {
                 Err(Error::Encode(_)) => {}
                 other => panic!("expected the fragment Encode refusal every time; got {other:?}"),
             }
+        }
+    }
+
+    /// `count` distinct 3-byte fragments from one source (base-32
+    /// triples over printable ASCII 32..63); `count` must be <= 32768.
+    /// Shared by the fragment-dedup regression tests below
+    /// (CAND-R2-INF-CANON03-NF-R1-F1-R1-F1).
+    fn distinct_three_byte_fragments(count: usize, source: NodeId) -> Vec<(NodeId, String)> {
+        assert!(count <= 32_768, "generator caps at 32768 distinct triples");
+        (0..count)
+            .map(|i| {
+                let bytes = [
+                    32u8 + ((i >> 10) as u8),
+                    32u8 + (((i >> 5) & 31) as u8),
+                    32u8 + ((i & 31) as u8),
+                ];
+                (source, String::from_utf8(bytes.to_vec()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn heap_pass_charges_grouping_with_empty_heap() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: the heap pass grouped
+        // every fragment with no budget charge at all -- the only
+        // charge sat inside `for heap in strings`, so with an empty
+        // heap no charge was ever taken and the O(k^2) dedup ran free.
+        // Each grouped fragment now charges one unit before it is
+        // grouped, so a spent budget refuses before the grouping work.
+        // 64 distinct 3-byte fragments, one source, empty heap:
+        // budget 64 is exactly enough, budget 63 refuses.
+        let fragments = distinct_three_byte_fragments(64, NodeId(0));
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+            .expect("empty heap holds no fragment");
+        assert_eq!(
+            budget.get(),
+            MAX_FRAGMENT_SCAN_BYTES - 64,
+            "grouping must charge exactly one unit per fragment"
+        );
+        let budget = std::cell::Cell::new(63);
+        let error = reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+            .expect_err("63 units cannot group 64 fragments");
+        assert_fragment_scan_limit(error);
+        for tiny in [0usize, 1usize] {
+            let budget = std::cell::Cell::new(tiny);
+            let error = reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+                .expect_err("a spent budget must refuse before grouping");
+            assert_fragment_scan_limit(error);
+        }
+    }
+
+    #[test]
+    fn heap_pass_dedup_is_linear_at_32k_fragments() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: the L6 review measured
+        // k=32,000 distinct 3-byte fragments at 5.4 s (release) on the
+        // pre-fix loops -- pure quadratic, ~250x from k=8,000. One
+        // linear grouping pass must finish this shape in well under a
+        // second on any runner; the 2 s bound is generous, not a
+        // benchmark (the deterministic charge pin is the test above).
+        let fragments = distinct_three_byte_fragments(32_000, NodeId(0));
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        let start = std::time::Instant::now();
+        reject_chunked_fragments_across_heap(&[], &fragments, &budget)
+            .expect("empty heap holds no fragment");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "32k distinct fragments took {elapsed:?} (pre-fix: ~5 s release)"
+        );
+    }
+
+    #[test]
+    fn chunked_multiplicity_survives_linear_dedup() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: the linear dedup must
+        // preserve the occurrence counting (rework 2, F4) exactly -- a
+        // repeated part counts once per occurrence, capped at its
+        // multiplicity among the interpolation's parts.
+        let fragments = vec![
+            (NodeId(0), "ab".to_string()),
+            (NodeId(0), "ab".to_string()),
+            (NodeId(0), "cd".to_string()),
+        ];
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            contains_chunked_fragments("abcdab", &fragments, &budget)
+                .expect("budgeted chunk check"),
+            "ab occurs twice and cd once: two counted matches must refuse"
+        );
+        let fragments = vec![(NodeId(0), "ab".to_string()), (NodeId(0), "ab".to_string())];
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            !contains_chunked_fragments("xabx", &fragments, &budget).expect("budgeted chunk check"),
+            "one occurrence of a repeated part counts once: must encode"
+        );
+    }
+
+    #[test]
+    fn chunked_grouping_charge_is_one_unit_per_fragment() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: the per-text grouping
+        // charges the scan (text 10 bytes + fragment 2 bytes = 12 per
+        // fragment) plus one unit per grouped fragment: 26 for the
+        // grouping, then 12 + 12 for the counting loop, 50 total.
+        let fragments = vec![(NodeId(0), "ab".to_string()), (NodeId(0), "cd".to_string())];
+        let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+        assert!(
+            contains_chunked_fragments("abcdefghij", &fragments, &budget)
+                .expect("budgeted chunk check"),
+            "two counted matches from one source must refuse"
+        );
+        assert_eq!(
+            budget.get(),
+            MAX_FRAGMENT_SCAN_BYTES - 50,
+            "grouping must charge one unit per fragment on top of the scan charges"
+        );
+    }
+
+    #[test]
+    fn chunked_counting_visits_distinct_parts_in_sorted_order() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: within one source the
+        // distinct parts are counted in sorted fragment order, so the
+        // outcome at a boundary budget is a function of the input
+        // alone. Text "aaaaaaaaaabcdzz" (15 bytes) holds all three
+        // parts. Grouping charges 25 + 18 + 17 = 60 for the scans plus
+        // one unit per grouped fragment = 63, leaving 37 of a budget
+        // of 100. Sorted order ("aaaaaaaaaa" < "bcd" < "zz") charges
+        // 25 first (counted 1), leaving 12 -- "bcd" (18) then refuses
+        // with Limit. In first-appearance order ("zz" first) the same
+        // budget returns Ok(true), so this pins the sorted order.
+        // 64 repeats: the same code every time.
+        let fragments = vec![
+            (NodeId(0), "zz".to_string()),
+            (NodeId(0), "bcd".to_string()),
+            (NodeId(0), "aaaaaaaaaa".to_string()),
+        ];
+        let text = ["aaaaaaaaaa", "bcd", "zz"].concat();
+        assert_eq!(text.len(), 15, "test fixture text must be 15 bytes");
+        for _ in 0..64 {
+            let budget = std::cell::Cell::new(100);
+            let error = contains_chunked_fragments(&text, &fragments, &budget)
+                .expect_err("sorted order must refuse at a budget of 100");
+            assert_fragment_scan_limit(error);
+        }
+    }
+
+    #[test]
+    fn chunked_counting_is_order_independent_with_a_full_budget() {
+        // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: with a budget that cannot
+        // run out, the verdict must not depend on the input order of
+        // the fragments -- the counting is a sum over distinct parts,
+        // so order can only change which boundary code surfaces, never
+        // the verdict itself.
+        let text = ["aaaaaaaaaa", "bcd", "zz"].concat();
+        let forward = vec![
+            (NodeId(0), "zz".to_string()),
+            (NodeId(0), "bcd".to_string()),
+            (NodeId(0), "aaaaaaaaaa".to_string()),
+        ];
+        let mut reverse = forward.clone();
+        reverse.reverse();
+        for fragments in [&forward, &reverse] {
+            let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+            assert!(
+                contains_chunked_fragments(&text, fragments, &budget)
+                    .expect("budgeted chunk check"),
+                "two counted matches must refuse regardless of input order"
+            );
+        }
+        let one_match_forward = vec![(NodeId(0), "zz".to_string()), (NodeId(0), "qq".to_string())];
+        let mut one_match_reverse = one_match_forward.clone();
+        one_match_reverse.reverse();
+        for fragments in [&one_match_forward, &one_match_reverse] {
+            let budget = std::cell::Cell::new(MAX_FRAGMENT_SCAN_BYTES);
+            assert!(
+                !contains_chunked_fragments(&text, fragments, &budget)
+                    .expect("budgeted chunk check"),
+                "one counted match must encode regardless of input order"
+            );
         }
     }
 }

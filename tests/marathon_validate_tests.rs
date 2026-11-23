@@ -688,6 +688,42 @@ fn a_hash_index_out_of_range_is_an_offset_fault() {
     assert_eq!(error.code(), "infinity/offset", "{error}");
 }
 
+/// An extension-directory range fault is an offset fault, not an extension
+/// fault: the out-of-range index used to be reported in the `tag` field of
+/// `Error::Extension`, so a caller routing on the tag read a directory
+/// index as an extension tag (CAND-R2-INF-DEC-03-R3-F1-R1-A1).
+#[test]
+fn an_extension_index_out_of_range_is_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    // The in-range entries still read back, so the refusal below is the
+    // range check, not a broken directory.
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

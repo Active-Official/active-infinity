@@ -640,9 +640,13 @@ impl<'a> Validated<'a> {
     pub fn extension_entry(&self, index: u32) -> Result<(u64, u32, u32)> {
         let count = self.header.span(Section::Extensions).count;
         if index >= count {
-            return Err(Error::Extension {
-                tag: index as u64,
-                reason: "index out of range",
+            // An extension-directory range fault is an offset fault, not an
+            // extension fault: the index is not a tag, and a caller routing
+            // on the tag must not be handed a directory index disguised as
+            // one -- the same shape `hash_entry` already uses.
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
             });
         }
         let offset = self.header.span(Section::Extensions).offset as usize + index as usize * 16;

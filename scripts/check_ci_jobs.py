@@ -35,7 +35,9 @@ Contract, per `.github/workflows/ci.yml` file checked:
 
 Parsing is stdlib-only regex over the raw text, like
 `scripts/check_action_pins.py` -- no PyYAML dependency, so the gate runs
-on any `python3` the CI runner has.
+on any `python3` the CI runner has. Both the block form (`needs:` followed
+by `- <job>` lines) and the flow form (`needs: [cli, cli-windows]`) are
+accepted; a malformed flow entry fails closed with its own violation.
 
 Usage: check_ci_jobs.py [<ci.yml> ...]
 Default: <repo-root>/.github/workflows/ci.yml (repo root resolved from
@@ -51,7 +53,9 @@ REQUIRED = ("cli", "cli-windows")
 
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):")
 NEEDS = re.compile(r"^\s+needs:\s*$")
+NEEDS_FLOW = re.compile(r"^\s+needs:\s*\[(.*)\]\s*(?:#.*)?$")
 MEMBER = re.compile(r"^\s+-\s+([A-Za-z0-9_-]+)")
+FLOW_ITEM = re.compile(r"^[A-Za-z0-9_-]+$")
 ALWAYS = re.compile(r"^\s+if:\s*always\(\)")
 ENFORCE_JOIN = "join(needs.*.result"
 ENFORCE_COMPARE = re.compile(r"!=\s*[\"']success[\"']")
@@ -79,6 +83,27 @@ def parse_jobs(text):
     return jobs
 
 
+def parse_flow_needs(inner):
+    """Parse the inside of `needs: [...]`; return (names, problem).
+
+    Split on commas (the flow form), tolerating spaces, single/double
+    quotes around a name, and an empty list. A malformed entry is a
+    fail-closed problem, not silently skipped: the caller reports it
+    instead of the missing/extra checks.
+    """
+    if not inner.strip():
+        return [], None
+    names = []
+    for raw in inner.split(","):
+        item = raw.strip()
+        if len(item) >= 2 and item[0] == item[-1] and item[0] in ("'", '"'):
+            item = item[1:-1]
+        if not FLOW_ITEM.match(item):
+            return [], f"needs: has an entry `{raw.strip()}` that is not a job name"
+        names.append(item)
+    return names, None
+
+
 def check(path):
     """Return a list of violation strings (empty when the contract holds)."""
     problems = []
@@ -102,7 +127,12 @@ def check(path):
             f"{path}: `{AGGREGATE}` does not run always "
             f"(`if: always()` missing) -- a failed leg could skip the verdict")
     needs = None
+    flow_problem = None
     for i, line in enumerate(block):
+        m_flow = NEEDS_FLOW.match(line)
+        if m_flow:
+            needs, flow_problem = parse_flow_needs(m_flow.group(1))
+            break
         if NEEDS.match(line):
             needs = []
             for follow in block[i + 1:]:
@@ -111,7 +141,10 @@ def check(path):
                     break
                 needs.append(m.group(1))
             break
-    if needs is None:
+    if flow_problem:
+        problems.append(
+            f"{path}: `{AGGREGATE}` {flow_problem}")
+    elif needs is None:
         problems.append(
             f"{path}: `{AGGREGATE}` has no `needs:` -- "
             f"neither `{REQUIRED[0]}` nor `{REQUIRED[1]}` is required")

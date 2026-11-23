@@ -488,6 +488,38 @@ fn open_refuses_a_symlinked_root() {
         .next()
         .is_none());
 }
+/// CAND-R2-INF-CLI03-R3-F3-R1-A4: a Windows junction at the store root is
+/// refused, and nothing is written through it into the target. The standard
+/// library reports a junction as a symbolic link on Windows, so
+/// `Store::open` refuses it with `infinity/store`. `mklink /J` needs no
+/// privilege, so this runs on every Windows machine, unlike the symlink leg
+/// above, which falls back to a plain file without Developer Mode.
+#[cfg(windows)]
+#[test]
+fn open_refuses_a_junction_root() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let victim = directory.path().join("victim");
+    fs::create_dir(&victim).expect("victim dir");
+    let root = directory.path().join("store");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&root)
+        .arg(&victim)
+        .status()
+        .expect("mklink runs");
+    assert!(status.success(), "mklink /J failed: {status}");
+
+    let error = Store::open(&root).expect_err("a junction root is refused");
+    assert_eq!(error.code(), "infinity/store", "{error}");
+    assert!(
+        format!("{error}").contains("store root is a symbolic link"),
+        "{error}"
+    );
+    assert!(fs::read_dir(&victim)
+        .expect("victim then read")
+        .next()
+        .is_none());
+}
 
 #[test]
 fn a_group_or_world_writable_root_is_refused() {

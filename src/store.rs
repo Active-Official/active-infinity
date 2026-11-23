@@ -72,6 +72,9 @@ impl Store {
     ///
     /// A root that is a symbolic link or not a directory is refused: following
     /// a link would let whoever controls the link choose where objects land.
+    /// On Windows this includes junctions: the standard library reports a
+    /// junction (a mount-point reparse point) as a symbolic link, so a
+    /// junction root is refused the same way (CAND-R2-INF-CLI03-R3-F3-R1-A4).
     /// A root `open` creates is checked again after creation with the same
     /// checks, so a link or a writable directory planted while it was being
     /// created is refused the same way, and a root that cannot be inspected
@@ -1047,5 +1050,35 @@ mod validate_root_metadata_tests {
 
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
         validate_root_metadata(&metadata(&root)).expect("a 0755 directory is accepted");
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A4: a Windows junction (a mount-point
+    /// reparse point) at the store root is refused. The standard library
+    /// reports a junction as a symbolic link on Windows
+    /// (`FileType::is_symlink` is a reparse-point-bit check there), so the
+    /// existing symlink branch refuses it; this test pins that behaviour
+    /// so a future `std` change that narrows `is_symlink` to the symlink
+    /// tag cannot silently open a junction root. `mklink /J` needs no
+    /// privilege, unlike a symlink.
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_junction() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("target");
+        let link = directory.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let error = validate_root_metadata(&metadata(&link)).expect_err("a junction is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is a symbolic link"),
+            "{error}"
+        );
     }
 }

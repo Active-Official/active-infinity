@@ -28,7 +28,9 @@ Store::len() / Store::try_len()
   the requested key. The same bound applies to a signature envelope.
 - Only regular files are objects. A symbolic link at an object or envelope path
   is refused, and `Store::open` refuses a root that is a symbolic link or not a
-  directory.
+  directory. On Windows this includes junctions: the standard library reports
+  a junction (a mount-point reparse point) as a symbolic link, so a junction
+  root is refused the same way (CAND-R2-INF-CLI03-R3-F3-R1-A4).
 - On Windows the group- or world-writable check does not exist:
   `Store::open` accepts a root any local user can write, because a
   Windows directory inherits its parent ACL. The check itself is a

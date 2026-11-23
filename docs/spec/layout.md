@@ -1063,8 +1063,17 @@ additionally bounds decoded output: `max_decoded_bytes` (default 256 MiB)
 caps the bytes `decode_validated` may materialise as owned data, charged per
 use before any cloning — a string referenced by N nodes is charged N times,
 and a type-enum member is charged once per `SchemaField` that names the type
-(INF-01, R2-INF-DEC-01). `validate()` (no materialisation) and the zero-copy
-`view` path are unaffected. `Limits` additionally bounds the validator's own
+(INF-01, R2-INF-DEC-01). On top of the payload bytes the budget charges one
+`Annotation` struct per annotation, one `ProvEntry` struct per provenance
+entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple
+per table or schema-table field, one `NodeId` per array child, one
+`InterpPart` per Interpolate part, one `String` slot per type-enum member per
+referencing `SchemaField`, and 56 bytes per binding (one `(&str, NodeId)` plus
+one `(String, NodeId)` tuple) — a record with no string payload still
+allocates a full struct or tuple on push. One slot is not yet charged: the
+`String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1,
+open). `validate()` (no materialisation) and the zero-copy `view` path are
+unaffected. `Limits` additionally bounds the validator's own
 transient working set: `max_working_bytes` (default 512 MiB) caps the bytes
 structural validation may allocate — the aux-used bitmap, the type-table
 entries held for the canonical-order comparison, the per-node tag scratch,

@@ -2544,10 +2544,16 @@ impl InfinityModule {
     ///
     /// Deliberate divergence from `decode::check_decoded_budget`: this counts
     /// payload bytes only, while the budget additionally charges one
-    /// `Annotation` struct per annotation and one `ProvEntry` struct per
-    /// provenance entry (R2-INF-DEC-03 rework 2, F1) — a record
-    /// with no string payload still allocates a full struct, so the budget
-    /// bounds materialised memory and this function measures payload. Do not
+    /// `Annotation` struct per annotation, one `ProvEntry` struct per
+    /// provenance entry (R2-INF-DEC-03 rework 2, F1), one `(u64, Vec<u8>)`
+    /// tuple per extension, one `(String, NodeId)` tuple per table or
+    /// schema-table field, one `NodeId` per array child, one `InterpPart` per
+    /// Interpolate part, one `String` slot per type-enum member per referencing
+    /// `SchemaField`, and 56 bytes per binding — a record
+    /// with no string payload still allocates a full struct or tuple, so the
+    /// budget bounds materialised memory and this function measures payload.
+    /// One slot is not yet charged by the budget either: the `String` slot of
+    /// each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). Do not
     /// "fix" the difference by adding struct costs here: the stream delta
     /// charge needs a pure length sum.
     ///

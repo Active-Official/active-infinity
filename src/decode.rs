@@ -143,10 +143,13 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// Refuse an image whose decoded form would exceed
 /// `Limits::max_decoded_bytes` (INF-01, R2-INF-DEC-01).
 ///
-/// Every byte `decode_validated` is about to clone as owned data is charged
-/// here, per use, before any cloning happens: a string referenced by N nodes
-/// is charged N times, a blob payload once per `Blob` node that carries it,
-/// a named unit once per `Quantity` node, a type-enum member once per
+/// Every payload byte `decode_validated` is about to clone as owned data is
+/// charged here, per use, before any cloning happens, and every record struct
+/// or tuple slot listed below is charged on top of its payload — with one
+/// exception: the `String` slot of each constraint enum item is not yet
+/// charged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). A string referenced by N
+/// nodes is charged N times, a blob payload once per `Blob` node that carries
+/// it, a named unit once per `Quantity` node, a type-enum member once per
 /// `SchemaField` that names the type (the type table is an indirection the
 /// per-string count cannot see — the member string is directly referenced
 /// exactly once, by the interned type entry, while decode clones it once

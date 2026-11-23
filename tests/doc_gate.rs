@@ -1886,3 +1886,97 @@ fn layout_spec_states_the_blob_table_key_rule() {
         "layout spec section 6 step 4 must state that blob entries are keyed by (hash, size, payload presence)"
     );
 }
+
+/// CAND-R2-INF-DEC-03-R3-F1-R1-L3: the decoded-bytes budget docs must name
+/// every struct/tuple slot the pre-pass charges, not just the `Annotation`
+/// and `ProvEntry` structs (review of the 1027 fix, finding F3; re-found
+/// by the 1028 review as F5). The 1027 fix added the extension-tuple
+/// charge, the 1028 fix the field tuples, CHILDREN the array-child
+/// `NodeId`s, PARTS the `InterpPart`s, F2-R1-F1 the type-enum member
+/// `String` slots, and F3 the two binding tuples -- but the `Limits`
+/// field doc, spec section 11, the `decoded_payload_bytes` divergence doc,
+/// and the `check_decoded_budget` doc still enumerated only
+/// `Annotation`/`ProvEntry`, and the pre-pass doc still claimed "every
+/// byte ... is charged" while the `String` slot of each constraint enum
+/// item is uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). The pins
+/// below fail if any location drops the corrected enumeration or reverts
+/// to the unqualified claim; the phrases are pinned exactly, not
+/// paraphrased, and flattened so the pin is on the words, not the line
+/// breaks (rustdoc `///` / `//!` markers are stripped first).
+#[test]
+fn decoded_budget_docs_enumerate_every_charged_slot() {
+    let phrases = [
+        "one `(u64, Vec<u8>)` tuple per extension",
+        "one `(String, NodeId)` tuple per table or schema-table field",
+        "one `NodeId` per array child",
+        "one `InterpPart` per Interpolate part",
+        "one `String` slot per type-enum member per referencing `SchemaField`",
+        "56 bytes per binding",
+        "the `String` slot of each constraint enum item",
+    ];
+    // Spec section 11 (docs/spec/layout.md).
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in phrases {
+        assert!(
+            flat.contains(phrase),
+            "layout spec section 11 must state {phrase}"
+        );
+    }
+    // The `Limits::max_decoded_bytes` field doc and the
+    // `decoded_payload_bytes` divergence doc (rustdoc: strip the markers,
+    // then flatten so the pin is on the words, not the line breaks).
+    for relative in ["src/layout.rs", "src/ir.rs"] {
+        let source = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let flat = source
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in phrases {
+            assert!(
+                flat.contains(phrase),
+                "{relative} must state {phrase} in the decoded-budget doc"
+            );
+        }
+    }
+    // The `check_decoded_budget` doc: the qualified claim, the residual,
+    // and the negative pin on the stale unqualified claim.
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "Every payload byte `decode_validated` is about to clone as owned data is charged here"
+        ),
+        "check_decoded_budget must qualify the charge claim to payload bytes"
+    );
+    assert!(
+        flat.contains("the `String` slot of each constraint enum item is not yet charged"),
+        "check_decoded_budget must name the uncharged constraint enum-item slot"
+    );
+    assert!(
+        !decode
+            .contains("Every byte `decode_validated` is about to clone as owned data is charged"),
+        "check_decoded_budget must not revert to the unqualified every-byte claim"
+    );
+    // The decode_budget_tests module doc states the same qualified claim.
+    let budget_tests =
+        fs::read_to_string(repo_path("tests/decode_budget_tests.rs")).expect("budget tests exist");
+    let flat = budget_tests
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("charging every cloned payload byte per use"),
+        "decode_budget_tests header must state the qualified charge claim"
+    );
+    assert!(
+        !flat.contains("charging every cloned byte per use"),
+        "decode_budget_tests header must not revert to the unqualified every-byte claim"
+    );
+}

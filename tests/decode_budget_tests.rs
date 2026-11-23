@@ -1,9 +1,12 @@
 //! Regression tests for the decoded-output budget (INF-01, R2-INF-DEC-01).
 //!
 //! `decode_validated` refuses an image whose materialised form would exceed
-//! `Limits::max_decoded_bytes` (default 256 MiB), charging every cloned byte
-//! per use — a string referenced by N nodes is charged N times, and a
-//! type-enum member is charged once per `SchemaField` that names the type.
+//! `Limits::max_decoded_bytes` (default 256 MiB), charging every cloned
+//! payload byte per use plus the record struct and tuple slots listed in
+//! `check_decoded_budget` — a string referenced by N nodes is charged N
+//! times, and a type-enum member is charged once per `SchemaField` that
+//! names the type. (The `String` slot of each constraint enum item is not
+//! yet charged: CAND-R2-INF-DEC-03-R3-F1-R1-F1, open.)
 //! `validate()` (no materialisation) is unaffected: every image refused
 //! here still validates.
 //!

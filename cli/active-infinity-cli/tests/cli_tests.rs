@@ -820,12 +820,16 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
 /// re-check is false: the probe (checks-log runs 03/05/06) dropped the
 /// root at the `get` arm and the whole suite still passed. What pins the
 /// wiring is this test plus the debug-only seam it arms: with
-/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` set, `write_output` refuses
-/// any call that carries no forbidden root, so a `store get` that passes
-/// `None` -- or bypasses `store_get_output` with `None` -- fails this
-/// test at the success assertion instead of silently writing. The same
-/// `get` without the variable is the control: it must succeed too, which
-/// proves the seam changes nothing when it is not armed.
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` set to the store root,
+/// `write_output` refuses any call whose forbidden root is missing or
+/// does not resolve to that root, so a `store get` that passes `None` --
+/// or bypasses `store_get_output` with a wrong root -- fails this test
+/// at the success assertion instead of silently writing. The same `get`
+/// without the variable is the control: it must succeed too, which
+/// proves the seam changes nothing when it is not armed. (R1-L2: the
+/// seam used to pin only `Some(_)`, so this test armed it with `"1"` and
+/// a wrong root still passed; the variable now carries the expected root,
+/// and the armed negative control next door pins the mismatch refusal.)
 ///
 /// What this test does NOT pin, stated honestly: the re-check's refusal
 /// itself (that is the `store_get_output` unit test in `src/lib.rs`),
@@ -867,14 +871,105 @@ fn store_get_carries_the_store_root_into_write_output_when_the_seam_is_armed() {
     assert_eq!(fs::read(&restored).expect("restored"), bytes);
 
     // The pin: the same get with the seam armed succeeds only because
-    // the call site passes the root into `write_output`.
+    // the call site passes the root into `write_output` -- and the root
+    // it passes is the store the seam names (R1-L2: arming with `"1"`
+    // pinned only `Some(_)`, so a wrong root still passed).
     let _ = fs::remove_file(&restored);
     let armed = run_env(
         &get_args,
-        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", "1")],
+        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
     );
     assert!(armed.status.success(), "{}", stderr(&armed));
     assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L2: arming the seam with a root that is
+/// not the store refuses the `store get` -- the seam pins the root, not
+/// `Some(_)`. The production path always passes the true root, so the
+/// wrong root is injected through the seam itself: the variable names an
+/// unrelated directory (and, in the second arm, `"."` -- the crate root,
+/// the child process's working directory), the call site passes the real
+/// store root, the two do not resolve to the same directory, and
+/// `write_output` refuses before writing anything. The armed success
+/// next door (the same get with the variable set to the real store root)
+/// is the control: the seam refuses a mismatch, not every armed call.
+/// An empty variable is NOT a third arm: empty means unarmed by design
+/// (the pre-existing non-empty rule), so it would succeed; the empty
+/// forbidden-root case is pinned at unit level instead, in
+/// `forbidden_root_matches_expected_pins_the_store_root`.
+#[test]
+fn store_get_refuses_when_the_seam_expects_a_different_root() {
+    let dir = sandbox("store-get-output-wrong-expected-root");
+    let image_path = dir.join("image.ainf");
+    let bytes = image(87);
+    write(&image_path, &bytes);
+    let store = dir.join("Store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let restored = dir.join("restored.ainf");
+    let get_args: [&str; 7] = [
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ];
+    // Arm 1: the seam names an unrelated directory that is not the store.
+    let unrelated = dir.join("unrelated");
+    let refused = run_env(
+        &get_args,
+        &[(
+            "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+            unrelated.to_str().expect("unrelated path"),
+        )],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("does not match the expected store root"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        !restored.exists(),
+        "the refused write must not create the output file"
+    );
+    assert_eq!(
+        fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
+        bytes
+    );
+
+    // Arm 2: the seam names "." -- the crate root, the child process's
+    // working directory -- which is not the store either. This is the
+    // `Some(".")` case from the finding, seen from the seam's side.
+    let refused_dot = run_env(
+        &get_args,
+        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", ".")],
+    );
+    assert_eq!(refused_dot.status.code(), Some(1));
+    assert!(
+        stderr(&refused_dot).contains("does not match the expected store root"),
+        "{}",
+        stderr(&refused_dot)
+    );
+    assert!(
+        !restored.exists(),
+        "the refused write must not create the output file"
+    );
+    assert_eq!(
+        fs::read(store.join(format!("{hash}.ainf"))).expect("stored object"),
+        bytes
+    );
 }
 
 #[test]

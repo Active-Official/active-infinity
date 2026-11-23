@@ -1249,31 +1249,63 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// `write_output` directly with `None`, or this helper can stop passing
 /// the root, and no test fails (checks-log runs 03/05/06). The helper is
 /// the convention, not the enforcement; the enforcement is the debug-only
-/// seam in `write_output` (see `require_store_root`) plus the run()-level
+/// seam in `write_output` (see `expected_store_root`) plus the run()-level
 /// e2e test that arms it.
 fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     write_output(output, bytes, Some(root))
 }
 
-/// Whether the debug-only test seam for the `store get` root pin is
-/// armed (CAND-R2-INF-CLI03-R3-F1).
+/// The expected store root carried by the debug-only test seam for the
+/// `store get` root pin (CAND-R2-INF-CLI03-R3-F1-R1-L2).
 ///
 /// When `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is set to a non-empty
-/// value, `write_output` refuses a call that carries no forbidden root.
+/// value, it names the store root `write_output` must see: `write_output`
+/// refuses a call whose forbidden root is missing or resolves to a
+/// different directory (see `forbidden_root_matches_expected`). The
+/// previous seam pinned only `Some(_)` -- a call site passing `Some(".")`,
+/// `Some("")`, `Some("/nonexistent")`, or a stale root passed the guard
+/// while containment compared against the wrong root (registry row 1084;
+/// probe: checks-log legs P1/P2). Carrying the expected root in the seam
+/// closes that: the armed test must set the variable to the store it
+/// actually uses, and a wrong root refuses.
 /// The seam is consulted only in debug builds (`cfg!(debug_assertions)`
 /// at the call site in `write_output`): a release binary ignores the
 /// variable entirely, so shipped behaviour cannot change under it. Its
-/// only purpose is to let the run()-level e2e test prove that `store
+/// only purpose is to let the run()-level e2e tests prove that `store
 /// get`'s write path carries the root through the production path -- the
 /// helper unit test alone cannot, because a refactor can drop the root at
 /// the call site (or bypass `store_get_output`) and every existing test
-/// still passes (probe: checks-log runs 03/05/06). Other commands pass
-/// `None` legitimately (no store is in play there); the seam is armed
-/// only for the one `store get` invocation in the pin test, as an
-/// environment variable on that child process -- never process-wide, so
+/// still passes (probe: checks-log runs 03/05/06 of the 970 fix). Other
+/// commands pass `None` legitimately (no store is in play there); the seam
+/// is armed only for the `store get` invocations in the pin tests, as an
+/// environment variable on those child processes -- never process-wide, so
 /// it cannot leak into any other test.
-fn require_store_root() -> bool {
-    std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT").is_ok_and(|value| !value.is_empty())
+fn expected_store_root() -> Option<String> {
+    std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether `forbidden_root` is the root the debug-only seam expects
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L2). Both sides go through
+/// `resolve_output_path`, so spellings of the same directory (a trailing
+/// separator, a `.`/`..` step, a case-variant spelling on Windows) still
+/// match, while an unrelated root, a stale root, `"."` (the crate root
+/// under `cargo test`), `""` (also the working directory), and
+/// `/nonexistent` do not. A resolution failure on either side fails
+/// closed: the roots cannot be shown equal, so the call refuses. A
+/// separate pure function (no environment read) so the comparison is
+/// unit-testable without setting a process-wide variable: lib tests run
+/// in parallel in one process, and a test that set the seam variable
+/// would change what every concurrent `write_output` call sees.
+fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str) -> bool {
+    let Some(root) = forbidden_root else {
+        return false;
+    };
+    match (resolve_output_path(root), resolve_output_path(expected)) {
+        (Ok(actual), Ok(want)) => actual == want,
+        _ => false,
+    }
 }
 
 /// Write `bytes` to `--output`, or to stdout when no output is given.
@@ -1317,20 +1349,33 @@ fn write_output(
     bytes: &[u8],
     forbidden_root: Option<&str>,
 ) -> Result<(), String> {
-    // CAND-R2-INF-CLI03-R3-F1 (debug-only test seam): fail closed when
-    // the caller carries no forbidden root while the seam is armed. The
+    // CAND-R2-INF-CLI03-R3-F1-R1-L2 (debug-only test seam): fail closed
+    // when the caller carries no forbidden root, or a root that does not
+    // resolve to the expected store root, while the seam is armed. The
     // re-check below can only run when it knows the root; a `store get`
-    // that silently passes `None` re-opens the post-precheck destination
-    // swap the re-check exists to close, and no test caught it until this
-    // seam. Placed before the stdout branch on purpose: the pin is about
-    // the wiring (the root reaching `write_output`), not the destination.
-    if cfg!(debug_assertions) && forbidden_root.is_none() && require_store_root() {
-        return Err(concat!(
-            "internal error: store get reached write_output without the store root ",
-            "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
-            "re-check cannot run without the root",
-        )
-        .to_string());
+    // that silently passes `None` -- or a wrong root -- re-opens the
+    // post-precheck destination swap the re-check exists to close, and
+    // no test caught it until this seam. Placed before the stdout branch
+    // on purpose: the pin is about the wiring (the root reaching
+    // `write_output`), not the destination.
+    if cfg!(debug_assertions) {
+        if let Some(expected) = expected_store_root() {
+            if forbidden_root.is_none() {
+                return Err(concat!(
+                    "internal error: store get reached write_output without the store root ",
+                    "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
+                    "re-check cannot run without the root",
+                )
+                .to_string());
+            }
+            if !forbidden_root_matches_expected(forbidden_root, &expected) {
+                return Err(format!(
+                    "internal error: store get reached write_output with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
+                    forbidden_root.unwrap_or(""),
+                    expected
+                ));
+            }
+        }
     }
     let Some(path) = output else {
         // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
@@ -1923,5 +1968,54 @@ mod tests {
             !escaped.contains('\u{1b}'),
             "escaped form must hold no ESC: {escaped}"
         );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F1-R1-L2: the seam pins the store root, not
+    /// `Some(_)`. The comparison is a pure function (no environment
+    /// read) so it is unit-testable without setting a process-wide
+    /// variable -- lib tests run in parallel in one process, and a test
+    /// that set the seam variable would change what every concurrent
+    /// `write_output` call sees. The `write_output` wiring itself is
+    /// pinned by the run()-level e2e tests in tests/cli_tests.rs, which
+    /// arm the seam on the child process only.
+    #[test]
+    fn forbidden_root_matches_expected_pins_the_store_root() {
+        let dir = temp_dir("forbidden-root-matches-expected");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("expected root");
+        let expected = root.to_str().expect("root path");
+        // The root itself, and spellings of the same directory, match.
+        assert!(forbidden_root_matches_expected(Some(expected), expected));
+        let with_trailing_separator = format!("{expected}/");
+        assert!(forbidden_root_matches_expected(
+            Some(&with_trailing_separator),
+            expected
+        ));
+        let with_dot_dot = dir.path.join("store").join("..").join("store");
+        assert!(forbidden_root_matches_expected(
+            Some(with_dot_dot.to_str().expect("dot-dot path")),
+            expected
+        ));
+        // A missing root, and every wrong root from the finding, refuse.
+        assert!(!forbidden_root_matches_expected(None, expected));
+        assert!(!forbidden_root_matches_expected(Some(""), expected));
+        // `.` and `""` resolve against the working directory, which is
+        // the crate root under `cargo test` -- never the store under the
+        // temp dir.
+        assert!(!forbidden_root_matches_expected(Some("."), expected));
+        assert!(!forbidden_root_matches_expected(
+            Some("/nonexistent"),
+            expected
+        ));
+        let stale = dir.path.join("old-store");
+        assert!(!forbidden_root_matches_expected(
+            Some(stale.to_str().expect("stale path")),
+            expected
+        ));
+        let unrelated = dir.path.join("unrelated");
+        assert!(!forbidden_root_matches_expected(
+            Some(unrelated.to_str().expect("unrelated path")),
+            expected
+        ));
     }
 }

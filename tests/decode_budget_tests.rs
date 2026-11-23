@@ -731,6 +731,77 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     assert_eq!(decoded.extensions().len(), 65_536);
 }
 
+#[test]
+fn r2_dec03r3_f1r1_l5_accessors_refuse_extension_flood() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-L5 (LOW, review of the 1027 fix,
+    // finding F5, behavior note): the metadata-only accessors run the
+    // shared `check_decoded_budget` pre-pass, so they refuse a valid image
+    // with 65,536 empty extensions under a 1 MiB budget even though they
+    // never materialise the extension tuples. This is fail-closed by
+    // design, and the sibling test's "both paths agree" setup already
+    // treats it as intended -- but no test pinned the ACCESSOR side, and
+    // the accessor docs still said only "(cheap metadata read)" plus "the
+    // decoded-bytes budget is enforced here too", which a reader could
+    // take to mean only the materialised class is charged. The accessor
+    // docs now state the shared-pre-pass semantics; this test pins the
+    // intended refusal (and the boundary admit) for both accessors on the
+    // same fixture the sibling test uses: one Null root, 65,536 empty
+    // extensions, nothing else charged.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    for tag in 0..65_536u64 {
+        module.add_extension(tag, Vec::new());
+    }
+    let image = encode(&module).expect("encode extension flood module");
+    validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple size, not hard-coded
+    // (L4): size_of::<(u64, Vec<u8>)>() is 32 on 64-bit targets but 24 on
+    // 32-bit/wasm targets, so a hard-coded 2,097,152 would pin the wrong
+    // boundary there. On this 64-bit host the computed value is still
+    // exactly 2,097,152.
+    let tuple_bytes = 65_536u64 * std::mem::size_of::<(u64, Vec<u8>)>() as u64;
+    // The intended refusal: both accessors refuse under a 1 MiB budget,
+    // on the decoded-bytes limit, even though neither materialises an
+    // extension tuple.
+    let err = assert_refuses(
+        decode_annotations_with(&image, with_budget(1 << 20)),
+        "decode_annotations_with(1 MiB) must refuse 65,536 extension tuples it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    let err = assert_refuses(
+        decode_provenance_with(&image, with_budget(1 << 20)),
+        "decode_provenance_with(1 MiB) must refuse 65,536 extension tuples it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 extension tuples admits (the charge
+    // trips only when the total EXCEEDS the budget), one byte less
+    // refuses. The fixture charges nothing else: the accessors return an
+    // empty annotation list and no provenance.
+    let anns = decode_annotations_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
+    assert_eq!(anns.len(), 0);
+    let prov = decode_provenance_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
+    assert!(prov.is_none());
+    assert_limit(&assert_refuses(
+        decode_annotations_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
+    ));
+    assert_limit(&assert_refuses(
+        decode_provenance_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
+    ));
+}
+
 /// `tables` Table (or SchemaTable, when `schema`) nodes, each with the same
 /// `names` as field names, all pointing at one Null, under an Array root.
 fn table_field_flood_image(tables: u32, names: &[&str], schema: bool) -> Vec<u8> {

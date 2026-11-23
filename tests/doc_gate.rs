@@ -1980,3 +1980,38 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         "decode_budget_tests header must not revert to the unqualified every-byte claim"
     );
 }
+
+/// CAND-R2-INF-DEC-03-R3-F1-R1-L5: the metadata-only accessors run the
+/// shared decoded-bytes pre-pass, so they refuse on the TOTAL charge even
+/// for record classes they never materialise (review of the 1027 fix,
+/// finding F5). The L3 pin covers the charge enumeration; this pin covers
+/// the accessor-side wording the L5 fix adds: the shared-pre-pass sentence
+/// must appear in BOTH `decode_provenance_with` and
+/// `decode_annotations_with` docs (counted, not merely present, so editing
+/// one accessor's doc back to the bare "cheap metadata read" fails the
+/// gate), and the `check_decoded_budget` doc must state the same
+/// total-charge refusal. The phrases are pinned exactly and flattened so
+/// the pin is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+#[test]
+fn metadata_accessors_document_the_shared_prepass() {
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let accessor_sentence =
+        "the budget is enforced on the TOTAL decoded charge, not only on the record class this accessor materialises";
+    assert_eq!(
+        flat.matches(accessor_sentence).count(),
+        2,
+        "both metadata-only accessor docs must state the shared-pre-pass sentence"
+    );
+    assert!(
+        flat.contains(
+            "they refuse on the total charge even for record classes they never materialise"
+        ),
+        "check_decoded_budget must state the accessors refuse on the total charge"
+    );
+}

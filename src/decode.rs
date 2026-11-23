@@ -194,6 +194,11 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// runs. An image that passes has decoded output bounded by the ceiling
 /// plus the node arena (`max_nodes` entries); `validate()` and the
 /// zero-copy `view` path do not call this and are unaffected.
+///
+/// The metadata-only accessors (`decode_provenance_with` and
+/// `decode_annotations_with`) run this same pre-pass, so they refuse on
+/// the total charge even for record classes they never materialise
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-L5).
 fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     let budget = validated.limits_snapshot().max_decoded_bytes;
     let mut total: u64 = 0;
@@ -813,6 +818,15 @@ pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
 /// The decoded-bytes budget is enforced here too, before any cloning
 /// (R2-INF-DEC-03 rework 1).
+///
+/// Shared-pre-pass semantics (CAND-R2-INF-DEC-03-R3-F1-R1-L5): the budget
+/// is enforced on the TOTAL decoded charge, not only on the record class
+/// this accessor materialises. This accessor runs the shared
+/// `check_decoded_budget` pre-pass, so an image whose extension tuples (or
+/// any other class) push the total over the budget is refused here even
+/// though this accessor never materialises those records. This is
+/// fail-closed by design: the budget is defined on the total decoded form,
+/// and one shared pre-pass enforces it for every caller.
 pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.
@@ -845,6 +859,15 @@ pub fn decode_annotations(bytes: &[u8]) -> Result<Vec<Annotation>> {
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
 /// The decoded-bytes budget is enforced here too, before any cloning
 /// (R2-INF-DEC-03 rework 1).
+///
+/// Shared-pre-pass semantics (CAND-R2-INF-DEC-03-R3-F1-R1-L5): the budget
+/// is enforced on the TOTAL decoded charge, not only on the record class
+/// this accessor materialises. This accessor runs the shared
+/// `check_decoded_budget` pre-pass, so an image whose extension tuples (or
+/// any other class) push the total over the budget is refused here even
+/// though this accessor never materialises those records. This is
+/// fail-closed by design: the budget is defined on the total decoded form,
+/// and one shared pre-pass enforces it for every caller.
 pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Annotation>> {
     let validated = Validated::new(bytes, opts)?;
     // R2-INF-DEC-03 rework 1 (F1, HIGH): charge the decoded-bytes budget

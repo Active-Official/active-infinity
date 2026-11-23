@@ -49,6 +49,37 @@ def workflow(needs_block):
     return "\n".join(lines) + "\n"
 
 
+# CAND-R2-INF-CLI04-R3-F2-R1-A3: the fixed ci-contract shape, for the
+# item-7 tests. Only the permissions block and the checkout block vary.
+VALID_PERMISSIONS = ["    permissions:", "      contents: read"]
+VALID_CHECKOUT = [
+    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
+    "        with:",
+    "          persist-credentials: false",
+]
+
+
+def contract_workflow(permissions_lines, checkout_lines):
+    """Valid cli-gate workflow plus a ci-contract job.
+
+    permissions_lines / checkout_lines are lists of block lines, or
+    None to omit the block; only those two blocks vary.
+    """
+    lines = workflow("    needs:\n      - cli\n      - cli-windows").rstrip("\n").split("\n")
+    lines.append("  ci-contract:")
+    if permissions_lines is not None:
+        lines.extend(permissions_lines)
+    lines.append("    runs-on: ubuntu-latest")
+    lines.append("    steps:")
+    if checkout_lines is not None:
+        lines.extend(checkout_lines)
+    lines.extend([
+        "      - name: Check the CI job contract",
+        "        run: python3 scripts/check_ci_jobs.py",
+    ])
+    return "\n".join(lines) + "\n"
+
+
 class CheckCiJobsTest(unittest.TestCase):
     def check_text(self, text):
         with tempfile.TemporaryDirectory() as td:
@@ -161,6 +192,36 @@ class CheckCiJobsTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertNotIn("duplicate", out)
             self.assertIn("RESULT: violations=0", out)
+
+    def test_contract_job_least_privilege_passes(self):
+        # CAND-R2-INF-CLI04-R3-F2-R1-A3: the fixed ci-contract shape passes.
+        problems = self.check_text(contract_workflow(VALID_PERMISSIONS, VALID_CHECKOUT))
+        self.assertEqual(problems, [])
+
+    def test_contract_job_missing_permissions_fails(self):
+        problems = self.check_text(contract_workflow(None, VALID_CHECKOUT))
+        self.assertTrue(any("lacks `permissions: contents: read`" in p for p in problems), problems)
+
+    def test_contract_job_missing_persist_credentials_fails(self):
+        checkout = [
+            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
+        ]
+        problems = self.check_text(contract_workflow(VALID_PERMISSIONS, checkout))
+        self.assertTrue(any("lacks `persist-credentials: false`" in p for p in problems), problems)
+
+    def test_contract_job_contents_write_fails(self):
+        problems = self.check_text(contract_workflow(
+            ["    permissions:", "      contents: write"], VALID_CHECKOUT))
+        self.assertTrue(any("permissions lacks `contents: read`" in p for p in problems), problems)
+
+    def test_contract_job_persist_credentials_true_fails(self):
+        checkout = [
+            "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2",
+            "        with:",
+            "          persist-credentials: true",
+        ]
+        problems = self.check_text(contract_workflow(VALID_PERMISSIONS, checkout))
+        self.assertTrue(any("lacks `persist-credentials: false`" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

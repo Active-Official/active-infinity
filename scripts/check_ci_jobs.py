@@ -41,6 +41,14 @@ Contract, per `.github/workflows/ci.yml` file checked:
      `.github/workflows/*.yml` file, while the full contract above still
      runs only on ci.yml; with explicit arguments it scans exactly the
      files given.
+  7. The `ci-contract` job itself -- when the file defines it -- runs
+     least-privilege (CAND-R2-INF-CLI04-R3-F2-R1-A3): job-level
+     `permissions:` granting only `contents: read`, and its
+     `actions/checkout` step sets `persist-credentials: false`, so the
+     default token is never persisted into the checkout and the tree
+     script runs read-only. Files that do not define `ci-contract`
+     skip this item, so the other workflow files keep their existing
+     status.
 
 Parsing is stdlib-only regex over the raw text, like
 `scripts/check_action_pins.py` -- no PyYAML dependency, so the gate runs
@@ -68,6 +76,13 @@ FLOW_ITEM = re.compile(r"^[A-Za-z0-9_-]+$")
 ALWAYS = re.compile(r"^\s+if:\s*always\(\)")
 ENFORCE_JOIN = "join(needs.*.result"
 ENFORCE_COMPARE = re.compile(r"!=\s*[\"']success[\"']")
+CONTRACT_JOB = "ci-contract"
+CONTRACT_PERMISSIONS = re.compile(r"^    permissions:\s*(?:#.*)?$")
+CONTRACT_CONTENTS_READ = re.compile(r"^      contents:\s*read\s*(?:#.*)?$")
+CONTRACT_CHECKOUT = re.compile(r"^\s+-\s+uses:\s*actions/checkout@")
+CONTRACT_PERSIST_FALSE = re.compile(r"^\s+persist-credentials:\s*false\s*(?:#.*)?$")
+JOB_LEVEL_KEY = re.compile(r"^    \S")
+NEXT_STEP = re.compile(r"^      -\s")
 
 
 def parse_jobs(text):
@@ -113,6 +128,76 @@ def parse_flow_needs(inner):
     return names, None
 
 
+def contract_job_problems(path, jobs):
+    """Item 7: least-privilege shape of the `ci-contract` job.
+
+    Runs only when the file defines `ci-contract`; files without it
+    skip this item entirely (the other workflow files keep their
+    existing status). The permissions key is job-level (4 spaces, the
+    same shape as the `release` job in release.yml); `contents: read`
+    is its 6-space mapping entry. The checkout step is the
+    `actions/checkout` step in the same block; `persist-credentials:
+    false` is its 10-space `with:` entry. A wrong value fails the same
+    as a missing one: least-privilege is the contract, not just the
+    presence of a key. Comment and blank lines inside either mapping
+    are skipped, not treated as the end of the mapping.
+    """
+    if CONTRACT_JOB not in jobs:
+        return []
+    problems = []
+    block = jobs[CONTRACT_JOB]
+    perm_at = None
+    for i, line in enumerate(block):
+        if CONTRACT_PERMISSIONS.match(line):
+            perm_at = i
+            break
+    if perm_at is None:
+        problems.append(
+            f"{path}: `{CONTRACT_JOB}` lacks `permissions: contents: read` -- "
+            f"the tree script runs with the default token")
+    else:
+        ok = False
+        for follow in block[perm_at + 1:]:
+            stripped = follow.strip()
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            if JOB_LEVEL_KEY.match(follow):
+                break
+            if CONTRACT_CONTENTS_READ.match(follow):
+                ok = True
+                break
+        if not ok:
+            problems.append(
+                f"{path}: `{CONTRACT_JOB}` permissions lacks `contents: read` -- "
+                f"the tree script must run read-only")
+    co_at = None
+    for i, line in enumerate(block):
+        if CONTRACT_CHECKOUT.search(line):
+            co_at = i
+            break
+    if co_at is None:
+        problems.append(
+            f"{path}: `{CONTRACT_JOB}` has no actions/checkout step -- "
+            f"cannot verify `persist-credentials: false`")
+    else:
+        ok = False
+        for follow in block[co_at + 1:]:
+            stripped = follow.strip()
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            if NEXT_STEP.match(follow) or JOB_LEVEL_KEY.match(follow):
+                break
+            if CONTRACT_PERSIST_FALSE.match(follow):
+                ok = True
+                break
+        if not ok:
+            problems.append(
+                f"{path}: `{CONTRACT_JOB}` checkout lacks "
+                f"`persist-credentials: false` -- the default token would "
+                f"be persisted into the checkout")
+    return problems
+
+
 def check(path):
     """Return a list of violation strings (empty when the contract holds)."""
     problems = []
@@ -121,6 +206,7 @@ def check(path):
     except (OSError, UnicodeDecodeError) as exc:
         return [f"{path}: cannot read ci.yml ({exc})"]
     jobs = parse_jobs(text)
+    problems.extend(contract_job_problems(path, jobs))
     if AGGREGATE not in jobs:
         problems.append(
             f"{path}: aggregate job `{AGGREGATE}` is missing -- "

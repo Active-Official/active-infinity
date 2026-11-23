@@ -815,9 +815,17 @@ jobs:
     # later edit. See the script's docstring for the full contract.
     # Branch protection itself is external and is not verifiable from
     # the tree; its confirmation is PENDING (Bud to confirm).
+    # A3 (CAND-R2-INF-CLI04-R3-F2-R1-A3): least-privilege token. The
+    # job only reads the tree and runs a tree script, so it gets
+    # contents: read and no persisted credentials -- the default token
+    # is never written into the checkout.
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Check the CI job contract
         run: python3 scripts/check_ci_jobs.py
   conformance-manifest:

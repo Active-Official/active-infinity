@@ -570,6 +570,15 @@ fn authenticity_layers_are_documented_and_linked() {
     let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
     assert!(store.contains("integrity only"));
     assert!(store.contains("authenticity path"));
+    // CAND-R2-INF-CLI03-R3-F4-R1-L3: the store rustdoc must not repeat the
+    // stale claim the 973 fix removed from the spec. A failed get has one
+    // message; only contains, len, and the success bit remain existence
+    // signals. Pin the exact stale phrase, nothing broader: a wider pin
+    // would reject accurate prose, the failure mode the L8 lexical pins showed.
+    assert!(
+        !store.contains("A failed lookup is also an existence oracle"),
+        "the store docs must not call a failed lookup an existence oracle"
+    );
 }
 
 /// A proof and a signature are separate files with separate jobs; the layout

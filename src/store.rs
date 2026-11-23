@@ -9,9 +9,10 @@
 //! The store directory is trusted to hold objects, not to authenticate its
 //! readers: it is created `0700` and objects are written `0600` on Unix, but a
 //! local user who can already see the directory can read every image, secrets
-//! included. A failed lookup is also an existence oracle, so a service in front
-//! of a store must map every `infinity/store` failure to one response instead of
-//! forwarding [`std::fmt::Display`].
+//! included. A failed get has one message; contains, len, and the success bit
+//! remain existence signals. A service in front of a store must map every
+//! `infinity/store` failure to one response instead of forwarding
+//! [`std::fmt::Display`].
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};

@@ -1378,7 +1378,7 @@ fn write_output(
     if let Some(expected) = expected_store_root() {
         if forbidden_root.is_none() {
             return Err(concat!(
-                "internal error: store get reached write_output without the store root ",
+                "internal error: write_output reached without the store root ",
                 "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
                 "re-check cannot run without the root",
             )
@@ -1386,7 +1386,7 @@ fn write_output(
         }
         if !forbidden_root_matches_expected(forbidden_root, &expected) {
             return Err(format!(
-                "internal error: store get reached write_output with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
+                "internal error: write_output reached with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
                 forbidden_root.unwrap_or(""),
                 expected
             ));

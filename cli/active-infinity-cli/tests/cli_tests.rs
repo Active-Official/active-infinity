@@ -11,7 +11,20 @@ use active_infinity::interop::from_active_source;
 use active_infinity::{decode, encode};
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_active-infinity-cli"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_active-infinity-cli"));
+    // CAND-R2-INF-CLI03-R3-F1-R1-L4: the test environment is hermetic.
+    // `Command` inherits the parent environment, so a developer or CI
+    // shell with `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` set would arm
+    // the seam for every child: every `write_output(..., None)` command
+    // (encode, proof issue, dict train, dict apply) would fail with the
+    // seam error, and the "unarmed control" in the armed-success test
+    // would not be unarmed. Strip the variable here, so every child
+    // starts unarmed; `run_env` still arms a child by setting the
+    // variable after this removal (`Command::env` wins over the earlier
+    // `env_remove` -- pinned by
+    // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`).
+    command.env_remove("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT");
+    command
 }
 
 /// A scratch directory under `%TEMP%` that deletes itself when the test
@@ -123,6 +136,32 @@ fn run_env(args: &[&str], vars: &[(&str, &str)]) -> Output {
         command.env(key, value);
     }
     command.output().expect("spawn cli")
+}
+
+/// Restores `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in the test
+/// process when dropped (CAND-R2-INF-CLI03-R3-F1-R1-L4): the hermeticity
+/// test sets the variable process-wide, and the previous value -- if
+/// any -- must come back, so a developer shell that already had it set
+/// (the scenario under test) is not disturbed for the rest of the run.
+struct ParentSeamVar(Option<String>);
+
+impl ParentSeamVar {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT").ok();
+        std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
+        Self(previous)
+    }
+}
+
+impl Drop for ParentSeamVar {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => {
+                std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
+            }
+            None => std::env::remove_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
+        }
+    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -1059,6 +1098,115 @@ fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
     // The control: the same get with the seam armed with the real store
     // root succeeds, which proves the seam refuses a mismatch, not
     // every armed call.
+    let armed = run_env(
+        &get_args,
+        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
+    );
+    assert!(armed.status.success(), "{}", stderr(&armed));
+    assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4: the test environment is hermetic.
+///
+/// `cli()` strips `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` from every
+/// child it spawns, so a developer or CI shell that has the variable set
+/// cannot break unarmed commands: with the variable set in the parent
+/// (test) process's environment, an unarmed `encode` -- which reaches
+/// `write_output` with no forbidden root -- still succeeds. The armed
+/// child is the other half of the control: the same `encode` armed
+/// through `run_env` still refuses, which proves the strip does not
+/// prevent arming (`run_env` sets the variable after `cli()` removes
+/// it, and `Command::env` wins over the earlier `env_remove`). The
+/// store-get arm is the positive control from finding 1: the same `get`
+/// armed with the real store root succeeds even though the parent shell
+/// names an unrelated directory, so arming overrides both the inherited
+/// value and the strip on the production path. Without the strip this
+/// test fails at the first assertion: the unarmed `encode` is refused
+/// with the seam error (probe: checks-log legs P1a/P1b).
+///
+/// The variable is set process-wide for the duration of this test, so
+/// it is restored by a guard on drop (its previous value, if any --
+/// including the case where the developer shell already had it set, which
+/// is the scenario under test). That is safe while other tests run in
+/// parallel in the same process: every child in this suite is spawned
+/// through `cli()`, which strips the variable, and no test in this file
+/// calls `write_output` in-process (the seam lives in the CLI binary,
+/// not in the linked `active_infinity` library).
+#[test]
+fn unarmed_commands_succeed_when_the_parent_shell_arms_the_seam() {
+    let dir = sandbox("parent-shell-seam");
+    let source = dir.join("app.active");
+    write(
+        &source,
+        b"[app]\nname = \"service\"\nhost = \"node.internal\"\nport = 8000\nratio = 5%\n",
+    );
+    let unrelated = dir.join("unrelated");
+    let _restore = ParentSeamVar::set(unrelated.to_str().expect("unrelated path"));
+
+    // Arm 1: the unarmed `encode` (to stdout, so `write_output` is
+    // reached with no forbidden root) succeeds even though the parent
+    // shell has the seam armed. Without the strip in `cli()` this fails
+    // at this assertion with the seam error.
+    let encoded = run(&["encode", source.to_str().expect("source path")]);
+    assert!(encoded.status.success(), "{}", stderr(&encoded));
+    assert!(
+        !stdout(&encoded).is_empty(),
+        "encode must write the image to stdout"
+    );
+
+    // Arm 2: the same `encode` armed through `run_env` still refuses --
+    // the strip does not prevent arming. The refusal must name the
+    // seam, not `store get`: this is an encode, and the error is generic
+    // since L4.
+    let refused = run_env(
+        &["encode", source.to_str().expect("source path")],
+        &[(
+            "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+            unrelated.to_str().expect("unrelated path"),
+        )],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("without the store root"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(
+        !stderr(&refused).contains("store get"),
+        "the seam error must not blame store get for an encode: {}",
+        stderr(&refused)
+    );
+
+    // Arm 3 (the positive control from finding 1): a `store get` armed
+    // with the real store root succeeds even though the parent shell
+    // names an unrelated directory -- arming overrides both the
+    // inherited value and the strip. `store put` needs no arming: it
+    // never reaches `write_output`, so it runs unarmed here.
+    let image_path = dir.join("image.ainf");
+    let bytes = image(89);
+    write(&image_path, &bytes);
+    let store = dir.join("Store");
+    let store_arg = store.to_str().expect("store path");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert!(put.status.success(), "{}", stderr(&put));
+    let hash = stdout(&put).trim().to_string();
+
+    let restored = dir.join("restored.ainf");
+    let get_args: [&str; 7] = [
+        "store",
+        "get",
+        &hash,
+        "--root",
+        store_arg,
+        "--output",
+        restored.to_str().expect("restored path"),
+    ];
     let armed = run_env(
         &get_args,
         &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],

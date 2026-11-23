@@ -1425,6 +1425,17 @@ fn store_spec_documents_the_windows_writable_root_gap() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L5: the negative gate below was vacuous on a
+/// CRLF checkout. The needle contains a literal `\n`, so on CRLF text the
+/// reverted two-line fragment (`rwx` / `/// passes it)`) never matched and
+/// the gate passed without checking. Normalize CRLF to LF first -- exactly
+/// that, no broader rewrite -- so the check reads the same text on every
+/// checkout.
+fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
+    let normalized = lib.replace("\r\n", "\n");
+    !normalized.contains("`rwx`\n/// passes it)")
+}
+
 /// CAND-R2-INF-CLI03-R3-F3: the re-check's "closes the window on Unix"
 /// claim was false, and the spec carried it. The mode-bit test cannot see
 /// non-POSIX ACLs (macOS, NFSv4/SMB) or a writable destination parent, so
@@ -1490,10 +1501,41 @@ fn store_spec_and_cli_comment_state_the_non_posix_acl_residual() {
         "cli comment must not keep the false 'closes the window on Unix' claim"
     );
     assert!(
-        !lib.contains("`rwx`\n/// passes it)"),
+        cli_comment_has_no_inverted_posix_acl_example(&lib),
         "cli comment must not keep the inverted POSIX-ACL example"
     );
 }
+/// CAND-R2-INF-CLI03-R3-F3-R1-L5: the negative gate above was vacuous on
+/// a CRLF checkout -- the needle's `\n` never matched `\r\n` text, so a
+/// reverted comment passed the gate on Windows. This test feeds a CRLF
+/// variant of the reverted two-line fragment through the gate and asserts
+/// refusal. The CRLF input is built in memory (LF literal with `\n`
+/// replaced by `\r\n`); no source file is touched.
+#[test]
+fn inverted_posix_acl_example_is_refused_on_crlf_text() {
+    let reverted_lf =
+        "/// POSIX ACL granting another user `rwx`\n/// passes it) -- the rework-2 comment had this backwards";
+    let reverted_crlf = reverted_lf.replace('\n', "\r\n");
+    assert!(
+        !cli_comment_has_no_inverted_posix_acl_example(&reverted_crlf),
+        "negative gate must refuse the reverted POSIX-ACL example even when the text is CRLF"
+    );
+    assert!(
+        !cli_comment_has_no_inverted_posix_acl_example(reverted_lf),
+        "negative gate must refuse the reverted POSIX-ACL example in LF text"
+    );
+    let corrected_lf = "/// POSIX ACL granting another user `rwx` is refused on Linux, not passed\n/// (the grant forces the mask to `rwx`, `stat` shows `0775`)";
+    assert!(
+        cli_comment_has_no_inverted_posix_acl_example(corrected_lf),
+        "negative gate must accept the corrected POSIX-ACL wording in LF text"
+    );
+    let corrected_crlf = corrected_lf.replace('\n', "\r\n");
+    assert!(
+        cli_comment_has_no_inverted_posix_acl_example(&corrected_crlf),
+        "negative gate must accept the corrected POSIX-ACL wording in CRLF text"
+    );
+}
+
 /// CAND-R2-INF-CLI03-R3-F4: the store spec still claimed the INF-L09
 /// oracle was not closed -- `get` reports "object not found" and "object
 /// does not match its key" distinctly -- while the code collapses every

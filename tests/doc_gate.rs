@@ -1671,18 +1671,24 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
 /// fix-level control FC1a caught it). The claim is matched on its shape,
 /// per clause (clauses are whitespace-normalized and line breaks are not
 /// boundaries -- see `spec_clauses`). Two arms:
-/// - "closes" + a platform needle ("unix", "macos", "darwin") anywhere
-///   in the clause, with NO scope word required (the historical claim
-///   had no "window" word; the old SCOPE list -- "the window", "every",
-///   "all", "each" -- is gone, which also removes the substring false
-///   positives it caused, e.g. "everyone" containing "every"). That
-///   covers "closes the window on Unix" (with or without "That"),
-///   "closes on every Unix", "closes the window on every Unix",
-///   "closes on Unix", "Closes the Unix window", and "The re-check
-///   closes the window on macOS", in any capitalisation (the spec is
-///   lowercased first). The corrected wording ("what closes the
-///   post-creation swap on Linux is the root's mode-bit refusal") has
-///   no "unix" / "macos" / "darwin" and matches nothing.
+/// - "closes" + a closure platform ("unix", "macos", "darwin"), with NO
+///   scope word required (the historical claim had no "window" word; the
+///   old SCOPE list -- "the window", "every", "all", "each" -- is gone,
+///   which also removes the substring false positives it caused, e.g.
+///   "everyone" containing "every"). The platform must be the one
+///   "closes" is predicated of: the first whole-word platform name after
+///   the first "closes" in the clause decides
+///   (`closes_on_closure_platform` below -- platforms unix, macos,
+///   darwin, linux, windows). That covers "closes the window on Unix"
+///   (with or without "That"), "closes on every Unix", "closes the
+///   window on every Unix", "closes on Unix", "Closes the Unix window",
+///   and "The re-check closes the window on macOS", in any capitalisation
+///   (the spec is lowercased first). The corrected wording ("what closes
+///   the post-creation swap on Linux is the root's mode-bit refusal") has
+///   "linux" first after "closes" and matches nothing -- and neither does
+///   accurate prose that names Unix only in a contrast ("The re-check
+///   closes on Linux, but on Unix a chmod +a "everyone allow write" grant
+///   leaves 0755 and is still accepted").
 /// - "closed" / "closing" + "on unix" / "on macos" / "on darwin" later
 ///   in the same clause, in that order. The bare "closed" + platform
 ///   co-occurrence is deliberately NOT used: the shipped spec's own
@@ -1696,15 +1702,33 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
 ///
 /// Known limits, by design: a claim that hides the object behind a
 /// pronoun ("the re-check closes it") or splits the re-check and the
-/// "closes" across two clauses is not caught; the positive pin on the
-/// root's mode-bit refusal -- and the verbatim pin on the corrected
-/// sentence in `assert_store_spec_acl_residual` -- is the backstop.
+/// "closes" across two clauses is not caught; neither is a claim that
+/// fronts the platform ("On Unix the re-check closes the window") or
+/// names Linux first after "closes" ("The re-check closes on Linux and
+/// on Unix") -- see `closes_on_closure_platform`. The verbatim pin on the
+/// corrected sentence in `assert_store_spec_acl_residual` is the backstop
+/// for a rewrite of that sentence, and the positive pin on the root's
+/// mode-bit refusal is a backstop only against a rewrite that drops the
+/// mechanism attribution. Neither is a backstop against an ADDED false
+/// claim, which keeps both pins intact (row 1279, F3) -- the negative pin
+/// above is the only guard for added claims.
+fn closes_on_closure_platform(clause: &str) -> bool {
+    const CLOSURE_PLATFORM: [&str; 3] = ["unix", "macos", "darwin"];
+    const OTHER_PLATFORM: [&str; 2] = ["linux", "windows"];
+    let Some(rest) = clause.split("closes").nth(1) else {
+        return false;
+    };
+    rest.split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_alphanumeric()))
+        .find(|word| CLOSURE_PLATFORM.contains(word) || OTHER_PLATFORM.contains(word))
+        .is_some_and(|word| CLOSURE_PLATFORM.contains(&word))
+}
+
 fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
-    const PLATFORM: [&str; 3] = ["unix", "macos", "darwin"];
     const PLATFORM_ON: [&str; 3] = ["on unix", "on macos", "on darwin"];
     let lower = spec.to_lowercase();
     spec_clauses(&lower).iter().any(|clause| {
-        (clause.contains("closes") && PLATFORM.iter().any(|platform| clause.contains(platform)))
+        (clause.contains("closes") && closes_on_closure_platform(clause))
             || ["closed", "closing"].iter().any(|verb| {
                 clause
                     .split(*verb)
@@ -1734,7 +1758,10 @@ fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
 /// Known limits, by design: a claim that hides the object behind a
 /// pronoun ("the re-check closes it") or splits the re-check and the
 /// "closes" across two clauses is not caught; the positive pin on the
-/// root's mode-bit refusal is the backstop for both.
+/// root's mode-bit refusal is a backstop only against a rewrite that
+/// drops the mechanism attribution, not against an ADDED false claim
+/// (row 1279, F3) -- the negative pin above is the only guard for
+/// added claims.
 fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
     let lower = spec.to_lowercase();
     spec_clauses(&lower).iter().any(|clause| {
@@ -1765,9 +1792,14 @@ fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
 /// arm also matches `acl` and `security descriptor`, not only `dacl`,
 /// and the cue list gains the six capability-denial cues the review
 /// names -- `prohibits`, `out of reach`, `requires`, `means`, `reason`,
-/// `why` -- alongside the 11 blocking words. All 11 are retained: the
-/// denial refusal is F3's scope, not this row's, so no blocking word was
-/// removed. The "acl" needle is a substring: it also matches "oracle"
+/// `why` -- alongside the blocking words. Ten of the 11 are retained:
+/// `because` is removed by row 1279 (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3)
+/// -- it existed only to catch denials and is redundant with the
+/// impossibility verbs, and it refused the truthful denial ("the DACL
+/// read is skipped, not because of forbid(unsafe_code)"), which now
+/// passes while every paraphrase is still caught via the other cues
+/// (see the probe's negative control). The "acl" needle is a substring:
+/// it also matches "oracle"
 /// (`docs/spec/store.md:90-91`, the F4 message/timing oracle). No shipped
 /// clause trips on that -- the oracle clauses carry no ban in the same
 /// clause and no ban in the next clause -- but a future oracle clause
@@ -1799,12 +1831,22 @@ fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
 /// reverse would refuse the probe's passing cross-reference; a split with
 /// a clause in between is not caught; and a claim that hides the object
 /// behind a pronoun ("it is impossible because of forbid(unsafe_code)")
-/// is not caught. The positive pins on "policy choice" and "not because
-/// it is technically impossible" are the backstop for a rewrite of the
-/// paragraph.)
+/// is not caught. (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: the positive pins
+/// on "policy choice" and "not because it is technically impossible" are
+/// a backstop ONLY against a rewrite that drops the accurate sentences --
+/// they are presence pins, so they do nothing against an ADDED false claim
+/// (every F1/F2 bypass keeps them intact). The negative pin above is the
+/// only guard for added claims; its known limits are documented residuals.
+/// The truthful denial no longer trips the pin: "because" left the cue
+/// list, so "(the DACL read is skipped, not because of
+/// forbid(unsafe_code))" passes, while every paraphrase is still caught
+/// via the other cues. A one-clause accurate restatement that ties the ban
+/// to the read with "prevents" and no dependency-relocation tail is still
+/// refused -- the cue matcher cannot distinguish it from the false claim;
+/// see the fix record, Sec. 11.)
 fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
     const OBJECT: [&str; 3] = ["dacl", "acl", "security descriptor"];
-    const CUE: [&str; 17] = [
+    const CUE: [&str; 16] = [
         "prevents",
         "blocks",
         "makes",
@@ -1815,7 +1857,6 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
         "can't",
         "unable",
         "impossible",
-        "because",
         "prohibits",
         "out of reach",
         "requires",
@@ -1859,6 +1900,13 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// clause that already carries "because" and "impossible", so it cannot
 /// isolate a paraphrase's own cue -- and the loop covers the six
 /// paraphrases, the original wording, and the two-clause split.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: the probe also carries four
+/// negative controls -- accurate prose the old pins refused, appended
+/// at the end of the spec: the ACL-example sentence with "closes on
+/// Linux", "the Windows ..." (the old "the window" substring), "installs
+/// are unaffected" (the old "all" substring), and the truthful denial.
+/// The first and fourth failed pre-fix; the second and third passed
+/// pre-fix already and are pinned against a future regression.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1983,6 +2031,36 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         assert!(
             message.contains("must not present the unsafe ban as a technical block"),
             "gate must fail at the unsafe-ban pin on '{wording}', got: {message}"
+        );
+    }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: accurate prose the old pins
+    // refused -- each must PASS the gate. Every sentence is APPENDED at
+    // the end of the spec, so every other pin stays intact and the only
+    // assertion that can fail is the intended one passing. Pre-fix, the
+    // first and fourth failed: the ACL-example sentence at the closure
+    // pin ("closes" + "unix" in one clause, the SCOPE substrings being
+    // long gone) and the truthful denial at the unsafe-ban pin (the
+    // "because" cue). The second and third passed pre-fix already --
+    // the SCOPE list that refused them ("everyone" containing "every",
+    // "installs" containing "all") was removed by row 1277 -- and are
+    // pinned here so no future pin reintroduces them.
+    for wording in [
+        "The re-check closes on Linux, but on Unix a chmod +a \"everyone allow write\" grant leaves 0755 and is still accepted",
+        "On Unix the Windows ACL model is invisible too",
+        "On Unix installs are unaffected",
+        "(the DACL read is skipped, not because of forbid(unsafe_code))",
+    ] {
+        let mutated = format!("{spec}\n{wording}\n");
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' accurate wording must change the spec"
+        );
+        let message = gate_failure_message(&mutated);
+        assert!(
+            message.is_none(),
+            "gate must pass on the accurate wording '{wording}', but failed with: {}",
+            message.unwrap_or_default()
         );
     }
 

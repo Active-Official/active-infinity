@@ -50,8 +50,10 @@ pub struct Store {
     /// to read or write above its own ceiling.
     limits: Limits,
     /// Device/inode captured when the store was opened (Unix only; see
-    /// [`root_identity`]). Every write re-checks it: a root swapped for a
-    /// symlink or another directory after validation must not receive objects.
+    /// [`root_identity`]). Every write re-checks it: once before the scratch
+    /// file is created, once after it is created and before any byte is
+    /// written, and once before the commit -- a root swapped for a symlink
+    /// or another directory after validation must not receive objects.
     /// On non-Unix the root pin ([`Store::pin`]) does the same job.
     root_id: Option<(u64, u64)>,
     /// Blake3 digest of the root pin token (non-Unix only). Windows has no
@@ -437,14 +439,30 @@ impl Store {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(Error::Store("invalid object name"))?;
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeScratch);
         let (mut file, temp) = self.scratch_file(name)?;
+        // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the root was checked once,
+        // before the scratch file was created. A root swapped in between
+        // -- an attacker with write access to the parent -- would receive
+        // the bytes, so re-check it now, before any byte is written. On
+        // failure drop the handle, remove the temp, and refuse the write.
+        // The temp holds no bytes yet, so nothing is lost if its path no
+        // longer resolves (a rename moved its directory away).
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::AfterScratch);
+        if let Err(error) = self.ensure_root() {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
         if written.is_err() {
+            drop(file);
             let _ = fs::remove_file(&temp);
             return Err(Error::Store("cannot write object"));
         }
-        self.commit(&temp, dest, bytes, limit)
+        self.commit(file, &temp, dest, bytes, limit)
     }
 
     /// Create a new scratch file under the store root.
@@ -471,13 +489,36 @@ impl Store {
     /// Give the scratch file its final name without clobbering an existing
     /// object.
     ///
+    /// The scratch file arrives still open: the pre-commit re-check runs
+    /// first (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6), and the handle is
+    /// dropped before the link/rename below.
+    ///
     /// A hard link is the atomic no-replace primitive that both Unix and
     /// Windows provide. Filesystems without hard links fall back to a rename
     /// guarded by an existence check (`commit_fallback`): the scratch file
     /// already holds the complete, synced bytes, so one atomic rename
     /// publishes it and a reader never observes a partial object at the
     /// final name.
-    fn commit(&self, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+        // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
+        // synced, but the root may have been swapped since the
+        // post-scratch re-check. Re-check it before publishing: on
+        // failure truncate the scratch file through its still-open
+        // handle (its path may no longer resolve -- a rename moved its
+        // directory away), drop the handle, remove the temp, and refuse
+        // the commit. The window between this check and the link itself
+        // remains (see docs/spec/store.md): the check and the publish
+        // are two calls, not one atomic step. The handle is dropped
+        // before the link/rename below, exactly as before.
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeCommit);
+        if let Err(error) = self.ensure_root() {
+            let _ = file.set_len(0);
+            drop(file);
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        drop(file);
         match fs::hard_link(temp, dest) {
             Ok(()) => {
                 let _ = fs::remove_file(temp);
@@ -927,6 +968,59 @@ fn store_read_fault(_error: Error) -> Error {
     Error::Store("object is absent or unreadable")
 }
 
+/// Test-only hook points in the write path
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6).
+///
+/// The hook is `#[cfg(test)]`: it is compiled out of every shipped build
+/// and exists only in the unit-test binary, so it cannot affect production
+/// behaviour. The deterministic swap tests arm it to swap the store root
+/// at one point of a write and prove the re-checks refuse the write
+/// before any byte lands in the swapped directory (see
+/// `store_bytes_root_swap_tests` below).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreTestHookPoint {
+    /// After the first `ensure_root`, before the scratch file is created.
+    BeforeScratch,
+    /// After the scratch file is created, before the second `ensure_root`.
+    AfterScratch,
+    /// At the top of `commit`, before the pre-commit `ensure_root`.
+    BeforeCommit,
+}
+
+/// A test hook: called with the hook point when armed. Factored into
+/// a `type` alias so the static below stays a simple type (clippy
+/// `type_complexity`).
+#[cfg(test)]
+type StoreTestHook = Box<dyn Fn(StoreTestHookPoint) + Send + Sync>;
+
+/// The armed test hook, if any. One hook only: the hook tests hold
+/// the serial lock below for their whole arming, so two of them never
+/// arm it at once, and every hook test clears it before its write
+/// returns (a hook left armed by a panicking test is overwritten by
+/// the next hook test before its write runs).
+#[cfg(test)]
+static STORE_TEST_HOOK: std::sync::Mutex<Option<StoreTestHook>> = std::sync::Mutex::new(None);
+
+/// Serialises the hook tests: the hook is process-global, so two hook
+/// tests must never arm it at once. Each hook test holds this lock for
+/// its whole body.
+#[cfg(test)]
+static STORE_TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run the armed test hook at `point`, if one is armed. A poisoned lock
+/// (a hook closure that panicked) is recovered: the panic already failed
+/// the test that armed it, and the hook must not wedge later tests.
+#[cfg(test)]
+fn invoke_store_test_hook(point: StoreTestHookPoint) {
+    let guard = STORE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hook) = guard.as_ref() {
+        hook(point);
+    }
+}
+
 #[cfg(test)]
 mod commit_fallback_tests {
     use super::*;
@@ -1089,5 +1183,241 @@ mod validate_root_metadata_tests {
             format!("{error}").contains("store root is a symbolic link"),
             "{error}"
         );
+    }
+}
+
+#[cfg(test)]
+mod store_bytes_root_swap_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A store at `directory/store`, owning the tempdir the swap tests
+    /// use. The paths are derived from the tempdir, so the fixture
+    /// owns the only handle on it: `attacker` is the directory swapped
+    /// into place, `moved` is where the real root is renamed aside to.
+    struct SwapFixture {
+        directory: tempfile::TempDir,
+        store: Store,
+    }
+
+    impl SwapFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let attacker = directory.path().join("attacker");
+            fs::create_dir(&attacker).expect("attacker dir");
+            let root = directory.path().join("store");
+            let store = Store::open(&root).expect("store");
+            Self { directory, store }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.directory.path().join("store")
+        }
+
+        fn moved(&self) -> PathBuf {
+            self.directory.path().join("moved")
+        }
+
+        fn attacker(&self) -> PathBuf {
+            self.directory.path().join("attacker")
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.root().join(format!("{}.ainf", hex32(&[0x11; 32])))
+        }
+
+        /// The byte-bearing scratch files under `dir`, if any: a write
+        /// refused by a re-check must leave none behind. A zero-byte
+        /// scratch name may remain (its directory was renamed away, so
+        /// the path-based removal cannot reach it) -- what matters is
+        /// that it holds no bytes.
+        fn byte_bearing_scratch(dir: &Path) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    if !is_scratch_name(name) {
+                        return None;
+                    }
+                    let path = entry.path();
+                    let len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    if len > 0 {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+
+        /// The object files under `dir`, if any: a refused write must
+        /// publish none.
+        fn objects(dir: &Path) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    if is_object_name(std::ffi::OsStr::new(name)) {
+                        Some(entry.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Rename the real root aside and move the attacker directory into
+    /// its place. Runs only where no file is open inside the root: at
+    /// BeforeScratch on every platform, and at AfterScratch /
+    /// BeforeCommit on Unix only. On Windows a rename fails while the
+    /// scratch file is open (probe: scratch/cli03l7f6/rename-probe.rs,
+    /// os error 5), so those two points break the root pin on Windows
+    /// instead (see `break_root_pin`).
+    fn swap_root(root: &Path, moved: &Path, attacker: &Path) {
+        fs::rename(root, moved).expect("move the root aside");
+        fs::rename(attacker, root).expect("move the attacker dir into place");
+    }
+
+    /// Break the Windows root pin: the pin file is the only identity
+    /// Windows checks, so removing it makes `ensure_root` refuse the
+    /// root exactly as a swapped directory would (`read_pin` returns
+    /// `None`, not the pinned digest). The directory itself is never
+    /// moved, so this arm works while the scratch file is open.
+    #[cfg(windows)]
+    fn break_root_pin(root: &Path) {
+        fs::remove_file(pin_path(root)).expect("remove the pin file");
+    }
+
+    /// Arm the hook at `point` with the swap for that point, run one
+    /// `store_bytes` write, and return the error, the number of times
+    /// the BeforeCommit hook fired, and the fixture for the assertions.
+    /// The serial lock is held for the whole arming: the hook is
+    /// process-global, so two hook tests must never arm it at once.
+    /// The commit-firings count is the arming that proves the write did
+    /// (or did not) reach commit: the BeforeCommit hook fires only
+    /// after a successful write, so a swap refused by the post-scratch
+    /// re-check must show zero firings.
+    fn run_swapped_write(point: StoreTestHookPoint) -> (Error, usize, SwapFixture) {
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = SwapFixture::new();
+        let commit_firings = Arc::new(AtomicUsize::new(0));
+        let root = fixture.root();
+        let moved = fixture.moved();
+        let attacker = fixture.attacker();
+        let firings = Arc::clone(&commit_firings);
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeCommit {
+                firings.fetch_add(1, Ordering::SeqCst);
+            }
+            if fired == point {
+                match point {
+                    StoreTestHookPoint::BeforeScratch => {
+                        swap_root(&root, &moved, &attacker);
+                    }
+                    StoreTestHookPoint::AfterScratch | StoreTestHookPoint::BeforeCommit => {
+                        #[cfg(unix)]
+                        swap_root(&root, &moved, &attacker);
+                        #[cfg(windows)]
+                        break_root_pin(&root);
+                    }
+                }
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let error = fixture
+            .store
+            .store_bytes(&fixture.dest(), b"swap-test object bytes", 1024)
+            .expect_err("a swapped root must be refused");
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        (error, commit_firings.load(Ordering::SeqCst), fixture)
+    }
+
+    /// A refused write: the error is `infinity/store` naming the root
+    /// change, the write reached commit exactly `want_firings` times,
+    /// and no object or byte-bearing scratch file lands in either
+    /// directory.
+    fn assert_refused(
+        error: &Error,
+        commit_firings: usize,
+        want_firings: usize,
+        fixture: &SwapFixture,
+    ) {
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root changed since it was opened"),
+            "{error}"
+        );
+        assert_eq!(
+            commit_firings, want_firings,
+            "the write must reach commit exactly {want_firings} time(s)"
+        );
+        assert!(
+            SwapFixture::objects(&fixture.root()).is_empty(),
+            "no object may be published into the swapped-in directory"
+        );
+        assert!(
+            SwapFixture::objects(&fixture.moved()).is_empty(),
+            "no object may be published into the moved-aside root"
+        );
+        assert!(
+            SwapFixture::byte_bearing_scratch(&fixture.root()).is_empty(),
+            "no byte-bearing scratch file may remain in the swapped-in directory"
+        );
+        assert!(
+            SwapFixture::byte_bearing_scratch(&fixture.moved()).is_empty(),
+            "no byte-bearing scratch file may remain in the moved-aside root"
+        );
+    }
+
+    #[test]
+    fn a_swap_between_the_first_check_and_the_scratch_create_is_refused_before_any_write() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::BeforeScratch);
+        // The swap lands before the scratch file is created, so the
+        // temp is created in the attacker directory -- and the
+        // post-scratch re-check must refuse the write before any byte
+        // is written, so commit is never reached (zero firings).
+        assert_refused(&error, commit_firings, 0, &fixture);
+    }
+
+    #[test]
+    fn a_swap_after_the_scratch_create_is_refused_before_any_write() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::AfterScratch);
+        // The temp is created in the real root and the swap lands
+        // before any byte is written, so the post-scratch re-check
+        // must refuse the write before the write, and commit is never
+        // reached (zero firings). The temp itself holds no bytes yet.
+        assert_refused(&error, commit_firings, 0, &fixture);
+    }
+
+    #[test]
+    fn a_swap_before_commit_is_refused_and_leaves_no_byte_bearing_scratch() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::BeforeCommit);
+        // The bytes were written and synced before the swap, so the
+        // write reached commit (one firing) -- and the pre-commit
+        // re-check must refuse to publish them. The scratch file is
+        // truncated through its still-open handle, so no byte-bearing
+        // scratch file remains in either directory.
+        assert_refused(&error, commit_firings, 1, &fixture);
     }
 }

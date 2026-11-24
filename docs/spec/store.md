@@ -23,6 +23,14 @@ Store::len() / Store::try_len()
   on Windows alike; a race is resolved by comparing bytes, so identical content
   is a no-op and different content is an error. Filesystems without hard links
   fall back to a rename guarded by an existence check.
+  Every write re-checks the root after the scratch file is created and before
+  any byte is written, and again before the commit: a root swapped in either
+  window is refused and the write fails with `infinity/store`
+  (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6). A refused write leaves no
+  byte-bearing scratch file behind.
+  The window between the last re-check and the link itself stays a documented residual:
+  a swap landing exactly there can still publish the object into the swapped
+  directory, so the check and the publish are two calls, not one atomic step.
 - `get` reads under this handle's ceiling (`Limits::max_total_bytes`, 1 GiB
   by default) *before* allocating, proves the canonical form (not just
   structural validity), and checks the result against the requested key. A

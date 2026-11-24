@@ -1591,6 +1591,14 @@ fn assert_store_spec_acl_residual(spec: &str) {
         spec.contains("The create-path broadening stays a documented residual"),
         "store spec must state that the create-path ACL broadening stays a documented residual"
     );
+    assert!(
+        spec.contains("Every write re-checks the root after the scratch file is created"),
+        "store spec must state that every write re-checks the root after the scratch file is created (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6)"
+    );
+    assert!(
+        spec.contains("The window between the last re-check and the link itself stays a documented residual"),
+        "store spec must state that the window between the last re-check and the link stays a documented residual (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6)"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
@@ -1846,6 +1854,28 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     assert!(
         message.contains("must state that the 0700 creation mode is the mode bits only"),
         "gate must fail at the create-path pin on the reworded sentence, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the store re-check sentence,
+    // reworded -- must fail the gate at the new re-check pin. The rest
+    // of the spec stays intact, so the only assertion that can fail is
+    // the intended one.
+    let mutated = spec.replacen(
+        "Every write re-checks the root after the scratch file is created",
+        "Every write checks the root once at the start",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the re-check rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the re-check sentence is reworded");
+    assert!(
+        message.contains(
+            "must state that every write re-checks the root after the scratch file is created"
+        ),
+        "gate must fail at the re-check pin on the reworded sentence, got: {message}"
     );
 
     // An accurate cross-reference to the crate attribute -- must pass.

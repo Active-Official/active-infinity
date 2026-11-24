@@ -66,6 +66,15 @@ Store::len() / Store::try_len()
 - On Unix the store directory is created `0700` and objects are written `0600`.
   Secrets inside an image are in the clear at rest: anyone who can read the
   directory can read them. A shared store is a shared secret domain.
+  The `0700` is the mode bits only: a root `Store::open` creates under a
+  parent carrying an inheritable non-POSIX ACL (macOS, NFSv4/SMB) inherits
+  that ACL, so the created root can be writable -- and its objects readable
+  -- by another user while the mode bits still read `0700`. The
+  post-creation re-validation runs the same mode-bit check, which is blind
+  to ACLs, so such a root is accepted.
+  The create-path broadening stays a documented residual
+  (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5), the same residual as for an
+  existing ACL-broadened root above.
 - No secret payload is logged; errors carry `infinity/store` only.
 - `get` reports every failure with the one message
   "object is absent or unreadable", whether the name is absent, the bytes

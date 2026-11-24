@@ -122,6 +122,11 @@ impl Store {
                 // cannot be established is refused: an empty `root_id`
                 // leaves `ensure_root` unable to detect a later directory
                 // swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
+                // The re-validation is the mode-bit check only: it cannot
+                // see an inheritable non-POSIX ACL copied from the parent
+                // onto the created root (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5),
+                // so an ACL-broadened created root is accepted; the spec
+                // states the residual (docs/spec/store.md).
                 let meta = fs::symlink_metadata(&root)
                     .map_err(|_| Error::Store("cannot inspect store directory"))?;
                 validate_root_metadata(&meta)?

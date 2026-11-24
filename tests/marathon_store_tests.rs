@@ -404,6 +404,42 @@ fn ace_grants_directory_write(entries: &str) -> bool {
     entries.contains("add_file")
 }
 
+/// Whether a `getfacl` listing shows an effective group-write grant (Linux).
+///
+/// The tripwire is the access `group::` entry, capped by the `mask::`
+/// entry when one is printed: an entry grants only what the mask
+/// allows, so effective group write needs `w` in both. The mask line
+/// is often ABSENT -- the kernel drops it when it equals the group
+/// entry -- so an absent mask means no cap, not no grant: `group::rwx`
+/// with no mask line is an effective grant, `group::---` with no mask
+/// line is none. A `group::rwx #effective:---` line is the same fact
+/// rendered per-entry; the mask line beside it says the same thing,
+/// so the parser reads the entry and the mask and ignores the comment.
+/// `default:` lines are the inherited default ACL, not the access
+/// ACL, and are never read here. Named group entries (`group:<name>:`)
+/// are not read either: the fixture grants only the owning group.
+/// Pure function, so the discrimination is unit-testable on every
+/// platform (`posix_default_acl_tripwire_reads_the_group_entry_not_the_mask`
+/// below); the Linux control below calls it on live `getfacl` output.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5.)
+fn posix_acl_effective_group_write(entries: &str) -> bool {
+    let mut group: Option<&str> = None;
+    let mut mask: Option<&str> = None;
+    for line in entries.lines() {
+        // Strip a "#effective:..." comment, if any: the entry text
+        // before it is what the mask caps.
+        let bare = line.split(" #").next().unwrap_or(line);
+        if let Some(perms) = bare.strip_prefix("group::") {
+            group = Some(perms.trim());
+        } else if let Some(perms) = bare.strip_prefix("mask::") {
+            mask = Some(perms.trim());
+        }
+    }
+    let group = group.unwrap_or("---");
+    let mask = mask.unwrap_or("rwx");
+    group.contains('w') && mask.contains('w')
+}
+
 /// Prove the ACE on `path` grants effective directory-write access to
 /// a second identity (macOS only): `sudo -u nobody touch path/probe`
 /// must succeed, i.e. a user who is not the owner can create a file in
@@ -502,6 +538,47 @@ fn acl_entries_of_dir_macos(path: &Path) -> String {
     assert!(
         output.status.success(),
         "ls -led failed for {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Set a POSIX default ACL on `path` granting the owning group write
+/// (Linux only), via `setfacl`: the ACL is inherited by every directory
+/// and file created under `path`. Panics when `setfacl` cannot run or
+/// the grant fails: a test that cannot broaden the parent must fail
+/// closed, not pass vacuously.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5.)
+#[cfg(target_os = "linux")]
+fn grant_group_write_default_acl_linux(path: &Path) {
+    let output = std::process::Command::new("setfacl")
+        .arg("-d")
+        .arg("-m")
+        .arg("g::rwx")
+        .arg(path)
+        .output()
+        .expect("spawn setfacl");
+    assert!(
+        output.status.success(),
+        "setfacl default grant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The ACL entries on `path`, via `getfacl` (Linux only). Panics when
+/// `getfacl` cannot run or the query fails: a test that cannot inspect
+/// the ACL must fail closed, not pass vacuously.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5.)
+#[cfg(target_os = "linux")]
+fn acl_entries_linux(path: &Path) -> String {
+    let output = std::process::Command::new("getfacl")
+        .arg(path)
+        .output()
+        .expect("spawn getfacl");
+    assert!(
+        output.status.success(),
+        "getfacl failed for {}: {}",
         path.display(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -735,6 +812,54 @@ fn directory_write_tripwire_rejects_the_inert_write_ace() {
     );
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5: the POSIX default-ACL tripwire
+/// (`posix_acl_effective_group_write`) must read the access `group::`
+/// entry capped by the `mask::` entry -- not the mask alone, and not
+/// the entry alone. The renderings are the ones `getfacl` prints: the
+/// 0700-child and 0777-child listings below are verbatim from the
+/// Docker rust:1.99 probe (P-posix-probe3), the masked listings are
+/// the man-page shape (a named entry forces a mask line). Pure
+/// function, so this runs on every platform -- including this Windows
+/// lab, where the Linux control itself cannot run.
+#[test]
+fn posix_default_acl_tripwire_reads_the_group_entry_not_the_mask() {
+    let child_0700 = "# file: tmp/aclprobe-f5/parent/child\n# owner: root\n# group: root\nuser::rwx\ngroup::---\nother::---\ndefault:user::rwx\ndefault:group::rwx\ndefault:other::r-x\n";
+    assert!(
+        !posix_acl_effective_group_write(child_0700),
+        "the 0700 child (group::---, no mask) must not count as broadened"
+    );
+    let child_0777 = "# file: tmp/aclprobe-f5/parent/child2\n# owner: root\n# group: root\nuser::rwx\ngroup::rwx\nother::r-x\ndefault:user::rwx\ndefault:group::rwx\ndefault:other::r-x\n";
+    assert!(
+        posix_acl_effective_group_write(child_0777),
+        "the 0777 child (group::rwx, no mask) must count as broadened"
+    );
+    let masked = "user::rwx\ngroup::rwx\nmask::---\nother::---\n";
+    assert!(
+        !posix_acl_effective_group_write(masked),
+        "a mask::--- must cap a group::rwx entry"
+    );
+    let masked_read = "user::rwx\ngroup::rwx\nmask::r-x\nother::---\n";
+    assert!(
+        !posix_acl_effective_group_write(masked_read),
+        "a mask::r-x must cap a group::rwx entry"
+    );
+    let masked_write = "user::rwx\ngroup::rwx\nmask::rwx\nother::---\n";
+    assert!(
+        posix_acl_effective_group_write(masked_write),
+        "a mask::rwx must not cap a group::rwx entry"
+    );
+    let effective_comment = "user::rwx\ngroup::rwx #effective:---\nmask::---\nother::---\n";
+    assert!(
+        !posix_acl_effective_group_write(effective_comment),
+        "the #effective comment must not fool the tripwire when the mask caps the entry"
+    );
+    let no_acl = "user::rwx\ngroup::---\nother::---\n";
+    assert!(
+        !posix_acl_effective_group_write(no_acl),
+        "a listing with no ACL entries at all must not count as broadened"
+    );
+}
+
 #[test]
 fn a_group_or_world_writable_root_is_refused() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -886,6 +1011,51 @@ fn a_created_root_under_a_directory_inherit_parent_is_accepted_with_the_inherite
     assert_eq!(
         mode, 0o700,
         "an inherited macOS ACE leaves the mode bits at 0700"
+    );
+    let image = encode(&module()).expect("encode");
+    let hash = store.put(&image).expect("put");
+    assert_eq!(store.get(&hash).expect("get"), image);
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5 (Linux control): a POSIX
+/// default ACL on the parent does NOT broaden a `0700` child. The
+/// requested mode is what keeps the child unbroadened: the default
+/// ACL's entries are ANDed with the requested mode, so a `0700`
+/// request leaves `group::---` while the inherited
+/// `default:group::rwx` is still present on the child -- the child
+/// really is under the default ACL, and the control is not vacuous.
+/// `Store::open` creates the root under such a parent, the mode bits
+/// are still `0700`, and the store opens and round-trips. (If a
+/// default ACL ever did broaden the child, the created root's mode
+/// bits would carry the group write and the create-branch
+/// re-validation would refuse the open, so the test would fail at the
+/// open, not at the tripwire.) Linux only: it needs `setfacl`/
+/// `getfacl` (Docker rust:1.99 here; the gates-linux CI job on every
+/// push). If either tool is absent the test fails closed with a
+/// message saying so, instead of passing vacuously.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_posix_default_acl_does_not_broaden_a_created_0700_root() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let parent = directory.path().join("shared");
+    fs::create_dir(&parent).expect("create parent");
+    grant_group_write_default_acl_linux(&parent);
+    let root = parent.join("store");
+    let store = Store::open(&root).expect("a store under a default-ACL parent opens");
+    let entries = acl_entries_linux(&root);
+    assert!(
+        entries.contains("default:group::rwx"),
+        "the parent default ACL did not reach the created root; the control is vacuous: {entries}"
+    );
+    assert!(
+        !posix_acl_effective_group_write(&entries),
+        "a POSIX default ACL broadened the created 0700 root: {entries}"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "a POSIX default ACL leaves the created root at 0700"
     );
     let image = encode(&module()).expect("encode");
     let hash = store.put(&image).expect("put");

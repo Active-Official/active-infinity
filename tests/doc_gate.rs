@@ -1515,6 +1515,11 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// vacuously; the probe below reintroduces the sentence verbatim, and
 /// the positive pin is the backstop for a full revert to the pre-L7
 /// wording, which drops "blind to ACLs" with it.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5: the create-path half -- the
+/// spec's `0700` sentence was mode-bit only, with no sentence saying
+/// an inheritable non-POSIX ACL can broaden a root `Store::open`
+/// creates. The gate now requires the create-path residual wording
+/// below, so dropping that sentence fails the gate.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1577,6 +1582,14 @@ fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("blind to ACLs"),
         "store spec must state that the mode-bit test is blind to ACLs on macOS"
+    );
+    assert!(
+        spec.contains("The `0700` is the mode bits only"),
+        "store spec must state that the 0700 creation mode is the mode bits only"
+    );
+    assert!(
+        spec.contains("The create-path broadening stays a documented residual"),
+        "store spec must state that the create-path ACL broadening stays a documented residual"
     );
 }
 
@@ -1813,6 +1826,26 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     assert!(
         message.contains("must state that the mode-bit test is blind to ACLs"),
         "gate must fail at the blind-to-ACLs pin on the dropped wording, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5: the create-path sentence,
+    // reworded -- must fail the gate at the new create-path pin. The
+    // rest of the spec stays intact, so the only assertion that can
+    // fail is the intended one.
+    let mutated = spec.replacen(
+        "The `0700` is the mode bits only",
+        "The `0700` is the whole story",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the create-path rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the create-path sentence is reworded");
+    assert!(
+        message.contains("must state that the 0700 creation mode is the mode bits only"),
+        "gate must fail at the create-path pin on the reworded sentence, got: {message}"
     );
 
     // An accurate cross-reference to the crate attribute -- must pass.

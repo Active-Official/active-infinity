@@ -877,6 +877,49 @@ fn extension_entry_reads_back_the_last_entry_and_refuses_count_as_an_offset_faul
     );
 }
 
+/// `check_extensions()` validates a multi-extension image and refuses
+/// unsorted tags: the per-entry read used unchecked `start as usize +
+/// index as usize * EXT_DIR_SIZE` arithmetic with `offset + 8` /
+/// `offset + 12` reads instead of routing through `extension_entry()`
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1).
+#[test]
+fn check_extensions_validates_a_multi_extension_image_and_refuses_unsorted_tags() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    // `check_extensions` is private, so it is exercised through
+    // `Validated::new`, which runs it on every extension-bearing image.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Extensions);
+    assert_eq!(span.count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    // Corrupt the second entry's tag (7 -> 2) so the tags are no longer
+    // sorted: only `check_extensions` reads the tag, and it must refuse
+    // the image before the hash check runs.
+    let mut unsorted = bytes.clone();
+    unsorted[span.offset as usize + 16] = 2;
+    let error = active_infinity::Validated::new(&unsorted, active_infinity::DecodeOpts::default())
+        .expect_err("unsorted extension tags are refused");
+    assert_eq!(error.code(), "infinity/extension", "{error:?}");
+    assert!(
+        format!("{error}").contains("extension tags not sorted"),
+        "the fault names the tag-order check: {error}"
+    );
+    assert!(
+        format!("{error}").contains("extension 2"),
+        "the fault carries the offending tag: {error}"
+    );
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

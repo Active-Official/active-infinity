@@ -2647,10 +2647,16 @@ impl<'a> Validated<'a> {
         let mut previous_tag: Option<u64> = None;
         let mut previous_end = dir_end;
         for index in 0..count {
-            let offset = start as usize + index as usize * EXT_DIR_SIZE;
-            let tag = read_u64(self.buf, offset)?;
-            let payload_offset = read_u32(self.buf, offset + 8)? as u64;
-            let payload_len = read_u32(self.buf, offset + 12)? as u64;
+            // Read through `extension_entry()`: its checked arithmetic and
+            // section-end bound replace this loop's unchecked `start +
+            // index * 16` offset and `offset + 8` / `offset + 12` reads
+            // (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1). The
+            // whole-directory `dir_end` check above still bounds the
+            // directory as a whole; this routing is the per-entry
+            // defence in depth.
+            let (tag, payload_offset, payload_len) = self.extension_entry(index)?;
+            let payload_offset = payload_offset as u64;
+            let payload_len = payload_len as u64;
             if let Some(previous) = previous_tag {
                 if previous >= tag {
                     return Err(Error::Extension {

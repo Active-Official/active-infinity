@@ -25,7 +25,7 @@
 //! test pins that deliberately, so a future change to the ceiling layer
 //! shows up as a test failure instead of a silent semantic drift.
 
-use active_infinity::{AnnotationKind, Error, InfinityModule, Inode};
+use active_infinity::{AnnotationKind, Error, InfinityModule, Inode, NodeId};
 
 /// `edges` Constraint annotations over `edges + 1` Null nodes: node `i`
 /// carries `Constraint { expr: node i + 1 }`.
@@ -284,4 +284,120 @@ fn dec02_opt_c_zero_max_depth_rejected_before_acyclicity_check() {
         .validate_structure(u64::MAX, 128)
         .expect_err("a self-referential annotation must still be refused at max_depth 128");
     assert_cycle(&error, 0);
+}
+
+/// Longest path over the public edge list, in nodes, computed from
+/// `edges_including_annotations()` itself: a Kahn longest-path pass over
+/// the (dependency -> dependent) edges. This is an independent oracle
+/// over the public graph, not the sweep implementation -- it is what
+/// the sweep must agree with, in the reverse direction, for every
+/// refusal to be identical.
+fn longest_public_path_len(edges: &[(NodeId, NodeId)], count: usize) -> usize {
+    let mut outgoing: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut incoming = vec![0u32; count];
+    for (from, to) in edges {
+        outgoing[from.0 as usize].push(to.0);
+        incoming[to.0 as usize] = incoming[to.0 as usize].saturating_add(1);
+    }
+    let mut depth = vec![1usize; count];
+    let mut queue: std::collections::VecDeque<u32> = incoming
+        .iter()
+        .enumerate()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(node, _)| node as u32)
+        .collect();
+    let mut processed = 0usize;
+    while let Some(node) = queue.pop_front() {
+        processed += 1;
+        let next = depth[node as usize] + 1;
+        for target in &outgoing[node as usize] {
+            if next > depth[*target as usize] {
+                depth[*target as usize] = next;
+            }
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_sub(1);
+            if *slot == 0 {
+                queue.push_back(*target);
+            }
+        }
+    }
+    assert_eq!(
+        processed, count,
+        "the public graph must be acyclic for a longest path to exist"
+    );
+    depth.into_iter().max().unwrap_or(0)
+}
+
+/// Reverse Shape A (review of the 1054 fix, finding F5(b)): a content
+/// chain of `depth` nodes whose deepest node -- the root -- is the
+/// expression of a `Constraint` on an off-path node. The public edge
+/// `(root, off_path)` extends the longest public path by one, so the
+/// longest path over `edges_including_annotations()` is `depth + 1`.
+/// Returns the module, the chain root, and the off-path subject.
+fn reverse_shape_a_module(depth: usize) -> (InfinityModule, NodeId, NodeId) {
+    let mut module = InfinityModule::new();
+    let mut chain: Vec<NodeId> = Vec::with_capacity(depth);
+    chain.push(module.push(Inode::Null));
+    for _ in 1..depth {
+        let child = *chain.last().unwrap();
+        chain.push(module.push(Inode::Array {
+            elements: vec![child],
+        }));
+    }
+    let root = *chain.last().unwrap();
+    module.set_root(Some(root));
+    let off_path = module.push(Inode::Null);
+    module.annotate(
+        off_path,
+        AnnotationKind::Constraint {
+            source: "reverse-shape-a".to_string(),
+            expr: root,
+        },
+    );
+    (module, root, off_path)
+}
+
+#[test]
+fn dec02_opt_c_r1_l3_reverse_shape_a_mixed_graph_refuses_at_max_depth_plus_one() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L3 (row 1145; review of the 1054 fix,
+    // finding F3, missing test -- this also covers F5(b), reverse
+    // Shape A): a mixed content-plus-annotation graph whose longest
+    // path over `edges_including_annotations()` is exactly
+    // `max_depth + 1` must be refused at `max_depth` and admitted at
+    // `max_depth + 1`. The sweeps traverse the reverse graph
+    // (dependent -> dependency, subject -> expression), so the longest
+    // path they see is the same path read backwards; if a sweep ever
+    // dropped the annotation edge, or counted the mixed path short,
+    // the `max_depth` refusal below would go missing.
+    //
+    // The shape: a 4096-node content chain (leaf to root) plus an
+    // off-path node whose Constraint expression is the chain root.
+    // Public edges run dependency -> dependent, so the longest public
+    // path is leaf -> ... -> root -> off-path: 4097 nodes.
+    let (module, root, off_path) = reverse_shape_a_module(4096);
+    let edges = module.edges_including_annotations();
+    assert!(
+        edges.contains(&(root, off_path)),
+        "the public edge list must contain the (root, off-path) annotation edge"
+    );
+    assert_eq!(
+        longest_public_path_len(&edges, module.node_count()),
+        4097,
+        "the longest path over edges_including_annotations() must be max_depth + 1"
+    );
+    let error = module
+        .validate_structure(u64::MAX, 4096)
+        .expect_err("a 4097-long mixed graph must be refused at max_depth 4096");
+    assert_depth(&error, 4096);
+    module
+        .validate_structure(u64::MAX, 4097)
+        .expect("the same graph must pass at max_depth 4097");
+    // The sweep itself, not only the `validate_structure` wrapper.
+    let error = module
+        .check_depth(4096)
+        .expect_err("check_depth must refuse a 4097-long mixed graph at 4096");
+    assert_depth(&error, 4096);
+    module
+        .check_depth(4097)
+        .expect("check_depth must admit the same graph at 4097");
 }

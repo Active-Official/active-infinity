@@ -2455,3 +2455,44 @@ fn working_bytes_formula_states_size_of_charges() {
         );
     }
 }
+
+/// CAND-R2-INF-DEC02-OPT-C-R1-L3 (row 1145; review of the 1054 fix,
+/// finding F3): the sweep docs in `src/ir.rs` used to state the wrong
+/// edge orientation -- "one `(expr, subject)` edge" -- while the sweeps
+/// traverse subject -> expression, the reverse of the public dependency
+/// edge. The reworded sentence must appear in all three sweep docs
+/// (`validate_structure`, `check_acyclic`, `check_depth`); the old
+/// wording must appear in none of them; and the one surviving
+/// `(expr, subject)` sentence -- the `edges_including_annotations`
+/// doc, which states the TRUE public edge -- must stay exactly once,
+/// so a future reword cannot silently "fix" the correct doc too.
+/// Phrases are pinned exactly, not paraphrased, and flattened so the
+/// pin is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+#[test]
+fn sweep_docs_state_subject_to_expression_orientation() {
+    let reworded =
+        "subject -> expression (the reverse of the public dependency edge; longest path is unchanged)";
+    let stale = "one `(expr, subject)` edge per Constraint annotation";
+    let public = "one edge `(expr, subject)` per Constraint annotation";
+    let source = fs::read_to_string(repo_path("src/ir.rs")).expect("src/ir.rs exists");
+    let flat = source
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat.matches(reworded).count(),
+        3,
+        "src/ir.rs must state the reversed-orientation sentence in all three sweep docs"
+    );
+    assert!(
+        !flat.contains(stale),
+        "src/ir.rs must not state the old (expr, subject) sweep wording anywhere"
+    );
+    assert_eq!(
+        flat.matches(public).count(),
+        1,
+        "src/ir.rs must keep the correct (expr, subject) sentence in the edges_including_annotations doc exactly once"
+    );
+}

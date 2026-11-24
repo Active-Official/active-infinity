@@ -1970,8 +1970,9 @@ impl InfinityModule {
     /// rejects, so the two can never disagree about what `0` means.
     ///
     /// Acyclicity and depth run over the COMBINED graph -- node children
-    /// plus one `(expr, subject)` edge per Constraint annotation, exactly
-    /// as `validate::Validated` checks the wire image
+    /// plus one subject -> expression (the reverse of the public
+    /// dependency edge; longest path is unchanged) edge per Constraint
+    /// annotation, exactly as `validate::Validated` checks the wire image
     /// (CAND-R2-INF-DEC02-OPT-C): a hand-built module with an annotation
     /// cycle is refused with `Error::Cycle`, and an annotation chain
     /// counts against `max_depth` exactly as a content chain does. The
@@ -2336,7 +2337,8 @@ impl InfinityModule {
     /// Cycle detection over the derived dependency graph (Kahn sweep).
     ///
     /// The graph is the COMBINED graph: node children plus one
-    /// `(expr, subject)` edge per Constraint annotation
+    /// subject -> expression (the reverse of the public dependency
+    /// edge; longest path is unchanged) edge per Constraint annotation
     /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
     /// a cycle through an annotation expression is a cycle here, even
     /// though `edges()` does not contain the edge.
@@ -2403,7 +2405,8 @@ impl InfinityModule {
     /// Depth check over the derived dependency graph (topological sweep).
     ///
     /// The graph is the COMBINED graph: node children plus one
-    /// `(expr, subject)` edge per Constraint annotation
+    /// subject -> expression (the reverse of the public dependency
+    /// edge; longest path is unchanged) edge per Constraint annotation
     /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
     /// a node's depth is its depth in the combined graph, so a long
     /// annotation chain counts against `max_depth` exactly as a long

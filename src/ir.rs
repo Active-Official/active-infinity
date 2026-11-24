@@ -2343,12 +2343,30 @@ impl InfinityModule {
     /// a cycle through an annotation expression is a cycle here, even
     /// though `edges()` does not contain the edge.
     ///
+    /// `count` must be the arena length (`self.nodes.len()`); any
+    /// other value is rejected with `Error::InvalidArgument` at
+    /// entry (CAND-R2-INF-DEC02-OPT-C-R1-L4): a count past the arena
+    /// length used to panic when the Kahn queue peeled a phantom
+    /// node id instead of failing closed.
+    ///
     /// One child-list derivation per node, so a wide table stays linear; the
     /// sweep is iterative by construction, because a hostile 4M-node chain must
     /// not overflow the thread stack (`active-core` treats cycles as fatal, so
     /// this is a hard invariant, not a hint).
     pub fn check_acyclic(&self, count: u32) -> Result<(), super::Error> {
         use super::Error;
+        // CAND-R2-INF-DEC02-OPT-C-R1-L4 (LOW): `count` sizes the
+        // `incoming` array and seeds the Kahn queue, so a count past
+        // the arena length used to panic at `self.nodes[node]`
+        // ("index out of bounds: the len is 1 but the index is 1"
+        // for a one-node module with count 2) instead of failing
+        // closed. Reject any mismatch at entry; every in-tree caller
+        // passes the exact arena length (`validate_structure`
+        // derives it), and the parameter stays so the public
+        // signature does not break.
+        if count as usize != self.nodes.len() {
+            return Err(Error::InvalidArgument("count must equal the node count"));
+        }
         let (offsets, targets) = self.annotation_expr_csr(count)?;
         let mut incoming = vec![0u32; count as usize];
         for node in &self.nodes {

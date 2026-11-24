@@ -401,3 +401,45 @@ fn dec02_opt_c_r1_l3_reverse_shape_a_mixed_graph_refuses_at_max_depth_plus_one()
         .check_depth(4097)
         .expect("check_depth must admit the same graph at 4097");
 }
+
+#[test]
+fn dec02_opt_c_r1_l4_check_acyclic_rejects_wrong_count() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L4 (row 1146; review of the 1054 fix,
+    // finding F4): `check_acyclic(count)` sized its `incoming` array
+    // from `count` and seeded the Kahn queue from it, so a count past
+    // the arena length panicked at `self.nodes[node]` ("index out of
+    // bounds: len is 1 but index is 1" for a one-node module with
+    // count 2) instead of failing closed. The entry guard rejects any
+    // count that is not the arena length with `Error::InvalidArgument`.
+    let mut module = InfinityModule::new();
+    let node = module.push(Inode::Null);
+    module.set_root(Some(node));
+    // Over-count: the row's probe. Must return Err, never panic.
+    let error = module
+        .check_acyclic(2)
+        .expect_err("check_acyclic(2) on a one-node module must return Err, not panic");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "count must equal the node count")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+    // Under-count: count 0 used to return Ok for a one-node module
+    // (empty queue, processed == count == 0), a silent wrong answer
+    // the same guard closes.
+    let error = module
+        .check_acyclic(0)
+        .expect_err("check_acyclic(0) on a one-node module must return Err");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    // Boundary: the exact count still succeeds on an acyclic module,
+    // so the guard does not over-reject -- pinned both literally and
+    // via the arena length, so the pin tracks the module.
+    module
+        .check_acyclic(1)
+        .expect("check_acyclic(1) on a one-node acyclic module must succeed");
+    let count = module.node_count();
+    module
+        .check_acyclic(count as u32)
+        .expect("check_acyclic(node_count) must succeed");
+}

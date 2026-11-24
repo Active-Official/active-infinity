@@ -25,7 +25,7 @@
 //! test pins that deliberately, so a future change to the ceiling layer
 //! shows up as a test failure instead of a silent semantic drift.
 
-use active_infinity::{AnnotationKind, Error, InfinityModule, Inode, NodeId};
+use active_infinity::{AnnotationKind, Error, InfinityModule, Inode, Limits, NodeId};
 
 /// `edges` Constraint annotations over `edges + 1` Null nodes: node `i`
 /// carries `Constraint { expr: node i + 1 }`.
@@ -442,4 +442,305 @@ fn dec02_opt_c_r1_l4_check_acyclic_rejects_wrong_count() {
     module
         .check_acyclic(count as u32)
         .expect("check_acyclic(node_count) must succeed");
+}
+
+/// Mixed content+annotation cycle (CAND-R2-INF-DEC02-OPT-C-R1-L5, row
+/// 1147, finding F5(a)): node A has a content edge to B and B carries a
+/// Constraint annotation whose expression is A. B is id 0, A is id 1.
+fn mixed_cycle_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let b = module.push(Inode::Null);
+    let a = module.push(Inode::Array { elements: vec![b] });
+    module.set_root(Some(a));
+    module.annotate(
+        b,
+        AnnotationKind::Constraint {
+            source: "mixed-cycle".to_string(),
+            expr: a,
+        },
+    );
+    module
+}
+
+/// An annotation chain of `edges` edges with every link annotated TWICE
+/// with the identical Constraint: the duplicate-annotation shape for
+/// finding F5(d), at chain scale.
+fn duplicated_chain_module(edges: usize) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut ids = Vec::with_capacity(edges + 1);
+    for _ in 0..=edges {
+        ids.push(module.push(Inode::Null));
+    }
+    for i in 0..edges {
+        for _ in 0..2 {
+            module.annotate(
+                ids[i],
+                AnnotationKind::Constraint {
+                    source: "dup-chain".to_string(),
+                    expr: ids[i + 1],
+                },
+            );
+        }
+    }
+    module.set_root(Some(ids[0]));
+    module
+}
+
+#[test]
+fn dec02_opt_c_r1_l5_mixed_content_annotation_cycle_refused() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
+    // finding F5(a)): a cycle that is a cycle ONLY in the combined graph
+    // -- A content->B, B annotation->A. Either edge class on its own is
+    // acyclic, so if a sweep ever dropped the content edges (or the
+    // annotation edges) the Kahn peel would order both nodes and this
+    // module would pass. The refusal pins both edge classes in the sweep.
+    // Both nodes are unpeelable, so the report is the lowest unpeeled id:
+    // B is id 0, A is id 1.
+    let module = mixed_cycle_module();
+    let edges = module.edges_including_annotations();
+    assert!(
+        edges.contains(&(NodeId(0), NodeId(1))),
+        "the public edge list must contain the (B, A) content edge"
+    );
+    assert!(
+        edges.contains(&(NodeId(1), NodeId(0))),
+        "the public edge list must contain the (A, B) annotation edge"
+    );
+    let error = module
+        .validate_structure(u64::MAX, 128)
+        .expect_err("a mixed content+annotation cycle must be refused by validate_structure");
+    assert_cycle(&error, 0);
+    // The sweep itself, not only the `validate_structure` wrapper.
+    let error = module
+        .check_acyclic(2)
+        .expect_err("check_acyclic must refuse a mixed content+annotation cycle");
+    assert_cycle(&error, 0);
+}
+
+#[test]
+fn dec02_opt_c_r1_l5_self_loop_at_nonzero_id_reports_that_id() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
+    // finding F5(c)): a self-loop is refused wherever it sits, and the
+    // report is the loop node's own id -- the 'lowest unpeeled' id -- not
+    // 0 and not the arena end. The existing self-loop pin sits at id 0,
+    // which cannot tell those apart.
+    let mut module = InfinityModule::new();
+    let _dummy_0 = module.push(Inode::Null);
+    let _dummy_1 = module.push(Inode::Null);
+    let node = module.push(Inode::Null);
+    assert_eq!(node.0, 2, "the loop node must be id 2");
+    module.set_root(Some(node));
+    module.annotate(
+        node,
+        AnnotationKind::Constraint {
+            source: "self".to_string(),
+            expr: node,
+        },
+    );
+    let error = module
+        .validate_structure(u64::MAX, 128)
+        .expect_err("a self-loop at id 2 must be refused by validate_structure");
+    assert_cycle(&error, 2);
+    let error = module
+        .check_acyclic(3)
+        .expect_err("check_acyclic must refuse a self-loop at id 2");
+    assert_cycle(&error, 2);
+    // Second variant: loop node at id 1 with a trailing dummy -- the
+    // report tracks the loop node, not the lowest arena id.
+    let mut module = InfinityModule::new();
+    let _dummy_0 = module.push(Inode::Null);
+    let node = module.push(Inode::Null);
+    let _dummy_2 = module.push(Inode::Null);
+    assert_eq!(node.0, 1, "the loop node must be id 1");
+    module.set_root(Some(node));
+    module.annotate(
+        node,
+        AnnotationKind::Constraint {
+            source: "self".to_string(),
+            expr: node,
+        },
+    );
+    let error = module
+        .validate_structure(u64::MAX, 128)
+        .expect_err("a self-loop at id 1 must be refused by validate_structure");
+    assert_cycle(&error, 1);
+}
+
+#[test]
+fn dec02_opt_c_r1_l5_duplicate_identical_constraint_annotations_stay_balanced() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
+    // finding F5(d)): `annotate` keeps both copies of an identical
+    // Constraint, the public edge list deduplicates them to one edge
+    // (`edges_including_annotations` sorts and dedups), and the sweeps
+    // stay balanced -- every indegree increment from a duplicate edge has
+    // exactly one decrement when its subject peels, and a duplicate edge
+    // does not grow a node's depth twice. A bookkeeping imbalance would
+    // show up here as a false `Cycle` (acyclicity) or a false `Depth`
+    // (depth) refusal.
+    let mut module = InfinityModule::new();
+    let subject = module.push(Inode::Null);
+    let other = module.push(Inode::Null);
+    module.set_root(Some(subject));
+    for _ in 0..2 {
+        module.annotate(
+            subject,
+            AnnotationKind::Constraint {
+                source: "dup".to_string(),
+                expr: other,
+            },
+        );
+    }
+    assert_eq!(
+        module.annotations().len(),
+        2,
+        "both identical annotations are kept in the annotation list"
+    );
+    assert_eq!(
+        module
+            .edges_including_annotations()
+            .iter()
+            .filter(|edge| **edge == (other, subject))
+            .count(),
+        1,
+        "the public edge list holds the identical edge exactly once"
+    );
+    module
+        .validate_structure(u64::MAX, 128)
+        .expect("duplicate identical annotations must pass: bookkeeping stays balanced");
+    // The same balance at chain scale, at the ceiling: a 127-edge chain
+    // with every link duplicated has combined depth 128 and passes, and
+    // a 128-edge chain with every link duplicated has combined depth 129
+    // and is refused -- the duplicates do not inflate the depth.
+    let chained = duplicated_chain_module(127);
+    assert_eq!(
+        chained.annotations().len(),
+        254,
+        "every link of the 127-edge chain is annotated twice"
+    );
+    assert_eq!(
+        chained.edges_including_annotations().len(),
+        127,
+        "the public edge list holds 127 deduplicated edges"
+    );
+    chained
+        .validate_structure(u64::MAX, 128)
+        .expect("a 127-edge chain with every link duplicated must pass at 128");
+    let chained = duplicated_chain_module(128);
+    let error = chained
+        .validate_structure(u64::MAX, 128)
+        .expect_err("a 128-edge chain with every link duplicated must be refused at 128");
+    assert_depth(&error, 128);
+}
+
+#[test]
+fn dec02_opt_c_r1_l5_default_ceiling_boundary() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
+    // finding F5(e)): the boundary at the DEFAULT ceiling, not only at
+    // the caller-supplied 128 pinned by the earlier tests. The default is
+    // `Limits::default().max_depth` (4096); an annotation chain of N
+    // edges has combined depth N + 1, so the 4095-edge chain (depth 4096)
+    // is the last one admitted and the 4096-edge chain (depth 4097) is
+    // the first one refused. The ceiling is taken from `Limits` itself,
+    // so if the default ever moves this pin moves with it.
+    let default = Limits::default().max_depth;
+    assert_eq!(default, 4096, "Limits::default().max_depth must be 4096");
+    let at_ceiling = chain_module(4095);
+    at_ceiling
+        .validate_structure(u64::MAX, default)
+        .expect("a 4095-edge chain (combined depth 4096) must pass at the default ceiling");
+    at_ceiling
+        .check_depth(default)
+        .expect("check_depth must admit a 4095-edge chain at the default ceiling");
+    let past_ceiling = chain_module(4096);
+    let error = past_ceiling
+        .validate_structure(u64::MAX, default)
+        .expect_err(
+            "a 4096-edge chain (combined depth 4097) must be refused at the default ceiling",
+        );
+    assert_depth(&error, default);
+    let error = past_ceiling
+        .check_depth(default)
+        .expect_err("check_depth must refuse a 4096-edge chain at the default ceiling");
+    assert_depth(&error, default);
+}
+
+#[test]
+fn dec02_opt_c_r1_l5_zero_ceiling_precedence() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
+    // finding F5(f)): the zero-ceiling precedence the row-1143 fix (F1)
+    // established. `validate_structure` checks `max_depth == 0` FIRST
+    // (src/ir.rs `validate_structure`, before the node-count limit, the
+    // width/reference checks, `check_acyclic`, and `check_depth`), so the
+    // argument error wins over EVERY module-dependent refusal. The
+    // row-1143 test pinned zero-over-`Cycle` only; this pins the rest of
+    // the precedence chain from the code: zero over the node-count limit,
+    // zero over a dangling node reference, and `check_depth(0)` refusing
+    // even an empty module -- zero is a property of the argument, not of
+    // the module.
+    let mut module = InfinityModule::new();
+    for _ in 0..3 {
+        module.push(Inode::Null);
+    }
+    module.set_root(Some(NodeId(0)));
+    let error = module
+        .validate_structure(0, 0)
+        .expect_err("max_depth 0 must be rejected even when max_nodes is also exceeded");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+    // Control: the same module at a non-zero ceiling IS refused with the
+    // node-count limit -- the limit the zero check displaced.
+    let error = module
+        .validate_structure(0, 128)
+        .expect_err("control: max_nodes 0 alone must refuse with Limit");
+    assert_eq!(error.code(), "infinity/limit", "{error}");
+    match error {
+        Error::Limit { kind, limit } => {
+            assert_eq!(kind, "nodes");
+            assert_eq!(limit, 0);
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+    // Zero beats a dangling node reference: an Array over NodeId(99).
+    let mut dangling = InfinityModule::new();
+    let bad = dangling.push(Inode::Array {
+        elements: vec![NodeId(99)],
+    });
+    dangling.set_root(Some(bad));
+    let error = dangling
+        .validate_structure(u64::MAX, 0)
+        .expect_err("max_depth 0 must be rejected even for a module with a dangling ref");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+    // Control: the dangling ref alone IS refused with NodeRef.
+    let error = dangling
+        .validate_structure(u64::MAX, 128)
+        .expect_err("control: the dangling ref alone must refuse with NodeRef");
+    assert_eq!(error.code(), "infinity/node-ref", "{error}");
+    match error {
+        Error::NodeRef(id) => assert_eq!(id, 99),
+        other => panic!("expected Error::NodeRef, got {other:?}"),
+    }
+    // Zero is a property of the argument, not the module: `check_depth(0)`
+    // refuses even an empty module.
+    let empty = InfinityModule::new();
+    let error = empty
+        .check_depth(0)
+        .expect_err("check_depth(0) must be rejected even for an empty module");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
 }

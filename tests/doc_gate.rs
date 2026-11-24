@@ -1663,6 +1663,48 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
     "the temp name inside the root."
 );
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): the probe's
+/// mutation anchors as named constants. Each is a verbatim fragment of
+/// the hard-wrapped live spec (`docs/spec/store.md`; line numbers are
+/// the base-3481419 locations -- the spec's own text is the authority,
+/// not the number). The probe mutates the live spec by `replacen` on
+/// these fragments, so a reword or reflow that moves or splits one used
+/// to fail at a "probe setup" `assert_ne!`, which reads like a gate bug
+/// while saying nothing about what changed. `assert_probe_anchors_current`
+/// (below) now checks every anchor up front and fails with the constant
+/// name and the spec line to update instead; the `assert_ne!` guards
+/// stay as backstops. Decision (row 1282): option A over option B
+/// (a self-contained fixture spec for the probe). A fixture would
+/// duplicate the whole pinned spec surface into the test -- every pin
+/// the gate checks would need a shadow copy -- and that copy would
+/// itself drift from the live spec, so the probe would stop proving
+/// anything about the shipped text unless a live-file baseline check
+/// re-proved it, which is the property option A keeps directly. The
+/// five anchors (seven `replacen` sites; the residual anchor is also
+/// the prefix of both replacement strings):
+/// - `PROBE_ANCHOR_RESIDUAL` -- `docs/spec/store.md:58`, 2 needles + 2
+///   replacement prefixes (closure loop, re-check-post-creation loop).
+/// - `PROBE_ANCHOR_BLIND` -- `docs/spec/store.md:53`, 2 needles
+///   (cfg(unix) restoration, blind-to-ACLs drop).
+/// - `PROBE_ANCHOR_0700` -- `docs/spec/store.md:77`, 1 needle
+///   (create-path rewording).
+/// - `PROBE_ANCHOR_RECHECK` -- `docs/spec/store.md:26`, 1 needle
+///   (re-check-sentence rewording).
+/// - `PROBE_ANCHOR_PAREN` -- `docs/spec/store.md:65`, 1 needle
+///   (accurate cross-reference passing case).
+///
+/// The appended probe cases (`format!("{spec}\n{wording}\n")`) carry no
+/// anchor and are unaffected. The gate's own pins in
+/// `assert_store_spec_acl_residual` are NOT anchors -- they are the
+/// property under test -- and are untouched by this row.
+const PROBE_ANCHOR_RESIDUAL: &str = "stays open there, the same residual as on Windows";
+const PROBE_ANCHOR_BLIND: &str = "but on macOS it is blind to ACLs, so an";
+const PROBE_ANCHOR_0700: &str = "The `0700` is the mode bits only";
+const PROBE_ANCHOR_RECHECK: &str =
+    "Every write re-checks the root after the scratch file is created";
+const PROBE_ANCHOR_PAREN: &str =
+    "(it forbids `unsafe` in its own code and adds no new dependency for this)";
+
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: the false "closes the window on Unix"
 /// claim, in every wording the gate must catch. The old
 /// `!spec.contains("closes on Unix")` pin caught one capitalisation of one
@@ -1883,6 +1925,58 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
             .any(|pair| carries_object(&pair[0]) && carries_cue(&pair[0]) && carries_ban(&pair[1]))
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): one
+/// assertion naming the line to update. Fails when any probe anchor
+/// no longer matches the live spec -- the spec was reworded or reflowed
+/// -- and names each stale anchor's constant and the spec line it came
+/// from, so the maintainer updates the constant in `tests/doc_gate.rs`
+/// instead of debugging a "probe setup" failure. Called once at the top
+/// of the probe, AFTER the baseline gate assert (a broken gate on the
+/// shipped spec is the more important verdict and must report first).
+/// The probe's per-case `assert_ne!` guards stay as backstops: if an
+/// anchor is stale AND this check is ever bypassed, a `replacen`
+/// no-op still fails loudly at "probe setup" rather than silently
+/// passing a case.
+fn assert_probe_anchors_current(spec: &str) {
+    let anchors: [(&str, &str, &str); 5] = [
+        (
+            "PROBE_ANCHOR_RESIDUAL",
+            PROBE_ANCHOR_RESIDUAL,
+            "docs/spec/store.md:58",
+        ),
+        (
+            "PROBE_ANCHOR_BLIND",
+            PROBE_ANCHOR_BLIND,
+            "docs/spec/store.md:53",
+        ),
+        (
+            "PROBE_ANCHOR_0700",
+            PROBE_ANCHOR_0700,
+            "docs/spec/store.md:77",
+        ),
+        (
+            "PROBE_ANCHOR_RECHECK",
+            PROBE_ANCHOR_RECHECK,
+            "docs/spec/store.md:26",
+        ),
+        (
+            "PROBE_ANCHOR_PAREN",
+            PROBE_ANCHOR_PAREN,
+            "docs/spec/store.md:65",
+        ),
+    ];
+    let missing: Vec<String> = anchors
+        .iter()
+        .filter(|(_, anchor, _)| !spec.contains(*anchor))
+        .map(|(name, anchor, line)| format!("{name} {anchor:?} (was {line})"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "probe anchor(s) no longer match the live spec -- the spec was reworded or reflowed; update the named constant(s) in tests/doc_gate.rs to the new wording (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6): {}",
+        missing.join(", ")
+    );
+}
+
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: probe -- the gate must catch the false
 /// "closes the window on Unix" claim reworded, and the unsafe-ban-as-block
 /// claim reworded, while passing an accurate cross-reference to
@@ -1925,6 +2019,11 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
     // Baseline: the shipped spec passes the gate.
     assert_store_spec_acl_residual(&spec);
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6: the probe's mutation anchors
+    // must still match the live spec -- a reword or reflow that moves or
+    // splits one fails here, naming the constant to update, instead of
+    // failing later at a "probe setup" `assert_ne!`.
+    assert_probe_anchors_current(&spec);
 
     // The Unix-closure claim, reworded -- each must fail the gate at the
     // closure pin.
@@ -1947,8 +2046,8 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "The window is closed on Darwin by the re-check",
     ] {
         let mutated = spec.replacen(
-            "stays open there, the same residual as on Windows",
-            &format!("stays open there, the same residual as on Windows. {wording}"),
+            PROBE_ANCHOR_RESIDUAL,
+            &format!("{PROBE_ANCHOR_RESIDUAL}. {wording}"),
             1,
         );
         assert_ne!(
@@ -2018,8 +2117,8 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "The post-creation temp-name swap the CLI's re-check closes on Linux",
     ] {
         let mutated = spec.replacen(
-            "stays open there, the same residual as on Windows",
-            &format!("stays open there, the same residual as on Windows. {wording}"),
+            PROBE_ANCHOR_RESIDUAL,
+            &format!("{PROBE_ANCHOR_RESIDUAL}. {wording}"),
             1,
         );
         assert_ne!(
@@ -2114,7 +2213,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     // The L7 wording stays intact, so the only assertion that can fail
     // is the intended one.
     let mutated = spec.replacen(
-        "but on macOS it is blind to ACLs, so an",
+        PROBE_ANCHOR_BLIND,
         "but on macOS it is blind to ACLs (the test is `cfg(unix)`), so an",
         1,
     );
@@ -2134,7 +2233,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     // still holds on the reworded sentence, so the only assertion that
     // can fail is the intended one.
     let mutated = spec.replacen(
-        "but on macOS it is blind to ACLs, so an",
+        PROBE_ANCHOR_BLIND,
         "but on macOS it cannot see them, so an",
         1,
     );
@@ -2153,11 +2252,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     // reworded -- must fail the gate at the new create-path pin. The
     // rest of the spec stays intact, so the only assertion that can
     // fail is the intended one.
-    let mutated = spec.replacen(
-        "The `0700` is the mode bits only",
-        "The `0700` is the whole story",
-        1,
-    );
+    let mutated = spec.replacen(PROBE_ANCHOR_0700, "The `0700` is the whole story", 1);
     assert_ne!(
         mutated, spec,
         "probe setup: the create-path rewording must change the spec"
@@ -2174,7 +2269,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     // of the spec stays intact, so the only assertion that can fail is
     // the intended one.
     let mutated = spec.replacen(
-        "Every write re-checks the root after the scratch file is created",
+        PROBE_ANCHOR_RECHECK,
         "Every write checks the root once at the start",
         1,
     );
@@ -2193,7 +2288,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
 
     // An accurate cross-reference to the crate attribute -- must pass.
     let mutated = spec.replacen(
-        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+        PROBE_ANCHOR_PAREN,
         "(see `#![forbid(unsafe_code)]` in `src/lib.rs:61`)",
         1,
     );

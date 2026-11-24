@@ -187,7 +187,6 @@ impl Store {
     /// re-encodes differently would otherwise get a second key for one logical
     /// module, and a signature over it would bind bytes nobody can reproduce.
     pub fn put(&self, image: &[u8]) -> Result<[u8; 32]> {
-        let limit = self.object_limit();
         let meta = validate_canonical(image, self.limits)?;
         let hash = meta.content_hash;
         let path = self.path_for(&hash);
@@ -196,12 +195,19 @@ impl Store {
                 if !existing.is_file() {
                     return Err(Error::Store("object path is not a regular file"));
                 }
-                // Read through the same bound as `get`: a planted oversized
-                // file must not be pulled into memory to compare it.
+                // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3: compare lengths
+                // from metadata first. A planted occupant exactly at the
+                // ceiling used to be read in full (1 GiB allocated and
+                // read per put) before the comparison; a length mismatch
+                // now refuses without reading, and an equal length reads
+                // under the image's own length, never the store ceiling.
                 // An occupant's size or content is store state, not the
                 // caller's input: report one store code so a caller cannot
                 // distinguish absent, oversized and mismatched objects.
-                let stored = read_bounded(&path, limit)
+                if existing.len() != image.len() as u64 {
+                    return Err(Error::Store("object exists with different bytes"));
+                }
+                let stored = read_bounded(&path, image.len() as u64)
                     .map_err(|_| Error::Store("object exists with different bytes"))?;
                 if stored == image {
                     return Ok(hash);
@@ -211,7 +217,7 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(Error::Store("cannot inspect object")),
         }
-        self.store_bytes(&path, image, limit)?;
+        self.store_bytes(&path, image)?;
         Ok(hash)
     }
 
@@ -284,11 +290,7 @@ impl Store {
         signed.verify()?;
         let hash = self.put(&signed.image)?;
         let path = self.path_for_signature(&hash);
-        self.store_bytes(
-            &path,
-            &signed.to_bytes(),
-            self.object_limit().saturating_add(SIGNATURE_OVERHEAD),
-        )?;
+        self.store_bytes(&path, &signed.to_bytes())?;
         Ok(hash)
     }
 
@@ -433,7 +435,7 @@ impl Store {
 
     /// Write `bytes` to a fresh scratch file and commit it at `dest` without
     /// replacing an existing object.
-    fn store_bytes(&self, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    fn store_bytes(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
         self.ensure_root()?;
         let name = dest
             .file_name()
@@ -462,7 +464,7 @@ impl Store {
             let _ = fs::remove_file(&temp);
             return Err(Error::Store("cannot write object"));
         }
-        self.commit(file, &temp, dest, bytes, limit)
+        self.commit(file, &temp, dest, bytes)
     }
 
     /// Create a new scratch file under the store root.
@@ -499,7 +501,7 @@ impl Store {
     /// already holds the complete, synced bytes, so one atomic rename
     /// publishes it and a reader never observes a partial object at the
     /// final name.
-    fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
         // synced, but the root may have been swapped since the
         // post-scratch re-check. Re-check it before publishing: on
@@ -526,13 +528,13 @@ impl Store {
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
             Err(_) if dest.exists() => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
-            Err(_) => self.commit_fallback(temp, dest, bytes, limit),
+            Err(_) => self.commit_fallback(temp, dest, bytes),
         }
     }
 
@@ -550,16 +552,16 @@ impl Store {
     /// replacement converges the store instead of corrupting it. On Windows
     /// the rename itself refuses an existing destination, so there the
     /// window does not exist.
-    fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         if dest.exists() {
             let _ = fs::remove_file(temp);
-            return self.compare_existing(dest, bytes, limit);
+            return self.compare_existing(dest, bytes);
         }
         match fs::rename(temp, dest) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
             Err(_) => {
                 let _ = fs::remove_file(temp);
@@ -569,8 +571,21 @@ impl Store {
     }
 
     /// A raced or pre-existing object is accepted only when it is byte-identical.
-    fn compare_existing(&self, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
-        let existing = read_bounded(dest, limit)
+    ///
+    /// Lengths are compared from metadata first
+    /// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3): a planted occupant exactly at
+    /// the ceiling used to be read in full before the comparison; a mismatch
+    /// now refuses without reading, and an equal length reads under
+    /// `bytes.len()`, never the store ceiling. `bytes` was validated
+    /// against this handle's limits by its caller, so its length is the
+    /// exact bound -- no ceiling parameter is needed.
+    fn compare_existing(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
+        let meta = fs::symlink_metadata(dest)
+            .map_err(|_| Error::Store("object exists with different bytes"))?;
+        if meta.len() != bytes.len() as u64 {
+            return Err(Error::Store("object exists with different bytes"));
+        }
+        let existing = read_bounded(dest, bytes.len() as u64)
             .map_err(|_| Error::Store("object exists with different bytes"))?;
         if existing == bytes {
             Ok(())
@@ -813,6 +828,28 @@ fn scratch_seed() -> u64 {
         ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+// Test-only count of content reads through `read_bounded`
+// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3).
+//
+// `#[cfg(test)]`: compiled out of every shipped build. Thread-local so
+// parallel lib tests on other threads cannot pollute a test's
+// before/after delta: `put` reads synchronously on the calling thread,
+// so a delta of 0 across a `put` proves that `put` read nothing.
+// Incremented immediately before `read_to_end`, i.e. after the metadata
+// size check -- a refusal from metadata does not count as a read, and a
+// control that reads (an identical occupant) increments it by exactly
+// one.
+#[cfg(test)]
+thread_local! {
+    static READ_BOUNDED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read count on this thread (see `READ_BOUNDED_READS`).
+#[cfg(test)]
+fn read_bounded_reads() -> u64 {
+    READ_BOUNDED_READS.with(|count| count.get())
+}
+
 /// Read a regular file no larger than `limit`, refusing links and directories.
 ///
 /// The size is checked from metadata before any allocation, and the read is
@@ -852,6 +889,8 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         .unwrap_or(usize::MAX)
         .min(1 << 20);
     let mut bytes = Vec::with_capacity(reserve);
+    #[cfg(test)]
+    READ_BOUNDED_READS.with(|count| count.set(count.get() + 1));
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Store("cannot read object"))?;
@@ -1044,7 +1083,7 @@ mod commit_fallback_tests {
         let temp = scratch(&directory, bytes);
         let dest = directory.path().join("object.ainf");
         store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect("fallback commit");
         assert!(!temp.exists(), "scratch file is moved, not copied");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
@@ -1058,7 +1097,7 @@ mod commit_fallback_tests {
         let bytes = b"new object bytes";
         let temp = scratch(&directory, bytes);
         let error = store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect_err("a different occupant must be refused");
         assert_eq!(error.code(), "infinity/store");
         assert_eq!(
@@ -1076,7 +1115,7 @@ mod commit_fallback_tests {
         std::fs::write(&dest, bytes).expect("plant occupant");
         let temp = scratch(&directory, bytes);
         store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect("an identical occupant is a deduplicated no-op");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
     }
@@ -1342,7 +1381,7 @@ mod store_bytes_root_swap_tests {
         }
         let error = fixture
             .store
-            .store_bytes(&fixture.dest(), b"swap-test object bytes", 1024)
+            .store_bytes(&fixture.dest(), b"swap-test object bytes")
             .expect_err("a swapped root must be refused");
         {
             let mut guard = STORE_TEST_HOOK
@@ -1419,5 +1458,222 @@ mod store_bytes_root_swap_tests {
         // truncated through its still-open handle, so no byte-bearing
         // scratch file remains in either directory.
         assert_refused(&error, commit_firings, 1, &fixture);
+    }
+}
+
+#[cfg(test)]
+mod ceiling_occupant_tests {
+    use super::*;
+
+    /// A minimal valid canonical image, mirroring `tests/store_tests.rs`.
+    fn image() -> Vec<u8> {
+        let mut module = InfinityModule::new();
+        let name = module.push(crate::Inode::Str("stored".into()));
+        let secret = module.push(crate::Inode::Secret(crate::SecretBytes::from(
+            "store-canary",
+        )));
+        let root = module.push(crate::Inode::Table {
+            fields: vec![("name".into(), name), ("secret".into(), secret)],
+        });
+        module.set_root(Some(root));
+        encode(&module).expect("encode")
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(directory.path()).expect("store");
+        (directory, store)
+    }
+
+    /// Plant a file of exactly `len` bytes at `path` that consumes (almost)
+    /// no disk. On Windows the NTFS sparse flag must be set first: probes in
+    /// scratch proved `set_len`, seek+write, and the creation-time sparse
+    /// attribute each allocate the full 1 GiB without it, while `fsutil
+    /// sparse setflag` + `set_len` leaves zero allocated ranges
+    /// (sparse-probe-r4.raw.log). `fsutil` is a guaranteed-present Windows
+    /// system tool; the test fails closed if it is missing or refuses.
+    /// Elsewhere `set_len` (ftruncate) is natively sparse. Shelling out
+    /// from a test has precedent here (`tests/marathon_store_tests.rs`
+    /// runs cargo the same way).
+    #[cfg(windows)]
+    fn plant_sparse(path: &Path, len: u64) {
+        use std::process::Command;
+        std::fs::File::create(path).expect("create plant");
+        let status = Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(path.as_os_str())
+            .status()
+            .expect("run fsutil");
+        assert!(status.success(), "fsutil sparse setflag must succeed");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("reopen plant");
+        file.set_len(len).expect("set_len plant");
+        assert_eq!(
+            std::fs::metadata(path).expect("plant metadata").len(),
+            len,
+            "planted file has the ceiling length"
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn plant_sparse(path: &Path, len: u64) {
+        let file = std::fs::File::create(path).expect("create plant");
+        file.set_len(len).expect("set_len plant");
+        assert_eq!(
+            std::fs::metadata(path).expect("plant metadata").len(),
+            len,
+            "planted file has the ceiling length"
+        );
+    }
+
+    /// The refusal every occupant test asserts: one store code, so a caller
+    /// cannot distinguish absent, oversized and mismatched objects.
+    fn assert_refused(error: &Error) {
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            error
+                .to_string()
+                .contains("object exists with different bytes"),
+            "error: {error}"
+        );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3 (row 1285): a planted occupant
+    /// exactly at the ceiling (the default 1 GiB) must be refused from
+    /// metadata, without reading it. The counter delta across the `put`
+    /// is 0: no `read_bounded` read happened on this thread.
+    #[test]
+    fn put_refuses_a_ceiling_sized_occupant_without_reading_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        plant_sparse(&path, store.object_limit());
+        assert_eq!(
+            std::fs::metadata(&path).expect("plant metadata").len(),
+            1 << 30,
+            "the occupant is exactly at the 1 GiB ceiling"
+        );
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a ceiling occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "put read the occupant instead of refusing it from metadata"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("plant metadata").len(),
+            1 << 30,
+            "the occupant is untouched"
+        );
+    }
+
+    /// Control for the counter (row 1285): the identical-occupant `put`
+    /// DOES read, exactly once. If this test ever reports 0, the counter
+    /// is broken -- a 0 in the refusal tests would then prove nothing.
+    /// It also pins the normal path: a second `put` of identical bytes is
+    /// still the deduplicated no-op.
+    #[test]
+    fn put_reads_an_identical_occupant_once() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = store.put(&image).expect("first put");
+        let before = read_bounded_reads();
+        assert_eq!(store.put(&image).expect("dedupe"), hash);
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the counter must see the one occupant read"
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    /// Any length mismatch refuses without reading, not only a
+    /// ceiling-sized one: a small different-bytes occupant costs no read.
+    #[test]
+    fn put_refuses_a_different_small_occupant_without_reading_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        let occupant = vec![7u8; image.len() + 1];
+        std::fs::write(&path, &occupant).expect("plant occupant");
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a different occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "put read the occupant instead of refusing it from metadata"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read occupant"),
+            occupant,
+            "the occupant is untouched"
+        );
+    }
+
+    /// Equal length still reads and compares: a same-length different
+    /// occupant is refused, but only after the one read that proves the
+    /// bytes differ. This pins the normal path's behaviour for the
+    /// equal-length case the fix keeps.
+    #[test]
+    fn put_reads_an_equal_length_different_occupant_and_refuses_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        let mut occupant = image.clone();
+        let last = occupant.len() - 1;
+        occupant[last] ^= 0x01;
+        std::fs::write(&path, &occupant).expect("plant occupant");
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a different occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the equal-length path must read once to compare"
+        );
+    }
+
+    /// `compare_existing` (the commit-race path) refuses a ceiling-sized
+    /// occupant from metadata without reading it, and accepts an identical
+    /// occupant after exactly one read.
+    #[test]
+    fn compare_existing_refuses_a_ceiling_sized_occupant_without_reading_it() {
+        let (directory, store) = store();
+        let image = image();
+        let dest = directory.path().join("object.ainf");
+        plant_sparse(&dest, store.object_limit());
+        let before = read_bounded_reads();
+        let error = store
+            .compare_existing(&dest, &image)
+            .expect_err("a ceiling occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "compare_existing read the occupant instead of refusing it from metadata"
+        );
+        std::fs::write(&dest, &image).expect("plant identical occupant");
+        let before = read_bounded_reads();
+        store
+            .compare_existing(&dest, &image)
+            .expect("an identical occupant is accepted");
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the counter must see the one occupant read"
+        );
     }
 }

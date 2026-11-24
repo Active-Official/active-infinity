@@ -1612,7 +1612,7 @@ fn assert_store_spec_acl_residual(spec: &str) {
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
-/// for the two helpers below. Clauses end at ". ", "! ", "? " and ";" (a
+/// for the three helpers below. Clauses end at ". ", "! ", "? " and ";" (a
 /// bare "." does not split, so `src/lib.rs` stays one clause). A physical
 /// line break is NOT a clause boundary: the spec is hard-wrapped at ~80
 /// columns, so a claim split over two lines stays one clause
@@ -1634,6 +1634,44 @@ fn spec_clauses(lower: &str) -> Vec<String> {
         .split('\n')
         .map(|clause| clause.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F7 (row 1283): the three cases
+/// `spec_clauses` must get right, pinned directly. The normalization
+/// (newlines joined to spaces before the split, every clause
+/// whitespace-normalized) landed in row 1277 (F1); this test is what
+/// proves it is still there -- revert it and the wrapped case fails
+/// (negative control N1). Dot-in-path: the "." inside `src/lib.rs`
+/// is not a boundary, so the path stays one clause. Wrapped
+/// sentence: a sentence wrapped across a line break stays one clause
+/// -- the "\n" is joined to a space, not a boundary. EOF: a sentence
+/// at end-of-file, with no trailing boundary, is still a clause.
+#[test]
+fn spec_clauses_dot_in_path_wrapped_sentence_and_eof() {
+    assert_eq!(
+        spec_clauses("see src/lib.rs for the rule. next sentence"),
+        vec![
+            "see src/lib.rs for the rule".to_string(),
+            "next sentence".to_string()
+        ],
+        "dot-in-path: the '.' inside src/lib.rs must not split the clause"
+    );
+    assert_eq!(
+        spec_clauses("the re-check closes\non unix stays open there. next"),
+        vec![
+            "the re-check closes on unix stays open there".to_string(),
+            "next".to_string()
+        ],
+        "wrapped sentence: a line break must not split the clause"
+    );
+    assert_eq!(
+        spec_clauses("first sentence. final claim without terminator"),
+        vec![
+            "first sentence".to_string(),
+            "final claim without terminator".to_string()
+        ],
+        "EOF: a sentence with no trailing boundary is still a clause"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: whitespace-normalized text for

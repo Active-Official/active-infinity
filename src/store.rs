@@ -497,10 +497,11 @@ impl Store {
     ///
     /// A hard link is the atomic no-replace primitive that both Unix and
     /// Windows provide. Filesystems without hard links fall back to a rename
-    /// guarded by an existence check (`commit_fallback`): the scratch file
-    /// already holds the complete, synced bytes, so one atomic rename
-    /// publishes it and a reader never observes a partial object at the
-    /// final name.
+    /// guarded by an existence check (`commit_fallback`) for object paths
+    /// only -- envelope paths fail closed there (see `commit_fallback`).
+    /// The scratch file already holds the complete, synced bytes, so one
+    /// atomic rename publishes it and a reader never observes a partial
+    /// object at the final name.
     fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
         // synced, but the root may have been swapped since the
@@ -543,19 +544,48 @@ impl Store {
     /// The scratch file already holds the complete, synced bytes
     /// (`store_bytes` wrote and synced them before calling `commit`), so
     /// this only renames it into place — no second write, and no window in
-    /// which a reader can observe a partial object at the final name. The
-    /// existence check keeps the no-replace rule for the normal case. The
-    /// residual window (an object planted between the check and the rename)
-    /// is replaced by the rename on Unix; that can only substitute bytes
-    /// this store verified for this hash — the image, or a verified envelope
-    /// over it — and a reader validates whatever it finds, so the
-    /// replacement converges the store instead of corrupting it. On Windows
-    /// the rename itself refuses an existing destination, so there the
-    /// window does not exist.
+    /// which a reader can observe a partial object at the final name.
+    ///
+    /// The rename fallback is restricted to content-addressed object paths
+    /// (`<64 hex>.ainf`): the bytes at such a name are identical by hash,
+    /// so a replacement in the residual window converges the store
+    /// instead of corrupting it, and a reader validates whatever it
+    /// finds. Envelope paths (`<64 hex>.sig`) are NOT content-addressed
+    /// -- two envelopes over one image differ -- so a replacement there
+    /// would silently substitute one valid envelope for another,
+    /// violating the one-envelope rule (docs/spec/store.md). No atomic
+    /// no-replace rename exists in stable std (see below), so an
+    /// envelope commit on a filesystem without hard links fails closed
+    /// with `infinity/store` instead of renaming. On a filesystem with
+    /// hard links this arm is never reached and `put_signed` is
+    /// unaffected.
+    ///
+    /// The existence check keeps the no-replace rule for the normal case.
+    /// The residual window (an object planted between the check and the
+    /// rename) is replaced by the rename on Unix AND on Windows:
+    /// `std::fs::rename` is `MoveFileExW` with
+    /// `MOVEFILE_REPLACE_EXISTING` on Windows (std
+    /// `sys/fs/windows.rs:1305-1306`, rustc 1.100.0; the
+    /// `ERROR_ACCESS_DENIED` fallback uses `SetFileInformationByHandle`
+    /// with `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`), so the old comment
+    /// claiming the Windows rename refuses an existing destination was
+    /// wrong (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
     fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         if dest.exists() {
             let _ = fs::remove_file(temp);
             return self.compare_existing(dest, bytes);
+        }
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeFallbackRename);
+        if is_envelope_path(dest) {
+            // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4: no atomic
+            // no-replace publish exists for envelopes on a filesystem
+            // without hard links (see the doc comment above), so fail
+            // closed rather than let the rename below replace a raced
+            // envelope. The scratch file is removed, exactly as on
+            // every other refusal in this function.
+            let _ = fs::remove_file(temp);
+            return Err(Error::Store("cannot commit object"));
         }
         match fs::rename(temp, dest) {
             Ok(()) => Ok(()),
@@ -968,6 +998,20 @@ fn is_scratch_name(name: &str) -> bool {
     }
 }
 
+/// An envelope path (`<64 hex>.sig`): the name `store_bytes` is called
+/// with for a detached signature envelope (`path_for_signature`). An
+/// envelope is not content-addressed, so the rename fallback must never
+/// publish over one (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4). The suffix
+/// rule is deliberately conservative: any `.sig` name fails closed,
+/// never only a well-formed one; `store_bytes` is only ever called
+/// with a `<64 hex>.sig` envelope or a `<64 hex>.ainf` object, so the
+/// conservative rule costs nothing in production.
+fn is_envelope_path(dest: &Path) -> bool {
+    dest.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".sig"))
+}
+
 /// The inner name of a scratch file: an object name (`<64 hex>.ainf`) or an
 /// envelope name (`<64 hex>.sig`).
 fn is_scratch_inner(inner: &str) -> bool {
@@ -1025,6 +1069,10 @@ enum StoreTestHookPoint {
     AfterScratch,
     /// At the top of `commit`, before the pre-commit `ensure_root`.
     BeforeCommit,
+    /// In `commit_fallback`, after the `dest.exists()` check and
+    /// before the envelope fail-closed return / the rename
+    /// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+    BeforeFallbackRename,
 }
 
 /// A test hook: called with the hook point when armed. Factored into
@@ -1063,6 +1111,7 @@ fn invoke_store_test_hook(point: StoreTestHookPoint) {
 #[cfg(test)]
 mod commit_fallback_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn store() -> (tempfile::TempDir, Store) {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -1079,6 +1128,14 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_publishes_the_complete_scratch_file() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = b"complete object bytes";
         let temp = scratch(&directory, bytes);
         let dest = directory.path().join("object.ainf");
@@ -1092,6 +1149,14 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_refuses_to_replace_a_different_object() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dest = directory.path().join("object.ainf");
         std::fs::write(&dest, b"planted different bytes").expect("plant occupant");
         let bytes = b"new object bytes";
@@ -1110,6 +1175,14 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_accepts_an_identical_existing_object() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = b"already stored bytes";
         let dest = directory.path().join("object.ainf");
         std::fs::write(&dest, bytes).expect("plant occupant");
@@ -1118,6 +1191,140 @@ mod commit_fallback_tests {
             .commit_fallback(&temp, &dest, bytes)
             .expect("an identical occupant is a deduplicated no-op");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+    }
+
+    /// Run one `commit_fallback` with the `BeforeFallbackRename`
+    /// hook armed: when it fires it plants `plant` at `dest` (if
+    /// `Some`) and counts the firing. Returns the commit result
+    /// and the firing count. The serial lock is held for the whole
+    /// arming: the hook is process-global, so two hook tests must
+    /// never arm it at once (see `run_swapped_write`). The hook is
+    /// cleared before returning, even when the commit errors.
+    fn run_fallback_with_plant(
+        store: &Store,
+        temp: &Path,
+        dest: &Path,
+        bytes: &[u8],
+        plant: Option<&[u8]>,
+    ) -> (Result<()>, usize) {
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let firings = Arc::new(AtomicUsize::new(0));
+        let dest_owned = dest.to_path_buf();
+        let plant_owned = plant.map(|b| b.to_vec());
+        let firings_hook = Arc::clone(&firings);
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeFallbackRename {
+                firings_hook.fetch_add(1, Ordering::SeqCst);
+                if let Some(planted) = &plant_owned {
+                    std::fs::write(&dest_owned, planted).expect("plant dest in the window");
+                }
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let result = store.commit_fallback(temp, dest, bytes);
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        (result, firings.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn fallback_fails_closed_for_an_envelope_planted_in_the_window() {
+        // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4: the reviewer asked
+        // for exactly this test -- a hook that creates dest
+        // between the existence check and the rename, asserting
+        // the destination is not replaced. On unfixed bytes the
+        // rename replaces the planted envelope (on Windows too:
+        // `fs::rename` is `MoveFileExW` with
+        // `MOVEFILE_REPLACE_EXISTING`); on fixed bytes the
+        // envelope path fails closed before any rename.
+        let (directory, store) = store();
+        let bytes = b"new envelope bytes";
+        let planted = b"planted envelope bytes";
+        let dest = directory.path().join("object.sig");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(planted));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        assert_eq!(
+            std::fs::read(&dest).expect("read dest"),
+            planted,
+            "the raced envelope must not be replaced"
+        );
+        let error = result.expect_err("a raced envelope must fail closed");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(!temp.exists(), "the scratch file is removed");
+    }
+
+    #[test]
+    fn fallback_fails_closed_for_an_envelope_even_when_uncontested() {
+        // The fail-closed arm is not conditional on a race being
+        // observed: on a filesystem without hard links no atomic
+        // no-replace publish exists for envelopes at all, so even
+        // an uncontested envelope commit fails closed with
+        // `infinity/store` and publishes nothing. On a filesystem
+        // with hard links this path is never reached and
+        // `put_signed` is unaffected.
+        let (directory, store) = store();
+        let bytes = b"envelope bytes";
+        let dest = directory.path().join("object.sig");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, None);
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        assert!(
+            !dest.exists(),
+            "an uncontested envelope must not be published by the rename fallback"
+        );
+        let error = result.expect_err("an uncontested envelope must fail closed");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(!temp.exists(), "the scratch file is removed");
+    }
+
+    #[test]
+    fn fallback_still_publishes_an_object_planted_identical_in_the_window() {
+        // The rename fallback stays for content-addressed object
+        // paths: the bytes at the name are identical by hash, so
+        // a replacement in the window converges instead of
+        // corrupting.
+        let (directory, store) = store();
+        let bytes = b"already stored bytes";
+        let dest = directory.path().join("object.ainf");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(bytes));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        result.expect("an identical occupant in the window is a no-op");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+        assert!(!temp.exists(), "the scratch file is moved, not copied");
+    }
+
+    #[test]
+    fn fallback_replaces_a_differently_planted_object() {
+        // The object path keeps the old rename behaviour: a
+        // different occupant planted in the window is replaced.
+        // In production the bytes are the validated canonical
+        // image for that hash, so the replacement converges the
+        // store to the image (a reader validates whatever it
+        // finds); only the envelope path, whose bytes are not
+        // content-addressed, fails closed.
+        let (directory, store) = store();
+        let bytes = b"new object bytes";
+        let planted = b"planted different bytes";
+        let dest = directory.path().join("object.ainf");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(planted));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        result.expect("the object path still publishes through the rename");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+        assert!(!temp.exists(), "the scratch file is moved, not copied");
     }
 }
 
@@ -1369,6 +1576,9 @@ mod store_bytes_root_swap_tests {
                         swap_root(&root, &moved, &attacker);
                         #[cfg(windows)]
                         break_root_pin(&root);
+                    }
+                    StoreTestHookPoint::BeforeFallbackRename => {
+                        unreachable!("run_swapped_write never arms BeforeFallbackRename");
                     }
                 }
             }

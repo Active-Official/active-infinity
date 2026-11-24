@@ -22,7 +22,10 @@ Store::len() / Store::try_len()
   link. The link is atomic and fails when the object already exists, on Unix and
   on Windows alike; a race is resolved by comparing bytes, so identical content
   is a no-op and different content is an error. Filesystems without hard links
-  fall back to a rename guarded by an existence check.
+  fall back to a rename guarded by an existence check for object paths;
+  envelope paths fail closed with `infinity/store` there instead: no
+  atomic no-replace rename exists in stable std, so a rename could
+  replace a raced envelope (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
   Every write re-checks the root after the scratch file is created and before
   any byte is written, and again before the commit: a root swapped in either
   window is refused and the write fails with `infinity/store`

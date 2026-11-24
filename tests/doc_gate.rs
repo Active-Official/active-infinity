@@ -1547,6 +1547,16 @@ fn assert_store_spec_acl_residual(spec: &str) {
         !spec_carries_the_recheck_postcreation_closure_claim(spec),
         "store spec must not claim the re-check closes the post-creation swap"
     );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the corrected sentence,
+    // pinned verbatim after whitespace normalization. Asserted AFTER
+    // the closure and re-check pins, so the probe's insertions inside
+    // this sentence still fail at those pins first.
+    let normalized_spec = spec_normalized(spec);
+    let corrected = spec_normalized(CORRECTED_POSTCREATION_SENTENCE);
+    assert!(
+        normalized_spec.contains(corrected.as_str()),
+        "store spec must state the corrected post-creation residual sentence verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1)"
+    );
     assert!(
         spec.contains("macOS"),
         "store spec must name macOS among the mode-bit blind spots"
@@ -1603,45 +1613,104 @@ fn assert_store_spec_acl_residual(spec: &str) {
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
 /// for the two helpers below. Clauses end at ". ", "! ", "? " and ";" (a
-/// bare "." does not split, so `src/lib.rs` stays one clause).
+/// bare "." does not split, so `src/lib.rs` stays one clause). A physical
+/// line break is NOT a clause boundary: the spec is hard-wrapped at ~80
+/// columns, so a claim split over two lines stays one clause
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the old split on '\n' let the
+/// exact historical claim back in wrapped -- "The re-check closes / on
+/// Unix stays open there" -- because neither half carries "closes" and
+/// "unix" together). Newlines are joined to spaces before the
+/// sentence-terminator split, and every clause is whitespace-normalized
+/// (split_whitespace + join), so wrapping is invisible to the helpers.
+/// (The old ".\n" / "!\n" / "?\n" replaces are gone: after the join no
+/// newline remains for them to match.)
 fn spec_clauses(lower: &str) -> Vec<String> {
     lower
+        .replace('\n', " ")
         .replace(". ", "\n")
-        .replace(".\n", "\n")
         .replace("! ", "\n")
-        .replace("!\n", "\n")
         .replace("? ", "\n")
-        .replace("?\n", "\n")
         .replace(';', "\n")
         .split('\n')
-        .map(|clause| clause.to_string())
+        .map(|clause| clause.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
 }
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: whitespace-normalized text for
+/// the verbatim pin below: every run of whitespace (spaces, newlines
+/// from the spec's ~80-column hard wrap, tabs) collapses to one space,
+/// so a reflow can never defeat the pin.
+fn spec_normalized(spec: &str) -> String {
+    spec.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the corrected post-creation
+/// residual sentence, pinned verbatim (after whitespace normalization)
+/// in `assert_store_spec_acl_residual`. The whole corrected BULLET was
+/// considered first and rejected: the bullet also carries the
+/// "(it forbids `unsafe` in its own code ...)" parenthetical, which the
+/// L8 design explicitly permits rewording as an accurate cross-reference
+/// ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`", the probe's
+/// passing case), so a whole-bullet verbatim pin would refuse accurate
+/// prose the gate must accept. This sentence is the largest verbatim
+/// unit compatible with that allowance: any drift in the corrected
+/// claim fails the gate without editing the gate.
+const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
+    "The post-creation temp-name swap stays open there, the same residual as on Windows: ",
+    "the CLI's re-check catches only a swap that happened before the temp file was created, ",
+    "and what closes the post-creation swap on Linux is the root's mode-bit refusal -- ",
+    "`Store::open` refuses a group- or world-writable root, so another user cannot plant ",
+    "the temp name inside the root."
+);
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: the false "closes the window on Unix"
 /// claim, in every wording the gate must catch. The old
 /// `!spec.contains("closes on Unix")` pin caught one capitalisation of one
 /// wording only, and even a three-needle list misses combinations ("closes
 /// the window on every Unix" passed the first revision of this fix -- the
-/// fix-level control FC1a caught it). The claim is therefore matched on
-/// its shape, per clause: a clause ties "closes" to "unix" with a window
-/// or a scope word ("the window", "every", "all", "each") or with the
-/// direct "closes on unix" adjacency. That covers "closes the window on
-/// Unix" (with or without "That"), "closes on every Unix", "closes the
-/// window on every Unix" and "closes on Unix", in any capitalisation (the
-/// spec is lowercased first). The corrected wording ("what closes the
-/// post-creation swap on Linux is the root's mode-bit refusal") has no
-/// "unix" and matches nothing, and an unrelated "closes ... on Unix"
-/// clause without a window or scope word does not match either. ("The
-/// window" is matched with its article so the OS name "Windows" does not
-/// count.)
+/// fix-level control FC1a caught it). The claim is matched on its shape,
+/// per clause (clauses are whitespace-normalized and line breaks are not
+/// boundaries -- see `spec_clauses`). Two arms:
+/// - "closes" + a platform needle ("unix", "macos", "darwin") anywhere
+///   in the clause, with NO scope word required (the historical claim
+///   had no "window" word; the old SCOPE list -- "the window", "every",
+///   "all", "each" -- is gone, which also removes the substring false
+///   positives it caused, e.g. "everyone" containing "every"). That
+///   covers "closes the window on Unix" (with or without "That"),
+///   "closes on every Unix", "closes the window on every Unix",
+///   "closes on Unix", "Closes the Unix window", and "The re-check
+///   closes the window on macOS", in any capitalisation (the spec is
+///   lowercased first). The corrected wording ("what closes the
+///   post-creation swap on Linux is the root's mode-bit refusal") has
+///   no "unix" / "macos" / "darwin" and matches nothing.
+/// - "closed" / "closing" + "on unix" / "on macos" / "on darwin" later
+///   in the same clause, in that order. The bare "closed" + platform
+///   co-occurrence is deliberately NOT used: the shipped spec's own
+///   accurate sentence ("the Win32 `GetFileInformationByHandle` route
+///   is closed too ... the other non-Unix `root_identity` arm",
+///   `docs/spec/store.md:117`) carries "closed" and "unix" in one
+///   clause, so bare co-occurrence would refuse the shipped spec. The
+///   "on <platform>" tie is what distinguishes the closure claim
+///   ("The window is closed on Unix by the re-check") from that
+///   sentence ("closed too", no "on <platform>" after it).
+///
+/// Known limits, by design: a claim that hides the object behind a
+/// pronoun ("the re-check closes it") or splits the re-check and the
+/// "closes" across two clauses is not caught; the positive pin on the
+/// root's mode-bit refusal -- and the verbatim pin on the corrected
+/// sentence in `assert_store_spec_acl_residual` -- is the backstop.
 fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
-    const SCOPE: [&str; 5] = ["the window", "every", "all", "each", "closes on unix"];
+    const PLATFORM: [&str; 3] = ["unix", "macos", "darwin"];
+    const PLATFORM_ON: [&str; 3] = ["on unix", "on macos", "on darwin"];
     let lower = spec.to_lowercase();
     spec_clauses(&lower).iter().any(|clause| {
-        clause.contains("closes")
-            && clause.contains("unix")
-            && SCOPE.iter().any(|word| clause.contains(word))
+        (clause.contains("closes") && PLATFORM.iter().any(|platform| clause.contains(platform)))
+            || ["closed", "closing"].iter().any(|verb| {
+                clause
+                    .split(*verb)
+                    .skip(1)
+                    .any(|rest| PLATFORM_ON.iter().any(|platform| rest.contains(platform)))
+            })
     })
 }
 
@@ -1720,9 +1789,13 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// `catch_unwind`, and the probe asserts on the panic message, so a
 /// failure lands at the intended assertion, not at some other pin. Every
 /// rewording keeps the corrected wording ("root's mode-bit refusal",
-/// "policy choice", "not because it is technically impossible") intact,
-/// so the
-/// only assertion that can fail is the intended one.
+/// "policy choice", "not because it is technically impossible") intact.
+/// The closure wordings are inserted inside the corrected sentence, so
+/// they also break the verbatim pin -- but the closure pin is asserted
+/// first, so the observed failure is still the closure pin.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the closure wordings also
+/// cover the bare "closes on Unix" adjacency, a line-wrapped insertion,
+/// and OS-named claims -- "macOS", "Darwin", and "closed on Unix".)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1736,6 +1809,18 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "Closes the window on Unix",
         "The re-check closes on every Unix",
         "The re-check closes the window on every Unix",
+        // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the three gaps the
+        // review names -- bare adjacency, line-wrapped insertion,
+        // OS-named closure claim -- plus the row's four wrapped
+        // variants (V1 is the exact historical claim split over a
+        // line break; V4 uses "closed", not "closes").
+        "The re-check closes on Unix",
+        "The re-check closes\non Unix stays open there",
+        "Closes the Unix window",
+        "The re-check closes the window on macOS",
+        "The window is closed on Unix by the re-check",
+        "Closes the window\non Unix",
+        "The window is closed on Darwin by the re-check",
     ] {
         let mutated = spec.replacen(
             "stays open there, the same residual as on Windows",
@@ -1746,13 +1831,34 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
             mutated, spec,
             "probe setup: the '{wording}' rewording must change the spec"
         );
-        let message = gate_failure_message(&mutated)
-            .expect("gate must fail on the reworded Unix-closure claim");
+        let message = gate_failure_message(&mutated).unwrap_or_else(|| {
+            panic!("gate must fail on the reworded Unix-closure claim '{wording}'")
+        });
         assert!(
             message.contains("must not keep the false 'closes on Unix' claim"),
             "gate must fail at the closure pin on '{wording}', got: {message}"
         );
     }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the same wrapped claim,
+    // appended at the end of the spec, far from the corrected sentence's
+    // "closes" -- this isolates the clause-join half of the fix: with
+    // the old '\n' split the claim is two clauses and neither half
+    // carries "closes" and "unix" together, so only the join catches it.
+    // (The anchor insertions above sit next to the corrected sentence's
+    // own "closes", so the helper arms alone catch them even without
+    // the join; this case proves the join itself.)
+    let mutated = format!("{spec}\nThe re-check closes\non Unix stays open there.\n");
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the appended wrapped claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .unwrap_or_else(|| panic!("gate must fail on the appended wrapped claim"));
+    assert!(
+        message.contains("must not keep the false 'closes on Unix' claim"),
+        "gate must fail at the closure pin on the appended wrapped claim, got: {message}"
+    );
 
     // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check-post-creation
     // claim, reworded -- each must fail the gate at the new negative

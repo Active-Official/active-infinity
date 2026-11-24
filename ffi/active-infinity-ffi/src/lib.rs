@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use active_infinity::{
-    content_hash, decode, decode_with, encode, validate, validate_canonical, DecodeOpts, Limits,
+    content_hash, decode, decode_with, encode, encode_with_limits, validate, validate_canonical,
+    DecodeOpts, Limits,
 };
 
 /// ABI version. Bumped only for an incompatible layout or calling change.
@@ -805,7 +806,7 @@ pub unsafe extern "C" fn active_infinity_decode_with_limits(
             ..DecodeOpts::default()
         };
         match decode_with(bytes, lenient)
-            .and_then(|module| encode(&module))
+            .and_then(|module| encode_with_limits(&module, limits))
             .and_then(|canonical| validate_canonical(&canonical, limits).map(|_| canonical))
         {
             // SAFETY: forwarded caller contract for `out`/`out_len`.

@@ -40,10 +40,14 @@
 //! assertion.
 
 use active_infinity::{
-    decode, decode_with, encode, encode_into_with_limits, encode_with_limits, validate,
+    decode, decode_with, encode, encode_into_with_limits, encode_with_limits, hash_image, validate,
     validate_with, AnnotationKind, Constraint, DecodeOpts, Error, InfinityModule, Inode,
-    InterpPart, Limits, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, Section,
-    TypeSpec, UnOp, UnitTag, Validated,
+    InterpPart, Limits, PatchOp, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes,
+    Section, TypeSpec, UnOp, UnitTag, Validated,
+};
+
+use active_infinity::stream::{
+    apply_delta, encode_stream, DeltaOp, Frame, FrameKind, StreamDecoder,
 };
 
 /// Assert `result` is the `Limit` refusal for `kind` / `limit`.
@@ -1596,4 +1600,545 @@ fn r2_inf_enc02_r1_f2_strict_decoded_budget_within_budget_round_trips() {
         .expect("R1-F2: 2 x 400 KiB decoded bytes fit the strict 1 MiB ceiling");
     decode_with(&bytes, DecodeOpts::paranoid())
         .expect("R1-F2: the within-budget image must decode under paranoid limits");
+}
+
+// ---- R2-INF-ENC-02 review round 2 (rework round 3) ---------------------
+// Finding 1 (HIGH): the delta-generation leg of `StreamDecoder`
+// re-encoded under `Limits::default()`; finding 3 (MEDIUM): only
+// `Inode::Str` was pinned at encode, so the other mirror arms were
+// untested. The tests below pin both, plus the F1+F2 intersection
+// (see `tests/decode_budget_tests.rs`).
+
+/// A module whose only content is a `Null` root plus `n` provenance
+/// entries (`key: "k{i:05}"`, `Text("v")`): prov bytes are
+/// `96 + 16 * n`, so 4000 entries (64,096 B) fit the default 64 KiB
+/// provenance ceiling while 5000 (80,096 B) exceed it.
+fn provenance_module(n: usize) -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    let entries: Vec<ProvEntry> = (0..n)
+        .map(|i| ProvEntry {
+            key: format!("k{i:05}"),
+            value: ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    m.set_provenance(Some(Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_r2_stream_delta_generation_uses_receiver_limits() {
+    // R2-INF-ENC-02 review round 2, finding 1 (HIGH): after
+    // `apply_delta_with_limits` merged under the receiver's ceilings, the
+    // generation image was produced by `encode_with` (default limits) and
+    // only afterwards validated under `self.limits` -- so a receiver built
+    // with `max_prov_bytes = 1 MiB` accepted a 5000-entry module as a
+    // first generation and refused every delta generation of it with the
+    // default 64 KiB ceiling. The producer in this crate cannot emit
+    // that stream either (`StreamEncoder::push_delta` encodes under the
+    // defaults), so the delta frame is hand-built here in the narrow
+    // string form (`SetProvenance` tag 7; opt strings, timestamp,
+    // parent, entry count, then per entry key + `Text` value), and the
+    // closing `End` carries the hash and size of the image the receiver
+    // must produce under the raised limits. Pre-fix the `End` push
+    // fails with `Limit { kind: "provenance", limit: 65536 }`.
+    let raised = Limits {
+        max_prov_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let base = provenance_module(4000);
+    // Generation 1 fits the default ceiling, so the public producer can
+    // emit it; the receiver raises only `max_prov_bytes`.
+    let frames = encode_stream(&base, 4096)
+        .expect("R2-R1: the 4000-entry base fits the default provenance ceiling");
+    let mut decoder = StreamDecoder::new().with_limits(raised);
+    for frame in &frames {
+        decoder
+            .push(frame)
+            .expect("R2-R1: generation 1 must be accepted");
+    }
+    // The delta: replace the provenance with 5000 entries.
+    let new_entries: Vec<ProvEntry> = (0..5000)
+        .map(|i| ProvEntry {
+            key: format!("k{i:05}"),
+            value: ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    let new_prov = Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: new_entries,
+    };
+    let updated = apply_delta(&base, &[DeltaOp::SetProvenance(Some(new_prov.clone()))])
+        .expect("R2-R1: the merge must succeed");
+    let new_image = encode_with_limits(&updated, raised)
+        .expect("R2-R1: the updated module fits the raised ceiling");
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.push(7); // SetProvenance
+    payload.push(1); // Some
+    payload.push(1); // producer: Some
+    payload.extend_from_slice(&5u16.to_le_bytes());
+    payload.extend_from_slice(b"probe");
+    payload.push(0); // model: None
+    payload.push(0); // tool: None
+    payload.extend_from_slice(&0u64.to_le_bytes()); // timestamp_ms
+    payload.push(0); // parent: None
+    payload.extend_from_slice(&(new_prov.entries.len() as u32).to_le_bytes());
+    for entry in &new_prov.entries {
+        payload.extend_from_slice(&(entry.key.len() as u16).to_le_bytes());
+        payload.extend_from_slice(entry.key.as_bytes());
+        payload.push(0); // ProvValue::Text
+        let ProvValue::Text(text) = &entry.value else {
+            unreachable!("R2-R1: the fixture only builds Text values");
+        };
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+    }
+    let sequence = frames.len() as u64;
+    decoder
+        .push(&Frame::new(FrameKind::Delta, sequence, payload))
+        .expect("R2-R1: the delta frame must be accepted");
+    let mut end = Vec::new();
+    end.extend_from_slice(&hash_image(&new_image).expect("R2-R1: the new image must hash"));
+    end.extend_from_slice(&(new_image.len() as u64).to_le_bytes());
+    decoder
+        .push(&Frame::new(FrameKind::End, sequence + 1, end))
+        .expect("R2-R1: the delta generation under raised limits must be accepted");
+    let module = decoder
+        .module()
+        .expect("R2-R1: the decoder holds the updated module");
+    assert_eq!(
+        module
+            .provenance()
+            .expect("R2-R1: the module carries provenance")
+            .entries
+            .len(),
+        5000
+    );
+    assert_eq!(
+        decoder.image().expect("R2-R1: the decoder holds the image"),
+        new_image.as_slice()
+    );
+}
+
+// ---- Finding 3 (MEDIUM): one encode-side pin per mirror arm ----------
+// Each fixture shares one payload across many nodes/entries, so the
+// per-use decoded charge exceeds the strict 1 MiB budget while every
+// other strict ceiling still passes (the heap/table charge counts the
+// shared payload once). `check_prepared_decoded_budget` runs last, so
+// a fixture tripping any other ceiling would fail here with that
+// ceiling's kind instead -- the assertion is the pin.
+
+#[test]
+fn r2_inf_enc02_r2_f2_blob_payload_charged_per_blob_node() {
+    // Two `Blob` nodes sharing one 600 KiB payload charge
+    // 2 x (600 KiB + 24 B media type) = 1,228,848 decoded bytes; the
+    // blob table holds one deduped 614,400-byte entry (under the strict
+    // 1 MiB `blob bytes` ceiling) and each node's declared size is
+    // 614,400 (under `blob size`).
+    let payload = vec![0xABu8; 600 << 10];
+    let hash = *blake3::hash(&payload).as_bytes();
+    let mut m = InfinityModule::new();
+    let first = m.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload.clone()),
+    });
+    let second = m.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(payload),
+    });
+    let root = m.push(Inode::Array {
+        elements: vec![first, second],
+    });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_unit_name_charged_per_quantity_node() {
+    // One 32 KiB named unit shared by 40 `Quantity` nodes charges
+    // 40 x 32 KiB = 1,310,720 decoded bytes; the units table holds one
+    // entry and the string heap holds nothing for it (unit names are
+    // not interned as strings), so no other strict ceiling trips.
+    let name = "u".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let value = m.push(Inode::Int(1));
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Quantity {
+            value,
+            unit: UnitTag::Named(name.clone()),
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_table_field_charged_per_field() {
+    // 100 `Table` nodes each carrying one field with the same 32 KiB
+    // name charge 100 x (32 B tuple + 32 KiB) = 3,280,000 decoded
+    // bytes; the name is interned once (32 KiB of string bytes).
+    let name = "f".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let value = m.push(Inode::Null);
+    let mut elems = Vec::new();
+    for _ in 0..100 {
+        elems.push(m.push(Inode::Table {
+            fields: vec![(name.clone(), value)],
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_secret_charged_per_secret_node() {
+    // Two `Secret` nodes sharing 600 KiB of secret bytes charge
+    // 2 x 600 KiB = 1,228,800 decoded bytes. This arm cannot be pinned
+    // under `Limits::strict()` itself: the secret-bytes ceiling there
+    // is 64 KiB, and it charges the same per-node bytes the decoded
+    // budget charges, so it always fires first (16x tighter). The
+    // profile here raises only `max_secret_bytes` (to 2 MiB) and keeps
+    // the strict 1 MiB decoded budget, so the refusal is the mirror's,
+    // not the secret ceiling's.
+    let limits = Limits {
+        max_secret_bytes: 2 << 20,
+        ..Limits::strict()
+    };
+    let mut m = InfinityModule::new();
+    let first = m.push(Inode::Secret(SecretBytes::new(vec![b'x'; 600 << 10])));
+    let second = m.push(Inode::Secret(SecretBytes::new(vec![b'x'; 600 << 10])));
+    let root = m.push(Inode::Array {
+        elements: vec![first, second],
+    });
+    m.set_root(Some(root));
+    expect_limit(encode_with_limits(&m, limits), "decoded bytes", 1 << 20);
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_env_name_charged_per_env_node() {
+    // 40 `Env` nodes sharing one 32 KiB name charge
+    // 40 x 32 KiB = 1,310,720 decoded bytes; the name is interned once.
+    let name = "e".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Env {
+            name: name.clone(),
+            default: None,
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_interpolate_literal_charged_per_part() {
+    // 40 `Interpolate` nodes each carrying one literal part with the
+    // same 32 KiB string charge 40 x 32 KiB = 1,310,720 decoded bytes;
+    // the literal is interned once.
+    let literal = "l".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Interpolate {
+            parts: vec![InterpPart::Literal(literal.clone())],
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_constrained_charged_per_item() {
+    // Enum: 40 `Constrained` nodes each carrying the same 32 KiB enum
+    // item charge 40 x 32 KiB = 1,310,720 decoded bytes; the item is
+    // interned once.
+    let item = "c".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let target = m.push(Inode::Null);
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Constrained {
+            target,
+            constraint: Constraint::Enum(vec![item.clone()]),
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+    // Pattern: the same shape charges the pattern string once per node.
+    let mut m = InfinityModule::new();
+    let target = m.push(Inode::Null);
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Constrained {
+            target,
+            constraint: Constraint::Pattern(item.clone()),
+        }));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_patch_path_charged_per_op() {
+    // Set: 40 `Patch` nodes with the same 32 KiB path charge
+    // 40 x 32 KiB = 1,310,720 decoded bytes; the path is interned once.
+    let path = "p".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let target = m.push(Inode::Null);
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Patch(PatchOp::Set {
+            path: path.clone(),
+            value: target,
+        })));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+    // Rename: the same shape charges both paths once per node,
+    // 40 x 2 x 32 KiB = 2,621,440 decoded bytes.
+    let mut m = InfinityModule::new();
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::Patch(PatchOp::Rename {
+            from: path.clone(),
+            to: path.clone(),
+        })));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_schema_field_charged_per_item() {
+    // Enum: 40 `SchemaField` nodes each naming the same 32 KiB enum
+    // item charge 40 x 32 KiB = 1,310,720 decoded bytes; the item is
+    // interned once.
+    let item = "s".repeat(32 << 10);
+    let mut m = InfinityModule::new();
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::SchemaField(SchemaFieldSpec {
+            typ: TypeSpec::Enum(vec![item.clone()]),
+            min: None,
+            max: None,
+            min_len: None,
+            max_len: None,
+            pattern: None,
+            default: None,
+            deprecated: None,
+        })));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+    // Deprecated: the same shape charges the deprecation note once
+    // per field.
+    let mut m = InfinityModule::new();
+    let mut elems = Vec::new();
+    for _ in 0..40 {
+        elems.push(m.push(Inode::SchemaField(SchemaFieldSpec {
+            typ: TypeSpec::String,
+            min: None,
+            max: None,
+            min_len: None,
+            max_len: None,
+            pattern: None,
+            default: None,
+            deprecated: Some(item.clone()),
+        })));
+    }
+    let root = m.push(Inode::Array { elements: elems });
+    m.set_root(Some(root));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_annotation_charged_per_annotation() {
+    // `prepare` dedups identical annotations, so the fixtures use
+    // distinct prose: 1000 `Intent` annotations of 1048 bytes each
+    // charge 1000 x (40 B struct + 1048 B) = 1,088,000 decoded bytes,
+    // while the string heap holds 1,048,000 bytes (under the strict
+    // 1 MiB `string bytes` ceiling) and the annotation count (1000) is
+    // under the strict 4096 ceiling.
+    let mut m = InfinityModule::new();
+    let node = m.push(Inode::Null);
+    m.set_root(Some(node));
+    for i in 0..1000 {
+        let intent = format!("a{i:04}");
+        let intent = format!("{intent}{}", "x".repeat(1048 - intent.len()));
+        m.annotate(node, AnnotationKind::Intent(intent));
+    }
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+    // Constraint: the same shape charges the constraint source once
+    // per annotation. The expression target is a second node: an
+    // annotation whose expr is the node it annotates is a self-cycle.
+    let mut m = InfinityModule::new();
+    let node = m.push(Inode::Null);
+    let expr = m.push(Inode::Null);
+    let root = m.push(Inode::Array {
+        elements: vec![node, expr],
+    });
+    m.set_root(Some(root));
+    for i in 0..1000 {
+        let source = format!("s{i:04}");
+        let source = format!("{source}{}", "x".repeat(1048 - source.len()));
+        m.annotate(node, AnnotationKind::Constraint { source, expr });
+    }
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_binding_charged_per_binding() {
+    // 1000 bindings with distinct 1000-byte names, all to one node,
+    // charge 1000 x (24 B + 32 B + 1000 B) = 1,056,000 decoded bytes;
+    // the string heap holds 1,000,000 bytes (under the strict 1 MiB
+    // `string bytes` ceiling) and the binding count (1000 + root) is
+    // under the strict 4096 ceiling.
+    let mut m = InfinityModule::new();
+    let target = m.push(Inode::Null);
+    m.set_root(Some(target));
+    for i in 0..1000 {
+        let name = format!("b{i:06}");
+        let name = format!("{name}{}", "x".repeat(1000 - name.len()));
+        m.bind(name, target);
+    }
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_provenance_charged_per_entry() {
+    // Two provenance entries sharing one 600 KiB `Text` value charge
+    // 2 x (2 B key + 600 KiB + 64 B entry struct) = 1,228,932 decoded
+    // bytes; the value is interned once (614,400 string bytes), the
+    // section itself is 96 + 2 x 16 = 128 bytes (under the strict
+    // 16 KiB `provenance` ceiling), and the working-bytes projection
+    // (1,228,932) is under the strict 8 MiB ceiling.
+    let text = "t".repeat(600 << 10);
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    let entries: Vec<ProvEntry> = ["k0", "k1"]
+        .into_iter()
+        .map(|key| ProvEntry {
+            key: key.to_string(),
+            value: ProvValue::Text(text.clone()),
+        })
+        .collect();
+    m.set_provenance(Some(Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r2_f2_extension_charged_per_extension() {
+    // Two extensions (distinct tags) sharing one 600 KiB payload charge
+    // 2 x (32 B tuple + 600 KiB) = 1,228,864 decoded bytes; there is no
+    // per-payload extension ceiling, and the image (~1.2 MiB) is under
+    // the strict 8 MiB `total bytes` ceiling.
+    let payload = vec![0xEAu8; 600 << 10];
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    m.add_extension(1, payload.clone());
+    m.add_extension(2, payload);
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
 }

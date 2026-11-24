@@ -42,7 +42,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::canonical::remap_node;
-use crate::encode::{encode_with, hash_image};
+use crate::encode::{encode_into_with_opts_limits, encode_with, hash_image};
 use crate::error::{Error, Result};
 use crate::ir::{Annotation, AnnotationKind, InfinityModule, NodeId, Provenance};
 use crate::layout::{
@@ -1724,12 +1724,15 @@ impl StreamDecoder {
                     // `drop_unreachable` opt-in stays as a safety net for
                     // the other ops (a `RemoveBinding` or `SetRoot` can
                     // still orphan a subtree, INF-04).
-                    let image = encode_with(
+                    let mut image = Vec::new();
+                    encode_into_with_opts_limits(
                         &updated,
+                        &mut image,
                         EncodeOpts {
                             drop_unreachable: true,
                             ..EncodeOpts::default()
                         },
+                        self.limits,
                     )
                     .map_err(delta_fault)?;
                     if image.len() > estimate {

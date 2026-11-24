@@ -1115,3 +1115,76 @@ fn r2_dec03r2_provenance_projection_includes_producer_model_tool() {
         "the refusal must name the provenance-projection leg, got {err}"
     );
 }
+
+// ---- R2-INF-ENC-02 review round 2 (rework round 3), finding 3 -------
+// (a) FX1's raise means nothing now pins that `encode()` (default
+// profile) refuses the 5000 x 64 KiB bomb that `decode()` refuses --
+// the round's headline invariant. (b) No test decoded an image whose
+// charge exceeds the default 256 MiB with `verify_canonical: true`
+// under a raised budget (`with_budget()` always sets it false) -- the
+// exact F1+F2 interaction: the proof re-encodes at 327,680,000 B
+// against a 512 MiB raise, and the decode materialises the same.
+
+/// One 64 KiB string referenced by `n` `Str` nodes under one array
+/// root, as a module (the image form is `shared_string_image(n)`).
+fn shared_string_module(n: u32) -> InfinityModule {
+    let shared = "s".repeat(64 * 1024);
+    let mut module = InfinityModule::new();
+    let mut elems = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        elems.push(module.push(Inode::Str(shared.clone())));
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    module
+}
+
+#[test]
+fn inf01_shared_string_encode_refuses_the_default_budget() {
+    // 5000 x 64 KiB = 327,680,000 decoded bytes from a ~246 KiB image:
+    // `encode()` (default 256 MiB budget) must refuse with the
+    // decoder's kind and limit, exactly as `decode()` refuses the
+    // image. The string itself is interned once (64 KiB of string
+    // bytes), so no other default ceiling trips.
+    match encode(&shared_string_module(5000)) {
+        Err(active_infinity::Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "decoded bytes");
+            assert_eq!(limit, 256 << 20);
+        }
+        Err(other) => panic!(
+            "encode of the 5000 x 64 KiB bomb must refuse with decoded bytes/268435456, got {other:?}"
+        ),
+        // Do not Debug-print the Ok side: the image is ~246 KiB.
+        Ok(_) => panic!("encode of the 5000 x 64 KiB bomb must refuse, got Ok"),
+    }
+}
+
+#[test]
+fn inf01_shared_string_decodes_with_canonical_proof_under_raised_budget() {
+    // The F1+F2 intersection: the image charges 327,680,000 decoded
+    // bytes (over the default 256 MiB), so the canonical proof inside
+    // `decode_with` must re-encode it under the caller's 512 MiB raise
+    // (F1) and the decode must materialise it under the same raise
+    // (F2). `with_budget()` always sets `verify_canonical: false`, so
+    // the opts are written out here.
+    let image = shared_string_image(5000);
+    let decoded = decode_with(
+        &image,
+        DecodeOpts {
+            limits: Limits {
+                max_decoded_bytes: 512 << 20,
+                ..Limits::default()
+            },
+            verify_hash: true,
+            verify_canonical: true,
+        },
+    )
+    .expect("raised budget with canonical proof decodes");
+    let mut decoded_bytes = 0usize;
+    for node in decoded.nodes() {
+        if let Inode::Str(s) = node {
+            decoded_bytes += s.len();
+        }
+    }
+    assert_eq!(decoded_bytes, 5000 * 64 * 1024);
+}

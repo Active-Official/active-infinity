@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 use crate::layout::Limits;
 #[cfg(feature = "signatures")]
 use crate::SignedImage;
-use crate::{encode, validate::validate_canonical, Error, InfinityModule, Result};
+use crate::{encode_with_limits, validate::validate_canonical, Error, InfinityModule, Result};
 
 /// Temporary slots a single put may try before giving up. Each attempt is an
 /// exclusive create, so an occupied slot costs one failed open, never a write.
@@ -206,7 +206,7 @@ impl Store {
 
     /// Encode and store a module.
     pub fn put_module(&self, module: &InfinityModule) -> Result<[u8; 32]> {
-        self.put(&encode(module)?)
+        self.put(&encode_with_limits(module, self.limits)?)
     }
 
     /// Get an object by hash.

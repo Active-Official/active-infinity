@@ -883,3 +883,67 @@ fn alloc_gen_refuses_a_null_generation_out() {
         "a null generation out-pointer is refused"
     );
 }
+
+/// R2-INF-ENC-02 review round 2, finding 2 (MEDIUM):
+/// `active_infinity_decode_with_limits` decoded leniently under the
+/// caller's limits and then re-encoded with `encode()` (defaults), so
+/// any raised ceiling produced a spurious `infinity/limit` naming the
+/// default value. A 5000-entry provenance image (80,096 prov bytes)
+/// under a `max_prov_bytes = 1 MiB` ceiling must decode with status 0
+/// and re-encode to its own canonical bytes. Pre-fix the call fails
+/// with `infinity/limit` (`"provenance"` 65536).
+#[test]
+fn decode_with_limits_admits_a_raised_provenance_ceiling() {
+    let mut module = active_infinity::InfinityModule::new();
+    let root = module.push(active_infinity::Inode::Null);
+    module.set_root(Some(root));
+    let entries: Vec<active_infinity::ProvEntry> = (0..5000)
+        .map(|i| active_infinity::ProvEntry {
+            key: format!("k{i:05}"),
+            value: active_infinity::ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    module.set_provenance(Some(active_infinity::Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    let bytes = active_infinity::encode_with_limits(
+        &module,
+        active_infinity::Limits {
+            max_prov_bytes: 1 << 20,
+            ..active_infinity::Limits::default()
+        },
+    )
+    .expect("5000-entry image fits the raised ceiling");
+    let mut limits = default_limits();
+    limits.max_prov_bytes = 1 << 20;
+    let mut out = vec![0u8; bytes.len()];
+    let mut out_len = out.len();
+    // SAFETY: buffers follow the contract; `limits` is a valid struct.
+    let status = unsafe {
+        active_infinity_decode_with_limits(
+            bytes.as_ptr(),
+            bytes.len(),
+            &limits,
+            out.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "raised ceiling must admit the image: {}",
+        last_error()
+    );
+    assert_eq!(out_len, bytes.len());
+    assert_eq!(&out[..out_len], &bytes[..]);
+    // The output is a canonical image under the same limits.
+    // SAFETY: `out` is a readable buffer; `limits` is a valid struct.
+    let status =
+        unsafe { active_infinity_validate_with_limits(out.as_ptr(), out_len, &limits) };
+    assert_eq!(status, 0, "output must validate: {}", last_error());
+}

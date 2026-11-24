@@ -1683,7 +1683,8 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
 ///   (with or without "That"), "closes on every Unix", "closes the
 ///   window on every Unix", "closes on Unix", "Closes the Unix window",
 ///   and "The re-check closes the window on macOS", in any capitalisation
-///   (the spec is lowercased first). The corrected wording ("what closes
+///   (the spec is lowercased first; the appended all-capitals probe case
+///   pins this, row 1280, F4). The corrected wording ("what closes
 ///   the post-creation swap on Linux is the root's mode-bit refusal") has
 ///   "linux" first after "closes" and matches nothing -- and neither does
 ///   accurate prose that names Unix only in a contrast ("The re-check
@@ -1778,7 +1779,9 @@ fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
 /// presents the unsafe ban as the technical block on the DACL read. A bare
 /// cross-reference ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`")
 /// names the attribute without claiming it blocks anything, so it passes,
-/// even in the DACL paragraph itself.
+/// even in the DACL paragraph itself -- and the probe pins the stronger
+/// same-clause form (an accurate cross-reference in a clause that also
+/// carries `dacl`), row 1280, F4.
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the triple the L8 revision used
 /// -- the literal `forbid(unsafe_code)` AND `dacl` AND one of 11 blocking
 /// words, all in one clause -- was simultaneously over- and
@@ -1907,6 +1910,16 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// are unaffected" (the old "all" substring), and the truthful denial.
 /// The first and fourth failed pre-fix; the second and third passed
 /// pre-fix already and are pinned against a future regression.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: rows (a)-(c) of the review
+/// were already covered -- the bare "closes on Unix" adjacency, the
+/// wrapped insertions, and the macOS/Darwin wordings are all in the
+/// loop above -- so this row adds only the two genuine gaps: (d) the
+/// all-capitals closure wording, appended so the lowercasing is proven
+/// on the wording's own text, and (e) an accurate cross-reference in
+/// the SAME clause as "dacl", as a fifth negative control -- the
+/// probe's old cross-reference passed trivially because its clause
+/// carries no dacl. The "prevents" residual is a separate row, 1295,
+/// and is not fixed here.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1969,6 +1982,30 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     assert!(
         message.contains("must not keep the false 'closes on Unix' claim"),
         "gate must fail at the closure pin on the appended wrapped claim, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: the same closure claim in
+    // all capitals, appended at the end of the spec -- this isolates
+    // the lowercasing half of the fix: the helpers lowercase the spec
+    // before matching ("in any capitalisation", closure helper doc),
+    // but no probe case exercised it -- the loop's closest case,
+    // "Closes the window on Unix", is sentence-case only. The append
+    // (not the anchor loop) is deliberate: an anchor insertion would
+    // sit in a clause that also carries the corrected sentence's
+    // "post-creation swap", and the wording's own "re-check closes"
+    // would trip the recheck pin too (scratch D-UPPER-ANCHOR) -- the
+    // append proves the closure pin catches the wording on its own
+    // text, far from the corrected sentence's "closes".
+    let mutated = format!("{spec}\nTHE RE-CHECK CLOSES THE WINDOW ON UNIX\n");
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the uppercase closure claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .unwrap_or_else(|| panic!("gate must fail on the uppercase Unix-closure claim"));
+    assert!(
+        message.contains("must not keep the false 'closes on Unix' claim"),
+        "gate must fail at the closure pin on the uppercase claim, got: {message}"
     );
 
     // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check-post-creation
@@ -2045,11 +2082,19 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     // the SCOPE list that refused them ("everyone" containing "every",
     // "installs" containing "all") was removed by row 1277 -- and are
     // pinned here so no future pin reintroduces them.
+    // (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: a fifth control -- the
+    // accurate cross-reference in the SAME clause as "dacl". The
+    // probe's old cross-reference case passes trivially because its
+    // clause carries no dacl; this one carries the ban and the object
+    // in one clause with no cue, so it passes only because the pin
+    // needs all three. The armed twin -- the same clause with
+    // "impossible" -- is caught; see the scratch run.)
     for wording in [
         "The re-check closes on Linux, but on Unix a chmod +a \"everyone allow write\" grant leaves 0755 and is still accepted",
         "On Unix the Windows ACL model is invisible too",
         "On Unix installs are unaffected",
         "(the DACL read is skipped, not because of forbid(unsafe_code))",
+        "The DACL read is declined (see `#![forbid(unsafe_code)]` in `src/lib.rs:61`) as a policy choice",
     ] {
         let mutated = format!("{spec}\n{wording}\n");
         assert_ne!(

@@ -41,9 +41,9 @@
 
 use active_infinity::{
     decode, decode_with, encode, encode_into_with_limits, encode_with_limits, validate,
-    AnnotationKind, Constraint, DecodeOpts, Error, InfinityModule, Inode, InterpPart, Limits,
-    ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, Section, TypeSpec, UnOp,
-    UnitTag, Validated,
+    validate_with, AnnotationKind, Constraint, DecodeOpts, Error, InfinityModule, Inode,
+    InterpPart, Limits, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, Section,
+    TypeSpec, UnOp, UnitTag, Validated,
 };
 
 /// Assert `result` is the `Limit` refusal for `kind` / `limit`.
@@ -1441,4 +1441,159 @@ fn r2_inf_enc02_control_tiny_round_trips() {
         decoded.structurally_eq(&m),
         "R2-INF-ENC-02: the tiny round-trip must preserve the module"
     );
+}
+
+// ---- ENC-02 formal-review rework round 1 (F1 + F2) ----------------------
+// Probe-first: these tests FAIL on the pre-rework tree (LEG 06) with the
+// reviewer's exact refusals, and pass once F1/F2 are fixed (LEG 11).
+
+/// F1 probe module: 5,000 provenance entries under a raised
+/// `max_prov_bytes` (1 MiB). Default `encode()` refuses it
+/// (`"provenance"` 65,536); `encode_with_limits` admits it.
+fn r1_f1_prov_module() -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    let entries: Vec<ProvEntry> = (0..5000)
+        .map(|i| ProvEntry {
+            key: format!("k{i:05}"),
+            value: ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    m.set_provenance(Some(Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_r1_f1_raised_prov_limit_round_trips_with_canonical_proof() {
+    // R2-INF-ENC-02 review round 1, F1 (HIGH): `Validated::new` decoded
+    // with the caller's limits but re-encoded the canonical proof with
+    // `Limits::default()`, so a raised-limit image was refused by its own
+    // decode with `Limit { kind: "provenance", limit: 65536 }`. The proof
+    // must run under the caller's limits (docs/spec/layout.md:808-810).
+    let limits = Limits {
+        max_prov_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let m = r1_f1_prov_module();
+    let bytes = encode_with_limits(&m, limits)
+        .expect("R1-F1: 5,000 provenance entries fit a 1 MiB provenance ceiling");
+    // Control: the lenient path never failed -- the refusal lived in the
+    // canonical proof, not in the decode.
+    decode_with(
+        &bytes,
+        DecodeOpts {
+            limits,
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("R1-F1: the raised-limit image must decode without the proof");
+    let opts = DecodeOpts {
+        limits,
+        verify_canonical: true,
+        ..DecodeOpts::default()
+    };
+    decode_with(&bytes, opts).expect(
+        "R1-F1: the raised-limit image must decode with verify_canonical: true under the same limits",
+    );
+    validate_with(&bytes, opts).expect(
+        "R1-F1: the raised-limit image must validate with verify_canonical: true under the same limits",
+    );
+}
+
+#[test]
+fn r2_inf_enc02_r1_f1_raised_string_limit_round_trips_with_canonical_proof() {
+    // R1-F1, second shape from the review: a 64 MiB + 1 string under a
+    // raised `max_string_bytes` (128 MiB) was refused by its own decode
+    // with `Limit { kind: "string bytes", limit: 67108864 }`.
+    let limits = Limits {
+        max_string_bytes: 128 << 20,
+        ..Limits::default()
+    };
+    let mut m = InfinityModule::new();
+    let string = m.push(Inode::Str("x".repeat((64 << 20) + 1)));
+    m.set_root(Some(string));
+    let bytes = encode_with_limits(&m, limits)
+        .expect("R1-F1: a 64 MiB + 1 string fits a 128 MiB string ceiling");
+    let opts = DecodeOpts {
+        limits,
+        verify_canonical: true,
+        ..DecodeOpts::default()
+    };
+    decode_with(&bytes, opts).expect(
+        "R1-F1: the raised-limit string image must decode with verify_canonical: true under the same limits",
+    );
+    validate_with(&bytes, opts).expect(
+        "R1-F1: the raised-limit string image must validate with verify_canonical: true under the same limits",
+    );
+}
+
+/// F2 probe module: two `Str` nodes sharing one `size`-byte string, under
+/// one `Array` root. The string is interned once (one string-heap entry)
+/// but the decoded-bytes budget charges it once per use.
+fn r1_f2_shared_string_module(size: usize) -> InfinityModule {
+    let shared = "x".repeat(size);
+    let mut m = InfinityModule::new();
+    let first = m.push(Inode::Str(shared.clone()));
+    let second = m.push(Inode::Str(shared));
+    let root = m.push(Inode::Array {
+        elements: vec![first, second],
+    });
+    m.set_root(Some(root));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_r1_f2_strict_decoded_budget_refused_at_encode() {
+    // R2-INF-ENC-02 review round 1, F2 (HIGH): `max_decoded_bytes` was
+    // the one `Limits` field not enforced at encode. Two `Str` nodes
+    // sharing a 600 KiB string charge 2 x 600 KiB = 1,228,800 decoded
+    // bytes against the strict 1 MiB ceiling, while every strict image
+    // ceiling is satisfied (1 string of 614,400 bytes, 3 nodes, image
+    // 614,760 B). Pre-fix `encode_with_limits(strict)` returned `Ok` and
+    // paranoid decode refused the image; post-fix the encode refuses with
+    // the decoder's kind and limit.
+    let m = r1_f2_shared_string_module(600 << 10);
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "decoded bytes",
+        1 << 20,
+    );
+    // Decode side, pinned on the default-encoded image (the default
+    // decoded budget of 256 MiB admits the 1,228,800-byte charge, so the
+    // default encode still succeeds and the paranoid decode refuses).
+    let bytes = encode(&m).expect("R1-F2: the shared-string module fits the default limits");
+    match decode_with(&bytes, DecodeOpts::paranoid()) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "decoded bytes");
+            assert_eq!(limit, 1 << 20);
+        }
+        other => {
+            panic!("R1-F2: paranoid decode must refuse with decoded bytes/1048576, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn r2_inf_enc02_r1_f2_strict_decoded_budget_within_budget_round_trips() {
+    // Admit side of the F2 boundary: two `Str` nodes sharing a 400 KiB
+    // string charge 2 x 400 KiB = 819,200 decoded bytes, under the strict
+    // 1 MiB ceiling. Strict encode admits it and paranoid decode accepts
+    // it. Guards the mirror against over-charging (a mirror that charged
+    // the interned string once per heap entry instead of once per use
+    // would admit the F2 shape above; a mirror that double-counted would
+    // refuse this one).
+    let m = r1_f2_shared_string_module(400 << 10);
+    let bytes = encode_with_limits(&m, Limits::strict())
+        .expect("R1-F2: 2 x 400 KiB decoded bytes fit the strict 1 MiB ceiling");
+    decode_with(&bytes, DecodeOpts::paranoid())
+        .expect("R1-F2: the within-budget image must decode under paranoid limits");
 }

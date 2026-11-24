@@ -98,8 +98,10 @@ pub fn encode_with(module: &InfinityModule, opts: EncodeOpts) -> Result<Vec<u8>>
 /// `prepare` -- the input-arena ceilings, the post-promotion depth, and
 /// every prepared count and byte total -- and on the emitted tables in
 /// `encode_prepared_into`, so the image this returns decodes under
-/// `decode_with` with the same `limits`, modulo the
-/// decode-materialisation budget (`max_decoded_bytes`, INF-01). A module
+/// `decode_with` with the same `limits`, including the
+/// decode-materialisation budget (`max_decoded_bytes`, INF-01), which
+/// `check_prepared_decoded_budget` enforces at encode (R2-INF-ENC-02
+/// review round 1, F2). A module
 /// past any ceiling is refused with `Error::Limit` naming the kind
 /// (or `Error::Depth` for depth), mirroring the decoder's refusal for
 /// the same shape. A zero ceiling is an argument error
@@ -164,7 +166,12 @@ pub fn encode_into_with_limits(
 }
 
 /// Shared core for [`encode_into_with`] and [`encode_into_with_limits`].
-fn encode_into_with_opts_limits(
+///
+/// `pub(crate)` so the canonical proof in `Validated::new` can re-encode
+/// under the caller's limits (R2-INF-ENC-02 review round 1, F1), not the
+/// defaults: a proof that re-encoded with `Limits::default()` refused
+/// raised-limit images its own decode had just admitted.
+pub(crate) fn encode_into_with_opts_limits(
     module: &InfinityModule,
     out: &mut Vec<u8>,
     opts: EncodeOpts,

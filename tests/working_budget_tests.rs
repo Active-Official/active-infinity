@@ -914,10 +914,18 @@ fn inf06_provenance_projection_bounded_by_working_budget() {
     // image is built with a raised working budget (1 GiB); the validate
     // path under test still uses the structural options and still refuses
     // the ~600 MiB projection.
+    // R2-INF-ENC-02 review round 1, F2: the same module's decoded charge
+    // is ~629 MiB (600 entries sharing one 1 MiB text: 600 x (4 + 1 MiB)
+    // of strings plus 600 x 64 bytes of `ProvEntry` structs), over the
+    // default 256 MiB decoded budget, so the encode profile raises
+    // `max_decoded_bytes` to 1 GiB alongside the working budget. The
+    // validate path under test is unchanged: it still refuses the
+    // projection under the structural options.
     let image = encode_with_limits(
         &module,
         Limits {
             max_working_bytes: 1 << 30,
+            max_decoded_bytes: 1 << 30,
             ..Limits::default()
         },
     )

@@ -66,7 +66,22 @@ fn shared_string_image(n: u32) -> Vec<u8> {
     }
     let root = module.push(Inode::Array { elements: elems });
     module.set_root(Some(root));
-    encode(&module).expect("encode shared-string module")
+    // R2-INF-ENC-02 review round 1, F2: encode now enforces the decoded
+    // budget too, so a bomb image (5000 x 64 KiB = 327,680,000 decoded
+    // bytes) can no longer be built with the default 256 MiB budget --
+    // the encode would refuse exactly what these tests pin the decoder
+    // refusing. The fixture is built with a raised encode budget
+    // (512 MiB) so the DECODE legs under test still have an image to
+    // refuse/admit; every decode assertion below still uses its own
+    // budget (default, 1 MiB, or 512 MiB) and is unchanged.
+    encode_with_limits(
+        &module,
+        Limits {
+            max_decoded_bytes: 512 << 20,
+            ..Limits::default()
+        },
+    )
+    .expect("encode shared-string module")
 }
 
 #[test]

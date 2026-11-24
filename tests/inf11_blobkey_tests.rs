@@ -61,8 +61,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use active_infinity::{
-    content_hash_hex, decode, encode, hash_image, validate_canonical, validate_with, DecodeOpts,
-    InfinityModule, Inode, Limits, NodeId, Section, Validated,
+    content_hash_hex, decode, encode, encode_with_limits, hash_image, validate_canonical,
+    validate_with, DecodeOpts, InfinityModule, Inode, Limits, NodeId, Section, Validated,
 };
 
 // ---------------------------------------------------------------------------
@@ -253,7 +253,20 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     let module = shared_blob_module(200, &payload);
     reset_alloc_window();
     let start = Instant::now();
-    let image = encode(&module).expect("encode succeeds");
+    // R2-INF-ENC-02 review round 1, F2: encode now enforces the decoded
+    // budget too, and 200 nodes x 16 MiB = 3.2 GiB of per-use decoded
+    // bytes exceeds the default 256 MiB budget, so the fixture is built
+    // with a raised encode budget (4 GiB). The allocation measurement
+    // and the canonical-bytes pins below are unchanged: the raised
+    // budget only admits the module, it does not change a byte.
+    let image = encode_with_limits(
+        &module,
+        Limits {
+            max_decoded_bytes: 4 << 30,
+            ..Limits::default()
+        },
+    )
+    .expect("encode succeeds");
     let elapsed = start.elapsed();
     let peak = peak_live_above_baseline();
     println!(
@@ -338,9 +351,12 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     // payload per `Blob` node (`decoded_payload_bytes`, INF-01):
     // 200 nodes x 16 MiB = 3.2 GiB of decoded bytes against the
     // 256 MiB `decoded bytes` limit (`Limits::max_decoded_bytes`). The
-    // image is therefore encode-legal but over the decode budget, and
-    // the verdicts below are printed (not asserted) so the record can
-    // quote them; the fixed-point proof for this shape lives in
+    // image is therefore built with a raised ENCODE budget (4 GiB,
+    // R2-INF-ENC-02 review round 1, F2: encode now enforces the decoded
+    // budget too, so the default encode refuses this module) and is over
+    // the default DECODE budget; the verdicts below are printed (not
+    // asserted) so the record can quote them; the fixed-point proof for
+    // this shape lives in
     // `shared_blob_image_is_a_fixed_point_within_the_decode_budget`,
     // which uses 8 nodes (128 MiB decoded) instead of 200.
     match validate_canonical(&image, Limits::default()) {

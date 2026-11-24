@@ -1310,9 +1310,11 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
 /// already-canonical `Prepared` tables, so the numbers checked are
 /// exactly the numbers that will be emitted and that the decoder will
 /// count; a module that passes is decodable under the same profile by
-/// construction, modulo the decode-materialisation budget
-/// (`max_decoded_bytes`, INF-01) -- which bounds what `decode_validated`
-/// clones, not the image shape, and is not an encode-time property.
+/// construction, including the decode-materialisation budget
+/// (`max_decoded_bytes`, INF-01): the charge is a pure function of the
+/// emitted records, so `check_prepared_decoded_budget` mirrors
+/// `decode::check_decoded_budget` term for term over the prepared tables
+/// (R2-INF-ENC-02 review round 1, F2).
 ///
 /// The kinds mirror the decoder's FIRST refusal for the same shape, so a
 /// test asserting the decoder's kind sees the same kind from the
@@ -1499,6 +1501,168 @@ fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
                 });
             }
         }
+    }
+    // R2-INF-ENC-02 review round 1, F2: the decoded-bytes budget, last --
+    // see `check_prepared_decoded_budget` for the ordering reason.
+    check_prepared_decoded_budget(prepared, limits)?;
+    Ok(())
+}
+
+/// Refuse a prepared module whose decoded form would exceed
+/// `Limits::max_decoded_bytes` (R2-INF-ENC-02 review round 1, F2).
+///
+/// `check_prepared_limits` used to check 24 of the 25 `Limits` fields;
+/// the decoded-bytes charge lived only in `decode::check_decoded_budget`
+/// (`src/decode.rs`), so a module whose per-use charge exceeded the
+/// ceiling encoded `Ok` and was refused by the decoder -- two `Str`
+/// nodes sharing a 600 KiB string under `Limits::strict()`, or a single
+/// 512 MiB payload blob under the defaults (`max_blob_bytes` 512 MiB vs
+/// `max_decoded_bytes` 256 MiB). The charge is a pure function of the
+/// emitted records, so it is mirrored here over `Prepared`, term for term
+/// with `decode::check_decoded_budget`: a string referenced by N nodes is
+/// charged N times, a blob payload once per `Blob` node that carries it,
+/// a named unit once per `Quantity` node (a built-in unit charges 0,
+/// exactly as `Validated::unit_name_len` reports it), a type-enum member
+/// once per `SchemaField` that names the type, and one record struct per
+/// annotation (`Annotation`), provenance entry (`ProvEntry`), table field
+/// (`(String, NodeId)`), binding (24 + 32 bytes) and extension
+/// (`(u64, Vec<u8>)`). The two functions must stay in sync: any
+/// payload-carrying arm added to one needs the same arm in the other (see
+/// also `InfinityModule::decoded_payload_bytes`, which counts payload
+/// bytes only and deliberately omits the struct charges -- do not copy
+/// its arms blindly). The check runs last in `check_prepared_limits`,
+/// after every structural ceiling, because the decoder reports
+/// structural refusals before the decoded budget (`decode_validated` runs
+/// the budget after `Validated::new` completes), so a module violating
+/// several ceilings reports the same first kind on both sides. A tainted
+/// blob never reaches here with a payload (`prepare` refuses it), and a
+/// payload-less or empty-payload node charges 0, exactly as the decoder
+/// charges the (zero-length) blob-table entry for it.
+fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits) -> Result<()> {
+    let budget = limits.max_decoded_bytes;
+    let mut total: u64 = 0;
+    let charge = |total: &mut u64, bytes: u64| -> Result<()> {
+        *total = total.checked_add(bytes).ok_or(Error::Limit {
+            kind: "decoded bytes",
+            limit: budget,
+        })?;
+        if *total > budget {
+            return Err(Error::Limit {
+                kind: "decoded bytes",
+                limit: budget,
+            });
+        }
+        Ok(())
+    };
+    for node in &prepared.nodes {
+        match node {
+            Inode::Str(text) | Inode::Ident(text) => {
+                charge(&mut total, text.len() as u64)?;
+            }
+            Inode::Quantity {
+                unit: UnitTag::Named(name),
+                ..
+            } => {
+                charge(&mut total, name.len() as u64)?;
+            }
+            Inode::Table { fields } | Inode::SchemaTable { fields, .. } => {
+                for (name, _) in fields {
+                    charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;
+                    charge(&mut total, name.len() as u64)?;
+                }
+            }
+            Inode::Secret(secret) => {
+                charge(&mut total, secret.expose().len() as u64)?;
+            }
+            Inode::Env { name, .. } => {
+                charge(&mut total, name.len() as u64)?;
+            }
+            Inode::Interpolate { parts } => {
+                for part in parts {
+                    if let InterpPart::Literal(text) = part {
+                        charge(&mut total, text.len() as u64)?;
+                    }
+                }
+            }
+            Inode::Constrained { constraint, .. } => match constraint {
+                Constraint::Enum(items) => {
+                    for item in items {
+                        charge(&mut total, item.len() as u64)?;
+                    }
+                }
+                Constraint::Pattern(text) | Constraint::Custom(text) => {
+                    charge(&mut total, text.len() as u64)?;
+                }
+                Constraint::MinMax { .. } | Constraint::Odd => {}
+            },
+            Inode::Patch(op) => match op {
+                PatchOp::Set { path, .. } | PatchOp::Remove { path } => {
+                    charge(&mut total, path.len() as u64)?;
+                }
+                PatchOp::Rename { from, to } => {
+                    charge(&mut total, from.len() as u64)?;
+                    charge(&mut total, to.len() as u64)?;
+                }
+            },
+            Inode::SchemaField(spec) => {
+                if let TypeSpec::Enum(items) = &spec.typ {
+                    for item in items {
+                        charge(&mut total, item.len() as u64)?;
+                    }
+                }
+                if let Some(deprecated) = &spec.deprecated {
+                    charge(&mut total, deprecated.len() as u64)?;
+                }
+            }
+            Inode::Blob {
+                media_type,
+                payload,
+                ..
+            } => {
+                charge(&mut total, media_type.len() as u64)?;
+                charge(
+                    &mut total,
+                    payload.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    for annotation in &prepared.annotations {
+        charge(&mut total, std::mem::size_of::<Annotation>() as u64)?;
+        match &annotation.kind {
+            AnnotationKind::Intent(text) => {
+                charge(&mut total, text.len() as u64)?;
+            }
+            AnnotationKind::Constraint { source, .. } => {
+                charge(&mut total, source.len() as u64)?;
+            }
+            AnnotationKind::AiImmutable(_) => {}
+        }
+    }
+    for (name, _) in &prepared.bindings {
+        charge(&mut total, std::mem::size_of::<(&str, NodeId)>() as u64)?;
+        charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;
+        charge(&mut total, name.len() as u64)?;
+    }
+    if let Some(prov) = &prepared.provenance {
+        for text in [&prov.producer, &prov.model, &prov.tool]
+            .into_iter()
+            .flatten()
+        {
+            charge(&mut total, text.len() as u64)?;
+        }
+        for entry in &prov.entries {
+            charge(&mut total, entry.key.len() as u64)?;
+            if let ProvValue::Text(text) = &entry.value {
+                charge(&mut total, text.len() as u64)?;
+            }
+            charge(&mut total, std::mem::size_of::<ProvEntry>() as u64)?;
+        }
+    }
+    for (_, payload) in &prepared.extensions {
+        charge(&mut total, std::mem::size_of::<(u64, Vec<u8>)>() as u64)?;
+        charge(&mut total, payload.len() as u64)?;
     }
     Ok(())
 }

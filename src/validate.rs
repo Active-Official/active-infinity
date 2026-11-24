@@ -169,8 +169,17 @@ impl<'a> Validated<'a> {
             // non-canonical, so its precise code is kept. Only a re-encode that
             // differs from the input is the canonical-form answer.
             let module = crate::decode::decode_validated(&validated)?;
-            let image = crate::encode::encode_with(
+            // R2-INF-ENC-02 review round 1, F1 (HIGH): the proof used to
+            // re-encode with `Limits::default()`, so an image admitted
+            // under the caller's raised ceilings was refused by its own
+            // proof with the default ceiling (`"provenance"` 65,536 /
+            // `"string bytes"` 67,108,864). The proof runs under the
+            // caller's `DecodeOpts` (docs/spec/layout.md:808-810), so it
+            // re-encodes with the same limits the decode just passed.
+            let mut image = Vec::new();
+            crate::encode::encode_into_with_opts_limits(
                 &module,
+                &mut image,
                 crate::layout::EncodeOpts {
                     write_hash: true,
                     mark_canonical: true,
@@ -180,6 +189,7 @@ impl<'a> Validated<'a> {
                     // the default fail-closed rule applies (INF-04).
                     drop_unreachable: false,
                 },
+                validated.limits,
             )
             .map_err(|error| match error {
                 // A ceiling is not a canonicality answer.

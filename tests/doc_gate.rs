@@ -1502,6 +1502,19 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// closes that swap on Linux is the root's mode-bit refusal. The pin
 /// is now a positive assertion on the root-unwritability mechanism,
 /// plus a negative assertion rejecting the re-check attribution.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned -- the old "(the test is `cfg(unix)`)" sentence passed every
+/// gate, so a revert stayed green. The gate now forbids the `cfg(unix)`
+/// attribution and requires the "blind to ACLs" wording the L7 reword
+/// introduced. The negative needle is the core "(the test is `cfg(unix)`"
+/// (no closing paren): the pre-L7 CLI comment carries a comma after the
+/// backtick, not a paren, so the reviewer's paren-closed needle is
+/// vacuous on the real pre-L7 CLI text even after joining (see the CLI
+/// pin). Known limit: the negative pin is a literal contains, so
+/// a reflow that splits the sentence across two lines would pass it
+/// vacuously; the probe below reintroduces the sentence verbatim, and
+/// the positive pin is the backstop for a full revert to the pre-L7
+/// wording, which drops "blind to ACLs" with it.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1556,6 +1569,14 @@ fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         !spec_presents_the_unsafe_ban_as_a_dacl_block(spec),
         "store spec must not present the unsafe ban as a technical block on the DACL read"
+    );
+    assert!(
+        !spec.contains("(the test is `cfg(unix)`"),
+        "store spec must not keep the pre-L7 misattribution (the test is `cfg(unix)`)"
+    );
+    assert!(
+        spec.contains("blind to ACLs"),
+        "store spec must state that the mode-bit test is blind to ACLs on macOS"
     );
 }
 
@@ -1754,6 +1775,46 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "gate must fail at the unsafe-ban pin, got: {message}"
     );
 
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the pre-L7 misattribution,
+    // restored verbatim -- must fail the gate at the new negative pin.
+    // The L7 wording stays intact, so the only assertion that can fail
+    // is the intended one.
+    let mutated = spec.replacen(
+        "but on macOS it is blind to ACLs, so an",
+        "but on macOS it is blind to ACLs (the test is `cfg(unix)`), so an",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the cfg(unix) restoration must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail on the restored cfg(unix) attribution");
+    assert!(
+        message.contains("must not keep the pre-L7 misattribution"),
+        "gate must fail at the cfg(unix) pin on the restored attribution, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 wording dropped --
+    // must fail the gate at the new positive pin. Every other pin
+    // still holds on the reworded sentence, so the only assertion that
+    // can fail is the intended one.
+    let mutated = spec.replacen(
+        "but on macOS it is blind to ACLs, so an",
+        "but on macOS it cannot see them, so an",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping 'blind to ACLs' must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when 'blind to ACLs' is dropped");
+    assert!(
+        message.contains("must state that the mode-bit test is blind to ACLs"),
+        "gate must fail at the blind-to-ACLs pin on the dropped wording, got: {message}"
+    );
+
     // An accurate cross-reference to the crate attribute -- must pass.
     let mutated = spec.replacen(
         "(it forbids `unsafe` in its own code and adds no new dependency for this)",
@@ -1782,6 +1843,45 @@ fn gate_failure_message(spec: &str) -> Option<String> {
             }
         }
     }
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the marathon macOS arm's comment
+/// carries the L7 distinction a third time -- "(the mode-bit test is blind
+/// to ACLs)" -- and the L7 commit reworded it there from "(the test is
+/// `cfg(unix)`)". The arm's behaviour (accepting the ACL-broadened root)
+/// is pinned by the arm itself, but the comment's explanation of WHY was
+/// unpinned: restoring the `cfg(unix)` parenthetical stayed green. This
+/// gate pins the comment wording, so all three places (spec, CLI comment,
+/// marathon comment) agree and a revert in any one fails a gate. The
+/// pre-L7 fragment below is the verbatim pre-L7 comment
+/// (`git show 3b5dfa5~1:tests/marathon_store_tests.rs`); it must fail
+/// both needles, which is the negative control for this test.
+/// (Decision, row 1274 scope item 4: GATE, not delete -- the parenthetical
+/// is the rationale a future maintainer needs to understand why the arm
+/// accepts a broadened root; deleting it would leave the arm looking like
+/// it accepts a security hole for no reason.)
+#[test]
+fn marathon_macos_arm_comment_states_the_acl_blindness() {
+    let marathon = fs::read_to_string(repo_path("tests/marathon_store_tests.rs"))
+        .expect("marathon store tests exist");
+    assert!(
+        marathon.contains("(the mode-bit test is blind to ACLs)"),
+        "marathon macOS-arm comment must state the mode-bit test is blind to ACLs"
+    );
+    assert!(
+        !marathon.contains("(the test is `cfg(unix)`"),
+        "marathon macOS-arm comment must not keep the pre-L7 'test is cfg(unix)' misattribution"
+    );
+    // Negative control: the verbatim pre-L7 comment fails both needles.
+    let pre_l7 = "// (the test is `cfg(unix)`). This arm pins that boundary the";
+    assert!(
+        !pre_l7.contains("(the mode-bit test is blind to ACLs)"),
+        "probe setup: the pre-L7 marathon comment must lack the blindness wording"
+    );
+    assert!(
+        pre_l7.contains("(the test is `cfg(unix)`)"),
+        "probe setup: the pre-L7 marathon comment must carry the cfg(unix) attribution"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F4: the store spec still claimed the INF-L09

@@ -4026,6 +4026,29 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
     !normalized.contains("`rwx`\n/// passes it)")
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned on the CLI side too -- the pre-L7 comment's "(the test is
+/// `cfg(unix)`)" attribution passed every gate. The two pins below read
+/// the comment with `///` continuation lines joined, because the live
+/// comment wraps "blind" / "to ACLs" across two lines and the pre-L7
+/// comment wrapped "(the test is" / "`cfg(unix)`" the same way: a
+/// literal `lib.contains("(the test is `cfg(unix)`)")` is vacuous on
+/// the pre-L7 text (it matches neither half), and a literal
+/// `lib.contains("blind to ACLs")` is false on the live text. The
+/// negative needle is the core "(the test is `cfg(unix)`" (no closing
+/// paren): the pre-L7 comment carries a comma after the backtick
+/// ("(the test is `cfg(unix)`, so macOS runs the same mode-bit test)"),
+/// so even the joined text never contains the reviewer's paren-closed
+/// needle. The join is exactly the L5 CRLF normalization plus the
+/// `/// ` join -- no broader rewrite -- so the check reads the same
+/// text on every checkout. Any `///`-line-break reflow of the comment
+/// still joins to the same text, so only a genuine rewording (not a
+/// reflow) can evade the negative pin; that is the documented limit.
+fn cli_comment_states_the_acl_blindness(lib: &str) -> bool {
+    let joined = lib.replace("\r\n", "\n").replace("\n/// ", " ");
+    !joined.contains("(the test is `cfg(unix)`") && joined.contains("blind to ACLs")
+}
+
 /// CAND-R2-INF-CLI03-R3-F3: the `lib.rs` comment said the POSIX-ACL
 /// example backwards (a `0755` root with a POSIX ACL granting another user
 /// `rwx` is refused on Linux: the grant forces the mask to `rwx`, `stat`
@@ -4055,6 +4078,17 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
 /// re-check catches only pre-creation swaps, and the Linux closure is
 /// the root's mode-bit refusal. The pin now requires both wordings
 /// and forbids the false closure claim.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned on the CLI side too -- the pre-L7 comment's "(the test is
+/// `cfg(unix)`)" attribution passed every gate. The pin now requires
+/// the "blind to ACLs" wording and forbids the `cfg(unix)` attribution,
+/// read on the `///`-joined text (see `cli_comment_states_the_acl_blindness`):
+/// the live comment wraps "blind" / "to ACLs" across two lines and the
+/// pre-L7 comment wrapped "(the test is" / "`cfg(unix)`" the same way,
+/// so a literal contains is vacuous on the pre-L7 text and false on the
+/// live text. The negative needle is the core "(the test is `cfg(unix)`"
+/// (no closing paren), because the pre-L7 comment carries a comma, not
+/// a paren, after the backtick.)
 #[test]
 fn cli_comment_states_the_non_posix_acl_residual() {
     let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -4097,6 +4131,10 @@ fn cli_comment_states_the_non_posix_acl_residual() {
         cli_comment_has_no_inverted_posix_acl_example(&lib),
         "cli comment must not keep the inverted POSIX-ACL example"
     );
+    assert!(
+        cli_comment_states_the_acl_blindness(&lib),
+        "cli comment must blame macOS acceptance on ACL blindness, not on cfg(unix)"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L5: the negative gate above was vacuous on
@@ -4127,6 +4165,47 @@ fn inverted_posix_acl_example_is_refused_on_crlf_text() {
     assert!(
         cli_comment_has_no_inverted_posix_acl_example(&corrected_crlf),
         "negative gate must accept the corrected POSIX-ACL wording in CRLF text"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the ACL-blindness pin above
+/// must refuse the pre-L7 wording and a rewording that drops it, and
+/// accept the live wording, in LF and CRLF text. The pre-L7 fragment
+/// is the verbatim pre-L7 comment (`git show 3b5dfa5~1:cli/.../src/lib.rs`);
+/// the literal reviewer's-form (paren-closed) pin is asserted vacuous on
+/// it twice over -- the phrase wraps across lines, and the pre-L7
+/// phrasing carries a comma, not a paren, after the backtick -- which
+/// is why the pin reads the joined text with the core needle.
+#[test]
+fn cli_comment_acl_blindness_pin_catches_the_pre_l7_wording() {
+    let pre_l7 = "/// destination. On macOS `Store::open` accepts such a root (the test is\n/// `cfg(unix)`, so macOS runs the same mode-bit test), and the";
+    // The literal form is vacuous on the wrapped pre-L7 text: neither
+    // half matches the contiguous needle -- and the phrasing carries a
+    // comma, so even the joined text lacks the paren-closed needle.
+    assert!(
+        !pre_l7.contains("(the test is `cfg(unix)`)"),
+        "probe setup: the literal pin must be vacuous on the wrapped pre-L7 fragment"
+    );
+    assert!(
+        !cli_comment_states_the_acl_blindness(pre_l7),
+        "ACL-blindness pin must refuse the pre-L7 wording"
+    );
+    let pre_l7_crlf = pre_l7.replace('\n', "\r\n");
+    assert!(
+        !cli_comment_states_the_acl_blindness(&pre_l7_crlf),
+        "ACL-blindness pin must refuse the pre-L7 wording in CRLF text"
+    );
+    // A rewording that drops "blind to ACLs" while keeping the rest.
+    let dropped = "/// mode-bit test refuses a mode-writable root, but on macOS it cannot\n/// see ACLs, so an ACL-broadened `0755` root is accepted, and the";
+    assert!(
+        !cli_comment_states_the_acl_blindness(dropped),
+        "ACL-blindness pin must refuse a rewording that drops 'blind to ACLs'"
+    );
+    // The live wording passes.
+    let live = "/// mode-bit test refuses a mode-writable root, but on macOS it is blind\n/// to ACLs, so an ACL-broadened `0755` root is accepted, and the";
+    assert!(
+        cli_comment_states_the_acl_blindness(live),
+        "ACL-blindness pin must accept the live wording"
     );
 }
 

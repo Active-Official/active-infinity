@@ -4075,9 +4075,16 @@ fn cli_comment_states_the_acl_blindness(lib: &str) -> bool {
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check attribution
 /// changed -- the comment used to credit the re-check with closing the
 /// post-creation swap on Linux ("closes the window on Linux"); the
-/// re-check catches only pre-creation swaps, and the Linux closure is
-/// the root's mode-bit refusal. The pin now requires both wordings
-/// and forbids the false closure claim.)
+/// re-check catches only pre-creation swaps, and the Linux closure was
+/// then credited to the root's mode-bit refusal. The pin then required
+/// both wordings and forbade the false closure claim.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the Linux-closure
+/// attribution changed again -- the comment used to credit the root's
+/// mode-bit refusal alone with closing the post-creation swap on Linux;
+/// a planted temp name is refused by the pre-rename identity check
+/// regardless of the root's mode, so the remaining Unix residual is
+/// only the check-then-rename race. The pin now requires the narrowed
+/// wording and still forbids the false closure claims.)
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
 /// unpinned on the CLI side too -- the pre-L7 comment's "(the test is
 /// `cfg(unix)`)" attribution passed every gate. The pin now requires
@@ -4119,9 +4126,22 @@ fn cli_comment_states_the_non_posix_acl_residual() {
         lib.contains("catches only a swap that happened before"),
         "cli comment must state that the re-check catches only pre-creation swaps"
     );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the narrowed residual --
+    // the root's mode-bit refusal is one layer, not the sole block: a
+    // planted temp name is refused by the pre-rename identity check
+    // regardless of the root's mode, and the remaining Unix residual is
+    // only the check-then-rename race.
     assert!(
         lib.contains("root's mode-bit refusal"),
-        "cli comment must attribute the post-creation closure on Linux to the root's mode-bit refusal"
+        "cli comment must still name the root's mode-bit refusal as one layer of the Linux post-creation defence, not the sole block (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        lib.contains("regardless of the root's mode"),
+        "cli comment must state that a planted temp name is refused by the identity check regardless of the root's mode (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        lib.contains("only the check-then-rename race"),
+        "cli comment must state that the remaining Unix residual is only the check-then-rename race (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
     );
     assert!(
         !lib.contains("The re-check closes the window on Linux"),

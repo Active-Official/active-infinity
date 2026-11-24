@@ -1465,9 +1465,12 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// non-POSIX ACLs (macOS, NFSv4/SMB) or a writable destination parent, so
 /// the residual is broader than Windows. This gate pins the corrected
 /// wording on the spec side: the spec states the broader residual and
-/// attributes the post-creation closure on Linux to the root's
-/// mode-bit refusal, not to the re-check (which catches only
-/// pre-creation swaps). The macOS execution pin lives in
+/// attributes the Linux post-creation defence to two layers, not to
+/// the re-check (which catches only pre-creation swaps) and not to the
+/// root's mode-bit refusal alone: a planted temp name is refused by
+/// the pre-rename identity check regardless of the root's mode, and
+/// the Unix residual is only the check-then-rename race. The macOS
+/// execution pin lives in
 /// `tests/marathon_store_tests.rs`
 /// (`a_group_or_world_writable_root_is_refused`, macOS arm).
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L6: the CLI-comment half of this pin used
@@ -1498,10 +1501,21 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the "closes on Linux" pin
 /// below used to credit the re-check with the post-creation closure.
 /// The re-check runs once, after the temp file is created and before
-/// the write/rename, so it cannot see a swap after creation; what
-/// closes that swap on Linux is the root's mode-bit refusal. The pin
-/// is now a positive assertion on the root-unwritability mechanism,
-/// plus a negative assertion rejecting the re-check attribution.)
+/// the write/rename, so it cannot see a swap after creation; the Linux
+/// defence is two layers -- the root's mode-bit refusal and the
+/// pre-rename identity check -- and the Unix residual is only the
+/// check-then-rename race. The pin is now positive assertions on both
+/// layers plus the narrowed residual, and a negative assertion
+/// rejecting the re-check attribution.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the pin below used to
+/// credit the root's mode-bit refusal alone with the post-creation
+/// closure ("what closes the post-creation swap on Linux is the
+/// root's mode-bit refusal"). That "only" is overstated on Unix:
+/// cli/active-infinity-cli/src/lib.rs:1610 calls temp_file_still_ours
+/// immediately before the rename at :1619, so a planted temp name is
+/// refused regardless of root mode. The sentence now says the Unix
+/// residual is the check-then-rename race, and the gate pins the
+/// narrowed wording verbatim plus the two mechanism needles.)
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
 /// unpinned -- the old "(the test is `cfg(unix)`)" sentence passed every
 /// gate, so a revert stayed green. The gate now forbids the `cfg(unix)`
@@ -1544,9 +1558,24 @@ fn assert_store_spec_acl_residual(spec: &str) {
         spec.contains("mode-bit test only"),
         "store spec must state that the writable-root check is a mode-bit test only"
     );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the narrowed residual --
+    // the root's mode-bit refusal is a layer, not the sole block: a
+    // planted temp name is refused by the pre-rename identity check
+    // regardless of the root's mode, and the Unix residual is only the
+    // check-then-rename race. The three pins below are the backstop for
+    // a rewrite that drops any part of the narrowed claim (the verbatim
+    // pin after them is the backstop for a rewrite of the sentence).
     assert!(
         spec.contains("root's mode-bit refusal"),
-        "store spec must attribute the post-creation closure on Linux to the root's mode-bit refusal"
+        "store spec must still name the root's mode-bit refusal as one layer of the Linux post-creation defence, not the sole block (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        spec.contains("check-then-rename"),
+        "store spec must state that the Unix residual is the check-then-rename race (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        spec.contains("temp_file_still_ours"),
+        "store spec must name the pre-rename identity check that refuses a planted temp regardless of the root's mode (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
     );
     assert!(
         !spec_carries_the_unix_closure_claim(spec),
@@ -1739,12 +1768,21 @@ fn spec_normalized(spec: &str) -> String {
 /// prose the gate must accept. This sentence is the largest verbatim
 /// unit compatible with that allowance: any drift in the corrected
 /// claim fails the gate without editing the gate.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the sentence used to
+/// credit the root's mode-bit refusal alone with closing the swap on
+/// Linux; a planted temp name is refused by the pre-rename identity
+/// check regardless of the root's mode, so the Unix residual is only
+/// the check-then-rename race.)
 const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
     "The post-creation temp-name swap stays open there, the same residual as on Windows: ",
     "the CLI's re-check catches only a swap that happened before the temp file was created, ",
-    "and what closes the post-creation swap on Linux is the root's mode-bit refusal -- ",
-    "`Store::open` refuses a group- or world-writable root, so another user cannot plant ",
-    "the temp name inside the root."
+    "and on Linux a planted temp name is refused by the CLI's pre-rename ",
+    "identity check (`temp_file_still_ours` in `cli/active-infinity-cli/src/lib.rs`, ",
+    "called immediately before the rename) regardless of the root's mode -- the root's ",
+    "mode-bit refusal is a layer, not the sole block: it refuses a group- or ",
+    "world-writable root, so another user cannot plant the temp name inside the root ",
+    "in the first place -- and the Unix residual is only the check-then-rename race, ",
+    "a swap landing between the check and the rename."
 );
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the corrected
@@ -1857,12 +1895,13 @@ const PROBE_ANCHOR_SHARED_ROOT_SCOPE: &str =
 ///   window on every Unix", "closes on Unix", "Closes the Unix window",
 ///   and "The re-check closes the window on macOS", in any capitalisation
 ///   (the spec is lowercased first; the appended all-capitals probe case
-///   pins this, row 1280, F4). The corrected wording ("what closes
-///   the post-creation swap on Linux is the root's mode-bit refusal") has
-///   "linux" first after "closes" and matches nothing -- and neither does
-///   accurate prose that names Unix only in a contrast ("The re-check
-///   closes on Linux, but on Unix a chmod +a "everyone allow write" grant
-///   leaves 0755 and is still accepted").
+///   pins this, row 1280, F4). The corrected wording carries no
+///   "closes" predicated of any platform at all
+///   (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: it states the Unix
+///   residual as the check-then-rename race), so it matches nothing --
+///   and neither does accurate prose that names Unix only in a contrast
+///   ("The re-check closes on Linux, but on Unix a chmod +a "everyone
+///   allow write" grant leaves 0755 and is still accepted").
 /// - "closed" / "closing" + "on unix" / "on macos" / "on darwin" later
 ///   in the same clause, in that order. The bare "closed" + platform
 ///   co-occurrence is deliberately NOT used: the shipped spec's own
@@ -1881,11 +1920,12 @@ const PROBE_ANCHOR_SHARED_ROOT_SCOPE: &str =
 /// names Linux first after "closes" ("The re-check closes on Linux and
 /// on Unix") -- see `closes_on_closure_platform`. The verbatim pin on the
 /// corrected sentence in `assert_store_spec_acl_residual` is the backstop
-/// for a rewrite of that sentence, and the positive pin on the root's
-/// mode-bit refusal is a backstop only against a rewrite that drops the
-/// mechanism attribution. Neither is a backstop against an ADDED false
-/// claim, which keeps both pins intact (row 1279, F3) -- the negative pin
-/// above is the only guard for added claims.
+/// for a rewrite of that sentence, and the positive pins on the
+/// check-then-rename race and `temp_file_still_ours` are backstops only
+/// against a rewrite that drops the narrowed mechanism
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1). Neither is a backstop
+/// against an ADDED false claim, which keeps those pins intact
+/// (row 1279, F3) -- the negative pin above is the only guard for added claims.
 fn closes_on_closure_platform(clause: &str) -> bool {
     const CLOSURE_PLATFORM: [&str; 3] = ["unix", "macos", "darwin"];
     const OTHER_PLATFORM: [&str; 2] = ["linux", "windows"];
@@ -1916,7 +1956,8 @@ fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
 /// the post-creation swap" claim, in the wordings the gate must catch.
 /// The re-check runs once, after the temp file is created and before
 /// the write/rename, so it cannot see a swap after creation; the
-/// corrected spec credits the root's mode-bit refusal instead. The claim
+/// corrected spec credits the pre-rename identity check instead, and
+/// states the Unix residual as the check-then-rename race. The claim
 /// is matched on its shape, per clause: a clause that has the re-check
 /// closing something ("re-check closes" / "recheck closes", adjacent)
 /// AND names the post-creation swap. That covers "the re-check closes
@@ -1925,17 +1966,17 @@ fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
 /// post-creation temp-name swap the CLI's re-check closes on Linux", in
 /// any capitalisation (the spec is lowercased first). The corrected
 /// sentence does not match: its re-check "catches only a swap that
-/// happened before the temp file was created", and the "closes" there is
-/// predicated of the root's mode-bit refusal, not of the re-check
-/// ("what closes the post-creation swap on Linux is the root's
-/// mode-bit refusal").
+/// happened before the temp file was created", and it carries no "closes"
+/// predicated of the re-check at all -- the sentence refuses a planted
+/// temp by the identity check and states the Unix residual as the
+/// check-then-rename race.
 /// Known limits, by design: a claim that hides the object behind a
 /// pronoun ("the re-check closes it") or splits the re-check and the
-/// "closes" across two clauses is not caught; the positive pin on the
-/// root's mode-bit refusal is a backstop only against a rewrite that
-/// drops the mechanism attribution, not against an ADDED false claim
-/// (row 1279, F3) -- the negative pin above is the only guard for
-/// added claims.
+/// "closes" across two clauses is not caught; the positive pins on the
+/// check-then-rename race and the identity check are backstops only
+/// against a rewrite that drops the narrowed mechanism, not against an
+/// ADDED false claim (row 1279, F3) -- the negative pin above is the
+/// only guard for added claims.
 fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
     let lower = spec.to_lowercase();
     spec_clauses(&lower).iter().any(|clause| {
@@ -2147,7 +2188,8 @@ fn assert_probe_anchors_current(spec: &str) {
 /// `catch_unwind`, and the probe asserts on the panic message, so a
 /// failure lands at the intended assertion, not at some other pin. Every
 /// rewording keeps the corrected wording ("root's mode-bit refusal",
-/// "policy choice", "not because it is technically impossible") intact.
+/// "check-then-rename", "temp_file_still_ours", "policy choice",
+/// "not because it is technically impossible") intact.
 /// The closure wordings are inserted inside the corrected sentence, so
 /// they also break the verbatim pin -- but the closure pin is asserted
 /// first, so the observed failure is still the closure pin.
@@ -2181,6 +2223,11 @@ fn assert_probe_anchors_current(spec: &str) {
 /// the "(NFSv4/SMB)" drop, and the Linux-mounts drop -- each reverts
 /// only the shared-root scope phrase, so the only assertion that can
 /// fail is the new clause-scoped pin.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: three cases for the narrowed
+/// residual -- the old "closes" claim reintroduced, the check-then-rename
+/// race wording dropped, and the identity-check naming dropped -- each
+/// mutates only the narrowed wording, so the only assertion that can fail
+/// is the intended new pin.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -2276,7 +2323,7 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
 
     // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check-post-creation
     // claim, reworded -- each must fail the gate at the new negative
-    // pin. The corrected root-refusal wording stays intact, so the only
+    // pin. The corrected narrowed wording stays intact, so the only
     // assertion that can fail is the intended one.
     for wording in [
         "The re-check closes the post-creation swap",
@@ -2585,6 +2632,67 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
             "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
         ),
         "gate must fail at the shared-root scope pin on the dropped Linux mounts phrase, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1 (row 1294): the narrowed
+    // residual's own probe cases. Each mutates only the narrowed
+    // wording, so the only assertion that can fail is the intended new
+    // pin -- every other pin still holds on the mutated spec.
+    // (g) The old "what closes" claim, reintroduced -- the root's
+    // mode-bit refusal credited alone with closing the post-creation
+    // swap on Linux. The narrowed mechanism needles stay intact, and
+    // the closure helper (which needs a closure platform after
+    // "closes", and finds "linux") and the re-check pin both pass, so
+    // the failure lands at the verbatim pin.
+    let mutated = spec.replacen(
+        "is a layer, not the sole block",
+        "is what closes the post-creation swap on Linux",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: reintroducing the old 'what closes' claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the old 'what closes' claim is reintroduced");
+    assert!(
+        message.contains("must state the corrected post-creation residual sentence verbatim"),
+        "gate must fail at the verbatim pin on the reintroduced 'what closes' claim, got: {message}"
+    );
+
+    // (h) The check-then-rename race wording, dropped -- must fail at
+    // the new check-then-rename pin. This isolates the race needle:
+    // the identity-check naming stays intact, so only the race pin
+    // can catch it.
+    let mutated = spec.replacen(
+        "the Unix residual is only the check-then-rename race",
+        "the Unix residual is the whole write window",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the check-then-rename race wording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the check-then-rename race wording is dropped");
+    assert!(
+        message.contains("must state that the Unix residual is the check-then-rename race"),
+        "gate must fail at the check-then-rename pin on the dropped race wording, got: {message}"
+    );
+
+    // (i) The identity-check naming, dropped -- must fail at the new
+    // identity-check pin. This isolates the naming needle: the race
+    // wording stays intact, so only the naming pin can catch it.
+    let mutated = spec.replacen("temp_file_still_ours", "the identity check", 1);
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the identity-check naming must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the identity-check naming is dropped");
+    assert!(
+        message.contains("must name the pre-rename identity check"),
+        "gate must fail at the identity-check pin on the dropped naming, got: {message}"
     );
 }
 

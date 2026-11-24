@@ -60,10 +60,15 @@ Store::len() / Store::try_len()
   grants no other user anything there. The post-creation temp-name swap
   stays open there, the same residual as on Windows: the CLI's re-check
   catches only a swap that happened before the temp file was created,
-  and what closes the post-creation swap on Linux is
-  the root's mode-bit refusal -- `Store::open` refuses a group- or
+  and on Linux a planted temp name is refused by the CLI's pre-rename
+  identity check (`temp_file_still_ours` in
+  `cli/active-infinity-cli/src/lib.rs`, called immediately before the
+  rename) regardless of the root's mode -- the root's mode-bit refusal
+  is a layer, not the sole block: it refuses a group- or
   world-writable root, so another user cannot plant the temp name
-  inside the root. A real Windows
+  inside the root in the first place -- and
+  the Unix residual is only the check-then-rename race, a swap landing
+  between the check and the rename. A real Windows
   check would need a DACL read; the project declines that as a policy choice
   (it forbids `unsafe` in its own code and adds no new dependency for this),
   not because it is technically impossible -- a dependency may use `unsafe`

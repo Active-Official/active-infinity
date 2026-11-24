@@ -1361,14 +1361,23 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// after creation and before the write, so a swap after creation is
 /// invisible to it. A swap after creation is a different matter -- it
 /// needs write access to the destination's parent directory, and the
-/// root check says nothing about that directory. What closes the
-/// post-creation swap on Linux is the root's mode-bit refusal:
+/// root check says nothing about that directory. The post-creation swap
+/// on Linux is narrowed, not closed, by two layers: the root's mode-bit refusal --
 /// `Store::open` refuses a group- or world-writable root, so another
-/// user cannot plant the temp name inside the root (and the final
-/// rename then has no source). That refusal is a mode-bit test only
-/// (`mode & 0o022`) (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: this paragraph
-/// used to credit the re-check with the Linux closure; the re-check runs
-/// once, after creation, so a post-creation swap is invisible to it).
+/// user cannot plant the temp name inside the root in the first place
+/// -- and the pre-rename identity check (temp_file_still_ours, below),
+/// which refuses a planted temp name regardless of the root's mode.
+/// The remaining Unix residual is only the check-then-rename race: a
+/// swap landing between the check and the rename. That refusal is a
+/// mode-bit test only (`mode & 0o022`) (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2:
+/// this paragraph used to credit the re-check with the Linux closure;
+/// the re-check runs once, after creation, so a post-creation swap is
+/// invisible to it).
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: this paragraph used to
+/// credit the root's mode-bit refusal alone with closing the swap; a
+/// planted temp name is refused by the identity check regardless of
+/// root mode, so the Unix residual is the check-then-rename race, not
+/// the whole write window.)
 /// POSIX.1e stores the ACL
 /// mask in the mode group bits, so a POSIX ACL grant that needs a mask
 /// write shows up there and is refused with it: a `0755` root with a

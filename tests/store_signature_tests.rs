@@ -203,3 +203,62 @@ fn a_weak_trusted_key_is_refused() {
     assert!(error.to_string().contains("weak"), "{error}");
     fs::remove_dir_all(&dir).expect("cleanup");
 }
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): a planted envelope wins.
+/// On a co-tenant-writable root an attacker who knows a published image
+/// hash can write a valid envelope under their own key directly at
+/// `<hash>.sig` before the publisher stores anything. The publisher's
+/// `put_signed` is then refused -- first-writer-wins at the envelope
+/// path: `store_bytes`/`commit` links the scratch file in, finds the
+/// occupant, and `compare_existing` refuses different bytes -- and
+/// `get_signature` returns the planted envelope (it verifies
+/// self-consistency only), so `get_verified` with the publisher's pinned
+/// key fails. This pins the residual; it does not fix it: the reword in
+/// `docs/spec/store.md` and the doc-gate pin in `tests/doc_gate.rs` are
+/// the fix, this test is the proof the residual is real.
+#[test]
+fn a_planted_envelope_blocks_the_publisher_put_signed() {
+    let dir = sandbox("planted-envelope");
+    let store = Store::open(&dir).expect("store");
+    let bytes = image("planted");
+    // The attacker knows the published image (its hash is public) and
+    // signs the same bytes under their own key.
+    let planted = SignedImage::sign_with_seed(bytes.clone(), &[11u8; 32]).expect("sign planted");
+    let hash = planted.content_hash().expect("hash");
+    // Plant directly at `<hash>.sig`, before the publisher stores anything.
+    let sig_path = dir.join(format!("{}.sig", name(&hash)));
+    fs::write(&sig_path, planted.to_bytes()).expect("plant envelope");
+
+    // The publisher's envelope over the same image is refused.
+    let publisher =
+        SignedImage::sign_with_seed(bytes.clone(), &[12u8; 32]).expect("sign publisher");
+    let error = store
+        .put_signed(&publisher)
+        .expect_err("a planted envelope must refuse the publisher's put_signed");
+    assert_eq!(error.code(), "infinity/store", "{error}");
+    assert!(error.to_string().contains("different bytes"), "{error}");
+
+    // `get_signature` returns the planted envelope, not the publisher's.
+    let stored = store
+        .get_signature(&hash)
+        .expect("signature")
+        .expect("present");
+    assert_eq!(stored.public_key, planted.public_key);
+    assert_eq!(stored.image, bytes);
+
+    // Without a pinned key the planted envelope verifies: envelope
+    // presence is not evidence of authorship.
+    assert_eq!(
+        store.get_verified(&hash, None).expect("unpinned verified"),
+        bytes
+    );
+
+    // With the publisher's key pinned it fails: the envelope found is
+    // the attacker's.
+    let error = store
+        .get_verified_with_key(&hash, &publisher.public_key)
+        .expect_err("the publisher's key must not verify the planted envelope");
+    assert_eq!(error.code(), "infinity/signature", "{error}");
+    assert!(error.to_string().contains("another key"), "{error}");
+    fs::remove_dir_all(&dir).expect("cleanup");
+}

@@ -1609,6 +1609,31 @@ fn assert_store_spec_acl_residual(spec: &str) {
         spec.contains("The window between the last re-check and the link itself stays a documented residual"),
         "store spec must state that the window between the last re-check and the link stays a documented residual (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6)"
     );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the bounded-scope
+    // correction. The old sentence ("bounded because a substituted object
+    // fails the content-hash check") scoped the bound to the whole shared
+    // root; the hash check bounds only the bytes `get` returns, and a
+    // shared root can still deny service and plant `<hash>.sig`. The
+    // negative pin refuses the old sentence in any surrounding prose;
+    // the two verbatim pins (after whitespace normalization, like
+    // CORRECTED_POSTCREATION_SENTENCE above) pin the corrected wording
+    // in both bullets it spans. Any drift in the corrected claim fails
+    // the gate without editing the gate.
+    assert!(
+        !spec.contains("bounded because a substituted object fails the content-hash check"),
+        "store spec must not keep the unscoped 'bounded because a substituted object fails the content-hash check' claim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
+    let corrected_bounded_scope = spec_normalized(CORRECTED_BOUNDED_SCOPE);
+    assert!(
+        normalized_spec.contains(corrected_bounded_scope.as_str()),
+        "store spec must state the corrected bounded-scope wording verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
+    let corrected_first_writer = spec_normalized(CORRECTED_FIRST_WRITER);
+    assert!(
+        normalized_spec.contains(corrected_first_writer.as_str()),
+        "store spec must state the corrected first-writer-wins wording verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
@@ -1701,6 +1726,48 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
     "the temp name inside the root."
 );
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the corrected
+/// bounded-scope wording, pinned verbatim (after whitespace
+/// normalization) in `assert_store_spec_acl_residual`. The old sentence
+/// ("bounded because a substituted object fails the content-hash check
+/// and `get` reports it as absent or unreadable") presented the hash
+/// check as bounding the whole shared root; the corrected wording scopes
+/// it to the bytes `get` returns and states the two things it does not
+/// bound -- availability (unlink, a mismatched occupant blocking `put`
+/// permanently) and evidence (`<hash>.sig` is not content-addressed, so
+/// a planted envelope is what `get_signature` returns and authenticity
+/// requires `get_verified` with a pinned key). The three sentences are
+/// one const because they are one claim-set: dropping any one of them
+/// re-opens the gap the row names.
+const CORRECTED_BOUNDED_SCOPE: &str = concat!(
+    "The bound is an integrity bound only: the content-hash check bounds ",
+    "only the bytes `get` returns -- a substituted object fails the check ",
+    "and `get` reports it as absent or unreadable. It does not bound ",
+    "availability or evidence: a shared root can deny service (an object ",
+    "can be unlinked, and a mismatched occupant at an object path blocks ",
+    "`put` permanently, since there is no delete or repair API) and can ",
+    "plant `<hash>.sig`, which is not content-addressed -- an envelope ",
+    "planted before the publisher stores theirs, or after unlinking the ",
+    "publisher's, is the envelope `get_signature` returns. Envelope ",
+    "presence is therefore not evidence of authorship: authenticity ",
+    "requires `get_verified` with a pinned key.",
+);
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the corrected
+/// first-writer-wins wording for the one-envelope bullet, pinned verbatim
+/// (after whitespace normalization) in `assert_store_spec_acl_residual`.
+/// The old bullet ("refused rather than replacing evidence a reader may
+/// have pinned") read as root-trust-independent; the corrected sentence
+/// says who wins the race -- whoever writes `<hash>.sig` first -- and
+/// that a planted envelope blocks the publisher's `put_signed`
+/// permanently.
+const CORRECTED_FIRST_WRITER: &str = concat!(
+    "That is first-writer-wins, not root-trust-independent: whoever writes ",
+    "`<hash>.sig` first -- publisher or an attacker on a shared root -- owns ",
+    "the envelope `get_signature` returns, and the planted envelope blocks ",
+    "the publisher's `put_signed` permanently.",
+);
+
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): the probe's
 /// mutation anchors as named constants. Each is a verbatim fragment of
 /// the hard-wrapped live spec (`docs/spec/store.md`; line numbers are
@@ -1724,7 +1791,7 @@ const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
 ///   replacement prefixes (closure loop, re-check-post-creation loop).
 /// - `PROBE_ANCHOR_BLIND` -- `docs/spec/store.md:53`, 2 needles
 ///   (cfg(unix) restoration, blind-to-ACLs drop).
-/// - `PROBE_ANCHOR_0700` -- `docs/spec/store.md:77`, 1 needle
+/// - `PROBE_ANCHOR_0700` -- `docs/spec/store.md:90`, 1 needle
 ///   (create-path rewording).
 /// - `PROBE_ANCHOR_RECHECK` -- `docs/spec/store.md:26`, 1 needle
 ///   (re-check-sentence rewording).
@@ -1775,7 +1842,7 @@ const PROBE_ANCHOR_PAREN: &str =
 ///   co-occurrence is deliberately NOT used: the shipped spec's own
 ///   accurate sentence ("the Win32 `GetFileInformationByHandle` route
 ///   is closed too ... the other non-Unix `root_identity` arm",
-///   `docs/spec/store.md:117`) carries "closed" and "unix" in one
+///   `docs/spec/store.md:130`) carries "closed" and "unix" in one
 ///   clause, so bare co-occurrence would refuse the shipped spec. The
 ///   "on <platform>" tie is what distinguishes the closure claim
 ///   ("The window is closed on Unix by the re-check") from that
@@ -1883,7 +1950,7 @@ fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
 /// passes while every paraphrase is still caught via the other cues
 /// (see the probe's negative control). The "acl" needle is a substring:
 /// it also matches "oracle"
-/// (`docs/spec/store.md:90-91`, the F4 message/timing oracle). No shipped
+/// (`docs/spec/store.md:103-104`, the F4 message/timing oracle). No shipped
 /// clause trips on that -- the oracle clauses carry no ban in the same
 /// clause and no ban in the next clause -- but a future oracle clause
 /// that also names the ban and a cue would false-positive; that is a
@@ -1990,7 +2057,7 @@ fn assert_probe_anchors_current(spec: &str) {
         (
             "PROBE_ANCHOR_0700",
             PROBE_ANCHOR_0700,
-            "docs/spec/store.md:77",
+            "docs/spec/store.md:90",
         ),
         (
             "PROBE_ANCHOR_RECHECK",
@@ -2335,6 +2402,61 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "probe setup: the cross-reference must change the spec"
     );
     assert_store_spec_acl_residual(&mutated);
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the new pins'
+    // own probe cases. Each mutates only the corrected wording, so the
+    // only assertion that can fail is the intended new pin.
+    // (a) The bounded-scope wording, reworded -- must fail at the new
+    // verbatim pin.
+    let mutated = spec.replacen(
+        "only the bytes `get` returns",
+        "bounds every byte in the store",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the bounded-scope rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the bounded-scope wording is reworded");
+    assert!(
+        message.contains("must state the corrected bounded-scope wording verbatim"),
+        "gate must fail at the bounded-scope pin on the reworded sentence, got: {message}"
+    );
+
+    // (b) The first-writer-wins wording, dropped -- must fail at the new
+    // verbatim pin.
+    let mutated = spec.replacen(
+        "first-writer-wins, not root-trust-independent",
+        "first-writer-wins",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the first-writer-wins scoping must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the first-writer-wins scoping is dropped");
+    assert!(
+        message.contains("must state the corrected first-writer-wins wording verbatim"),
+        "gate must fail at the first-writer-wins pin on the dropped wording, got: {message}"
+    );
+
+    // (c) The old unscoped sentence, restored verbatim -- must fail at
+    // the new negative pin.
+    let mutated = format!(
+        "{spec}\nA shared root is bounded because a substituted object fails the content-hash check.\n"
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the restored old bounded sentence must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail on the restored old bounded sentence");
+    assert!(
+        message.contains("must not keep the unscoped 'bounded because"),
+        "gate must fail at the unscoped-bounded pin on the restored sentence, got: {message}"
+    );
 }
 
 /// Runs the ACL-residual gate logic and returns its panic message when it

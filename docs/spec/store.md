@@ -65,12 +65,25 @@ Store::len() / Store::try_len()
   (it forbids `unsafe` in its own code and adds no new dependency for this),
   not because it is technically impossible -- a dependency may use `unsafe`
   internally. A shared root therefore stays a documented residual
-  on Windows, macOS, and Linux mounts with non-POSIX ACLs (NFSv4/SMB),
-  bounded because a substituted object fails the content-hash check and
-  `get` reports it as absent or unreadable.
+  on Windows, macOS, and Linux mounts with non-POSIX ACLs (NFSv4/SMB).
+  The bound is an integrity bound only: the content-hash check bounds
+  only the bytes `get` returns -- a substituted object fails the check
+  and `get` reports it as absent or unreadable. It does not bound
+  availability or evidence: a shared root can deny service (an object
+  can be unlinked, and a mismatched occupant at an object path blocks
+  `put` permanently, since there is no delete or repair API) and can
+  plant `<hash>.sig`, which is not content-addressed -- an envelope
+  planted before the publisher stores theirs, or after unlinking the
+  publisher's, is the envelope `get_signature` returns. Envelope
+  presence is therefore not evidence of authorship: authenticity
+  requires `get_verified` with a pinned key.
 - One object has one envelope: re-storing the identical `SignedImage` is a
   no-op; a second envelope for the same image (another signer, another
   signature) is refused rather than replacing evidence a reader may have pinned.
+  That is first-writer-wins, not root-trust-independent: whoever writes
+  `<hash>.sig` first -- publisher or an attacker on a shared root -- owns
+  the envelope `get_signature` returns, and the planted envelope blocks
+  the publisher's `put_signed` permanently.
 - On Unix the store directory is created `0700` and objects are written `0600`.
   Secrets inside an image are in the clear at rest: anyone who can read the
   directory can read them. A shared store is a shared secret domain.

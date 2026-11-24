@@ -1520,6 +1520,14 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// an inheritable non-POSIX ACL can broaden a root `Store::open`
 /// creates. The gate now requires the create-path residual wording
 /// below, so dropping that sentence fails the gate.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5: the L9 scope -- the
+/// shared-root residual sentence names Windows, macOS, Linux mounts,
+/// NFSv4, and SMB, but the only NFSv4 pin was the bare
+/// `spec.contains("NFSv4")`, already satisfied by the blind-spots
+/// list, so reverting the sentence to the pre-L9 "on Windows and on
+/// macOS" stayed green. The gate now requires all five terms in the
+/// one shared-root-residual clause below, and the probe reverts the
+/// sentence and drops each term group to prove the pin fires.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1529,7 +1537,8 @@ fn store_spec_states_the_non_posix_acl_residual() {
 /// The assertions of `store_spec_states_the_non_posix_acl_residual`,
 /// extracted verbatim so the L8 probe test below can run the exact gate
 /// logic against mutated spec text and confirm it fails on a reworded
-/// false claim (see `store_spec_acl_residual_probe_catches_reworded_claims`).
+/// false claim (see `store_spec_acl_residual_probe_catches_reworded_claims`),
+/// and on a reverted L9 scope (see the L9-R1-F5 probe cases there).
 fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("mode-bit test only"),
@@ -1568,6 +1577,18 @@ fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("NFSv4"),
         "store spec must name NFSv4 mounts among the mode-bit blind spots"
+    );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope,
+    // clause-scoped. The bare `spec.contains("NFSv4")` pin above is
+    // satisfied by the blind-spots list (`docs/spec/store.md:53`), so
+    // reverting the shared-root sentence to the pre-L9 "on Windows and
+    // on macOS" left this gate green -- the L9 scope was unpinned. The
+    // helper requires all five terms in the ONE clause that carries
+    // both "shared root" and "documented residual" (the sentence at
+    // `docs/spec/store.md:70-71`), so no other sentence can satisfy it.
+    assert!(
+        spec_shared_root_residual_names_all_platforms(spec),
+        "store spec must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5)"
     );
     assert!(
         spec.contains("writable parent directory"),
@@ -1785,8 +1806,9 @@ const CORRECTED_FIRST_WRITER: &str = concat!(
 /// itself drift from the live spec, so the probe would stop proving
 /// anything about the shipped text unless a live-file baseline check
 /// re-proved it, which is the property option A keeps directly. The
-/// five anchors (seven `replacen` sites; the residual anchor is also
-/// the prefix of both replacement strings):
+/// six anchors (ten `replacen` sites; the residual anchor is also
+/// the prefix of both replacement strings, and the shared-root-scope
+/// anchor is the needle of all three L9-R1-F5 cases):
 /// - `PROBE_ANCHOR_RESIDUAL` -- `docs/spec/store.md:58`, 2 needles + 2
 ///   replacement prefixes (closure loop, re-check-post-creation loop).
 /// - `PROBE_ANCHOR_BLIND` -- `docs/spec/store.md:53`, 2 needles
@@ -1797,6 +1819,8 @@ const CORRECTED_FIRST_WRITER: &str = concat!(
 ///   (re-check-sentence rewording).
 /// - `PROBE_ANCHOR_PAREN` -- `docs/spec/store.md:65`, 1 needle
 ///   (accurate cross-reference passing case).
+/// - `PROBE_ANCHOR_SHARED_ROOT_SCOPE` -- `docs/spec/store.md:71`, 3 needles
+///   (L9 revert, NFSv4/SMB drop, Linux drop -- row 1287).
 ///
 /// The appended probe cases (`format!("{spec}\n{wording}\n")`) carry no
 /// anchor and are unaffected. The gate's own pins in
@@ -1809,6 +1833,8 @@ const PROBE_ANCHOR_RECHECK: &str =
     "Every write re-checks the root after the scratch file is created";
 const PROBE_ANCHOR_PAREN: &str =
     "(it forbids `unsafe` in its own code and adds no new dependency for this)";
+const PROBE_ANCHOR_SHARED_ROOT_SCOPE: &str =
+    "on Windows, macOS, and Linux mounts with non-POSIX ACLs (NFSv4/SMB)";
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: the false "closes the window on Unix"
 /// claim, in every wording the gate must catch. The old
@@ -2030,6 +2056,32 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
             .any(|pair| carries_object(&pair[0]) && carries_cue(&pair[0]) && carries_ban(&pair[1]))
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope pin,
+/// clause-scoped. The shared-root residual sentence
+/// (`docs/spec/store.md:70-71`) must name all five platforms in the
+/// one clause that carries both "shared root" and "documented
+/// residual". The bare `spec.contains` pins in
+/// `assert_store_spec_acl_residual` cannot do this: "macOS" is also
+/// satisfied by the blind-spots list and the macOS paragraph, and
+/// "NFSv4" by the blind-spots list, so a revert of this sentence to
+/// the pre-L9 "on Windows and on macOS" stayed green. The terms are
+/// bare substrings, matching the neighbouring pins' idiom: "linux"
+/// (not "linux mounts") so a legitimate reword such as "Linux
+/// NFSv4/SMB mounts" still passes. Known limit, by design: `.any()`
+/// over clauses -- a second shared-root-residual clause lacking a
+/// term would still pass via the good one, exactly as the L8 helpers
+/// accept any matching clause; and a clause naming "linux" without
+/// "mounts" would pass, since the mount wording is not itself pinned.
+fn spec_shared_root_residual_names_all_platforms(spec: &str) -> bool {
+    const PLATFORM: [&str; 5] = ["windows", "macos", "linux", "nfsv4", "smb"];
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("shared root")
+            && clause.contains("documented residual")
+            && PLATFORM.iter().all(|platform| clause.contains(platform))
+    })
+}
+
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): one
 /// assertion naming the line to update. Fails when any probe anchor
 /// no longer matches the live spec -- the spec was reworded or reflowed
@@ -2043,7 +2095,7 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// no-op still fails loudly at "probe setup" rather than silently
 /// passing a case.
 fn assert_probe_anchors_current(spec: &str) {
-    let anchors: [(&str, &str, &str); 5] = [
+    let anchors: [(&str, &str, &str); 6] = [
         (
             "PROBE_ANCHOR_RESIDUAL",
             PROBE_ANCHOR_RESIDUAL,
@@ -2068,6 +2120,11 @@ fn assert_probe_anchors_current(spec: &str) {
             "PROBE_ANCHOR_PAREN",
             PROBE_ANCHOR_PAREN,
             "docs/spec/store.md:65",
+        ),
+        (
+            "PROBE_ANCHOR_SHARED_ROOT_SCOPE",
+            PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+            "docs/spec/store.md:71",
         ),
     ];
     let missing: Vec<String> = anchors
@@ -2119,6 +2176,11 @@ fn assert_probe_anchors_current(spec: &str) {
 /// probe's old cross-reference passed trivially because its clause
 /// carries no dacl. The "prevents" residual is a separate row, 1295,
 /// and is not fixed here.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5: the L9 scope pin's three
+/// cases -- the full revert to the pre-L9 "on Windows and on macOS",
+/// the "(NFSv4/SMB)" drop, and the Linux-mounts drop -- each reverts
+/// only the shared-root scope phrase, so the only assertion that can
+/// fail is the new clause-scoped pin.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -2456,6 +2518,73 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
     assert!(
         message.contains("must not keep the unscoped 'bounded because"),
         "gate must fail at the unscoped-bounded pin on the restored sentence, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope
+    // pin's own probe cases. Each mutates only the shared-root scope
+    // phrase, so the only assertion that can fail is the intended new
+    // pin -- the bare "NFSv4" pin still passes via the blind-spots
+    // list (`docs/spec/store.md:53`), and "macOS" via the macOS
+    // paragraph, on every mutation below.
+    // (d) The L9 scope, reverted to the exact pre-L9 wording
+    // (`git show f3565ba~1:docs/spec/store.md`) -- must fail at the
+    // new clause-scoped pin. Pre-fix this stayed green (see the
+    // scratch probe `p-pre.raw.log`: 24/24 gate asserts pass on the
+    // reverted spec).
+    let mutated = spec.replacen(PROBE_ANCHOR_SHARED_ROOT_SCOPE, "on Windows and on macOS", 1);
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the L9 scope revert must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when the L9 scope is reverted");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the reverted sentence, got: {message}"
+    );
+
+    // (e) Only "(NFSv4/SMB)" dropped -- must fail at the new pin.
+    // This isolates the NFSv4/SMB terms: the bare "NFSv4" pin still
+    // passes, so only the clause-scoped pin can catch it.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+        "on Windows, macOS, and Linux mounts with non-POSIX ACLs",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping '(NFSv4/SMB)' must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when '(NFSv4/SMB)' is dropped");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the dropped '(NFSv4/SMB)', got: {message}"
+    );
+
+    // (f) Only "Linux mounts with non-POSIX ACLs" dropped -- must
+    // fail at the new pin. This isolates the "linux" term: the
+    // sentence still names Windows, macOS, NFSv4, and SMB.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+        "on Windows, macOS, and NFSv4/SMB mounts",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the Linux mounts phrase must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the Linux mounts phrase is dropped");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the dropped Linux mounts phrase, got: {message}"
     );
 }
 

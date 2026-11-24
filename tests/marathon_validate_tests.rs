@@ -781,6 +781,57 @@ fn check_bindings_validates_an_image_whose_bindings_section_ends_at_the_buffer_e
     assert_eq!(bindings[1].1, root);
 }
 
+/// `hash_entry()` reads back the last hash on a provenance image and
+/// refuses `count` as an offset fault: the entry offset used unchecked
+/// `base + index * 32` arithmetic with no bounds check against the
+/// hashes section end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F3).
+#[test]
+fn hash_entry_reads_back_the_last_hash_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    // Two distinct provenance hashes: the table sorts them, so entry 0
+    // is the 0xAB hash and the last entry (count - 1) is the 0xCD hash.
+    module.set_provenance(Some(active_infinity::Provenance {
+        producer: Some("marathon".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: vec![
+            active_infinity::ProvEntry {
+                key: "first-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xAB; 32]),
+            },
+            active_infinity::ProvEntry {
+                key: "second-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xCD; 32]),
+            },
+        ],
+    }));
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Hashes).count;
+    assert_eq!(count, 2, "two provenance hashes");
+    assert_eq!(validated.hash_entry(0).expect("entry 0"), [0xAB; 32]);
+    // The last entry reads back: the full 32 bytes, not a neighbouring entry.
+    assert_eq!(
+        validated.hash_entry(count - 1).expect("last entry"),
+        [0xCD; 32]
+    );
+    let error = validated.hash_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("hashes"),
+        "the fault names the hashes section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

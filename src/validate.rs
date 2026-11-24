@@ -3226,7 +3226,7 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// * `nodes * 4` — `check_reachability`: the traversal stack;
 /// * `(1 + bindings + 2 * annotations) * 4` — `check_reachability`: the
 ///   roots (root word, bindings, annotation subjects, constraint exprs);
-/// * `bindings * 24` — `bindings()`: one `(&str, NodeId)` per binding;
+/// * `bindings * size_of::<(&str, NodeId)>()` — `bindings()`: one `(&str, NodeId)` per binding;
 /// * `nodes * 4 * 2` — `check_acyclic`: incoming counts plus the queue;
 /// * `nodes * 4 * 3` — `check_depth`: incoming counts, depths, queue;
 /// * `nodes * 24 + annotations * 12` — the three annotation-expression
@@ -3235,8 +3235,8 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 ///   `check_annotation_depth` (offsets + targets + incoming + depths +
 ///   queue: 16n + 4a). The targets count is bounded by the annotation
 ///   count, so the annotation count is the conservative term;
-/// * `(prov_bytes / 16) * 64` — `check_provenance`: the entries `Vec`
-///   (one entry per 16 provenance bytes, ~64 bytes per `ProvEntry`);
+/// * `(prov_bytes / 16) * size_of::<ProvEntry>()` — `check_provenance`: the entries `Vec`
+///   (one entry per 16 provenance bytes, charged at `size_of::<ProvEntry>()` per entry);
 /// * `64 KiB` — fixed allowance for the hash state, `Meta`, and the small
 ///   per-check locals (all O(1)).
 ///
@@ -3276,7 +3276,7 @@ fn validate_working_bytes(header: &Header, limits: Limits) -> Result<()> {
             .saturating_add(annotations.saturating_mul(2))
             .saturating_mul(4),
     );
-    bound = bound.saturating_add(bindings.saturating_mul(24));
+    bound = bound.saturating_add(bindings.saturating_mul(size_of::<(&str, NodeId)>() as u64));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
     bound = bound.saturating_add(
@@ -3284,7 +3284,7 @@ fn validate_working_bytes(header: &Header, limits: Limits) -> Result<()> {
             .saturating_mul(24)
             .saturating_add(annotations.saturating_mul(12)),
     );
-    bound = bound.saturating_add(prov_bytes / 16 * 64);
+    bound = bound.saturating_add(prov_bytes / 16 * size_of::<ProvEntry>() as u64);
     bound = bound.saturating_add(64 << 10);
     if bound > limits.max_working_bytes {
         return Err(Error::Limit {

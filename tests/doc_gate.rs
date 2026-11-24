@@ -2172,11 +2172,13 @@ fn metadata_accessors_document_the_binding_charge() {
 /// computes `nodes * 24 + annotations * 12` literally, so the term is
 /// true on every target and its existing pin is untouched. The
 /// `validate_working_bytes` formula terms (`bindings * 24`,
-/// `(prov_bytes / 16) * 64`) likewise describe the code's literal
-/// arithmetic, which is the code on every target; on 32-bit those
-/// literals over-count the true allocation (12 per binding, 56 per
-/// `ProvEntry`) in the fail-closed direction, which is a code observation
-/// for the coordinator, not a prose fix, so the formula is left alone.
+/// `(prov_bytes / 16) * 64`) likewise described the code's literal
+/// arithmetic at the time; on 32-bit those literals over-counted the true
+/// allocation (12 per binding, 56 per `ProvEntry`) in the fail-closed
+/// direction. That code observation is now fixed, not left alone: the
+/// follow-up item CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1-R1-F1 replaced
+/// both literals with `size_of` charges and reworded the formula doc the
+/// same way (see `working_bytes_formula_states_size_of_charges`).
 ///
 /// Scope limit, stated plainly: the per-file counts pin occurrences in
 /// a file, not which doc block each sits in -- a phrase moved to a
@@ -2344,5 +2346,112 @@ fn remaining_charge_figures_are_architecture_neutral() {
                 "{relative} must not state the stale 64-bit '{stale}'"
             );
         }
+    }
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1-R1-F1: the `validate_working_bytes`
+/// formula doc and the two code charges it documents must state the
+/// bindings and provenance terms as `size_of` expressions, not 64-bit
+/// literals (follow-up to the L3-R1-F1 item, same defect class, in code
+/// not prose; found by F1 while fixing the prose figures). The code
+/// charged `bindings.saturating_mul(24)` and `prov_bytes / 16 * 64`,
+/// while the true materialised sizes on 32-bit are 12 bytes per binding
+/// (`(&str, NodeId)`, measured on wasm32-wasip1) and 56 bytes per
+/// `ProvEntry` (measured on wasm32-wasip1; 64 bytes on 64-bit). The code
+/// therefore over-counted those two terms on 32-bit, in the fail-closed
+/// direction (the bound is larger than the true working set, so it
+/// refuses earlier, never later). The formula doc described the code's
+/// literal arithmetic and was accurate relative to the code, so it is
+/// updated WITH the code fix, not reworded alone. Both sizes were
+/// verified live before fixing, by measuring `size_of` on the 64-bit
+/// host and by executing the same probe under wasmtime on wasm32-wasip1
+/// (sizes-host.log, sizes-wasm-run.log): `(&str, NodeId)` 24 -> 12,
+/// `ProvEntry` 64 -> 56.
+///
+/// The CSR term (`nodes * 24 + annotations * 12`) is NOT in scope: it is
+/// `u32` arithmetic over `Vec<u32>` arrays (`annotation_expr_csr()`
+/// returns `Result<(Vec<u32>, Vec<u32>)>`; the three Kahn passes build
+/// only `Vec<u32>` / `VecDeque<u32>` arrays), target-independent, proven
+/// in the L3-R1-F1 record section 1, and it is pinned here as
+/// deliberately unchanged so a later pass does not "fix" it.
+///
+/// A behaviour test cannot discriminate on a 64-bit host (`size_of`
+/// equals the literals there) -- this pin is the test, as in the
+/// L2-R1-F1..F4 items. The negative controls are both levels, and they
+/// discriminate on this host: the assertions match literal occurrences
+/// in files on disk, so they discriminate on any host, 64-bit or
+/// 32-bit -- no host-specific behaviour is involved.
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes. The negative pins
+/// scan src/validate.rs only: the stale phrases are quoted as history
+/// in this file's own doc comments (the L3-R1-F1 test above, and this
+/// test's doc comment), so a whole-file scan of doc_gate.rs would trip
+/// on its own discussion. The pins do not execute anything on a 32-bit
+/// target -- no 32-bit run of the suite exists on this machine; the
+/// 32-bit correctness of the charges rests on the live wasm32-wasip1
+/// size measurement plus the identical `size_of` expressions in the
+/// library charge, not on a 32-bit test run; none is claimed.
+#[test]
+fn working_bytes_formula_states_size_of_charges() {
+    let validate =
+        fs::read_to_string(repo_path("src/validate.rs")).expect("src/validate.rs exists");
+    let vflat = validate
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Positive pins: the formula doc states both terms as `size_of`.
+    assert!(
+        vflat.contains("`bindings * size_of::<(&str, NodeId)>()`"),
+        "validate.rs working-bytes formula doc must state the bindings term as a size_of expression"
+    );
+    assert!(
+        vflat.contains("`(prov_bytes / 16) * size_of::<ProvEntry>()`"),
+        "validate.rs working-bytes formula doc must state the provenance term as a size_of expression"
+    );
+    assert!(
+        vflat.contains("charged at `size_of::<ProvEntry>()` per entry"),
+        "validate.rs working-bytes formula doc must state the per-entry ProvEntry charge as a size_of expression"
+    );
+    // Positive pins: the code charges `size_of`, not literals.
+    assert!(
+        validate.contains("bindings.saturating_mul(size_of::<(&str, NodeId)>() as u64)"),
+        "validate_working_bytes must charge bindings at size_of::<(&str, NodeId)>()"
+    );
+    assert!(
+        validate.contains("prov_bytes / 16 * size_of::<ProvEntry>() as u64"),
+        "validate_working_bytes must charge provenance entries at size_of::<ProvEntry>()"
+    );
+    // Deliberately unchanged: the CSR term is `u32` arithmetic, true on
+    // every target, in both its prose site and its code.
+    assert!(
+        vflat.contains("`nodes * 24 + annotations * 12`"),
+        "validate.rs working-bytes formula doc must keep the target-independent CSR term as stated"
+    );
+    assert_eq!(
+        validate.matches(".saturating_mul(24)").count(),
+        1,
+        "validate_working_bytes must keep exactly one saturating_mul(24): the CSR nodes term"
+    );
+    assert_eq!(
+        validate.matches("annotations.saturating_mul(12)").count(),
+        1,
+        "validate_working_bytes must keep the CSR annotations term"
+    );
+    // Negative pins: the stale literals must occur nowhere in validate.rs.
+    for stale in [
+        "`bindings * 24`",
+        "`(prov_bytes / 16) * 64`",
+        "~64 bytes per `ProvEntry`",
+        "bindings.saturating_mul(24)",
+        "prov_bytes / 16 * 64",
+    ] {
+        assert!(
+            !validate.contains(stale),
+            "validate.rs must not state the stale 64-bit '{stale}'"
+        );
     }
 }

@@ -18,12 +18,28 @@ fn cli() -> Command {
     // the seam for every child: every `write_output(..., None)` command
     // (encode, proof issue, dict train, dict apply) would fail with the
     // seam error, and the "unarmed control" in the armed-success test
-    // would not be unarmed. Strip the variable here, so every child
-    // starts unarmed; `run_env` still arms a child by setting the
-    // variable after this removal (`Command::env` wins over the earlier
-    // `env_remove` -- pinned by
-    // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`).
-    command.env_remove("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT");
+    // would not be unarmed.
+    // CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2: the strip was not hermetic
+    // -- a second ambient input leaked through. `signing_seed`
+    // (cli/active-infinity-cli/src/lib.rs:1763) reads
+    // `ACTIVE_INFINITY_SIGN_SEED` unconditionally for every `store put`
+    // (call at lib.rs:348): a parent exporting an empty seed made
+    // every plain put fail with exit 2, and a valid parent seed
+    // silently signed every plain put. The fix clears the whole child
+    // environment instead of removing one variable at a time: the CLI
+    // needs no ambient environment at all -- its only environment
+    // reads are the two `ACTIVE_INFINITY_*` variables (the seam at
+    // lib.rs:1320 and the seed at lib.rs:1826), program lookup uses
+    // the absolute `CARGO_BIN_EXE_*` path rather than the child `PATH`,
+    // and the only subprocess spawn (`cmd` for `mklink`) and the only
+    // `temp_dir` call live in the lib's `#[cfg(test)]` module, not in
+    // the shipped binary -- so nothing the child legitimately needs
+    // is lost. `run_env` still arms a child by setting a variable
+    // after this clear (`Command::env` adds to the cleared
+    // environment -- pinned by
+    // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`
+    // and by `a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put`).
+    command.env_clear();
     command
 }
 
@@ -160,6 +176,33 @@ impl Drop for ParentSeamVar {
                 std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
             }
             None => std::env::remove_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
+        }
+    }
+}
+
+/// Restores `ACTIVE_INFINITY_SIGN_SEED` in the test process when dropped
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2): the hermeticity test sets the
+/// variable process-wide, and the previous value -- if any -- must come
+/// back, so a developer shell that already had it set (the scenario
+/// under test) is not disturbed for the rest of the run. The mirror of
+/// `ParentSeamVar` above, for the seed rather than the seam.
+struct ParentSignSeedVar(Option<String>);
+
+impl ParentSignSeedVar {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var("ACTIVE_INFINITY_SIGN_SEED").ok();
+        std::env::set_var("ACTIVE_INFINITY_SIGN_SEED", value);
+        Self(previous)
+    }
+}
+
+impl Drop for ParentSignSeedVar {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => {
+                std::env::set_var("ACTIVE_INFINITY_SIGN_SEED", value);
+            }
+            None => std::env::remove_var("ACTIVE_INFINITY_SIGN_SEED"),
         }
     }
 }
@@ -1227,6 +1270,91 @@ fn unarmed_commands_succeed_when_the_parent_shell_arms_the_seam() {
     );
     assert!(armed.status.success(), "{}", stderr(&armed));
     assert_eq!(fs::read(&restored).expect("restored"), bytes);
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2: a parent shell exporting
+/// `ACTIVE_INFINITY_SIGN_SEED` must neither break nor sign a plain
+/// `store put`. The seed is read unconditionally by `signing_seed` for
+/// every `store put`, so before the `env_clear` in `cli()` an empty
+/// parent seed made every plain put fail with exit 2, and a valid parent
+/// seed silently signed every plain put (a signature-negative
+/// expectation -- "no .sig", `store signature` fails -- went
+/// ambient-dependent). Both arms set the variable process-wide, exactly
+/// as a parent shell would, and restore it on drop; the child starts
+/// from the cleared environment, so it must see neither value. Arm 1
+/// (empty seed): the put succeeds and the object is unsigned. Arm 2
+/// (valid seed): the put succeeds, stays unsigned, and stderr carries
+/// no "signed with the seed" note -- the seed never reached the child.
+/// The arms run in one test, like the three arms of
+/// `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`: two
+/// tests setting the same process-wide variable in parallel could hand
+/// each other's child the wrong value.
+#[test]
+fn a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put() {
+    let dir = sandbox("parent-sign-seed");
+    let image_path = dir.join("image.ainf");
+    write(&image_path, &image(6));
+    let seed = "01".repeat(32);
+
+    // Arm 1: an empty parent seed. Without the strip the put fails
+    // with exit 2 ("is set but empty") and no object is stored.
+    let store = dir.join("store-empty");
+    let store_arg = store.to_str().expect("store path");
+    let _restore_empty = ParentSignSeedVar::set("");
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
+    assert!(
+        !stderr(&put).contains("is set but empty"),
+        "stderr must not name an empty seed the child never saw: {}",
+        stderr(&put)
+    );
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    let signature = run(&["store", "signature", &hash, "--root", store_arg]);
+    assert!(
+        !signature.status.success(),
+        "store signature must fail for an unsigned object, got {}: {}",
+        signature.status,
+        stderr(&signature)
+    );
+    drop(_restore_empty);
+
+    // Arm 2: a valid parent seed. Without the strip the put signs the
+    // object: `store signature` would exit 0 and print the signer key,
+    // and stderr would carry the "signed with the seed" note. A
+    // separate store keeps the arms independent.
+    let store = dir.join("store-valid");
+    let store_arg = store.to_str().expect("store path");
+    let _restore_valid = ParentSignSeedVar::set(seed.as_str());
+    let put = run(&[
+        "store",
+        "put",
+        image_path.to_str().expect("image path"),
+        "--root",
+        store_arg,
+    ]);
+    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
+    assert!(
+        !stderr(&put).contains("signed with the seed from ACTIVE_INFINITY_SIGN_SEED"),
+        "stderr must not claim a signature from a seed the child never saw: {}",
+        stderr(&put)
+    );
+    let hash = stdout(&put).trim().to_string();
+    assert_eq!(hash.len(), 64);
+    let signature = run(&["store", "signature", &hash, "--root", store_arg]);
+    assert!(
+        !signature.status.success(),
+        "store signature must fail: the parent seed must not sign a plain put, got {}: {}",
+        signature.status,
+        stderr(&signature)
+    );
+    drop(_restore_valid);
 }
 
 #[test]

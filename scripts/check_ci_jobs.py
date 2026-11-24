@@ -49,6 +49,16 @@ Contract, per `.github/workflows/ci.yml` file checked:
      script runs read-only. Files that do not define `ci-contract`
      skip this item, so the other workflow files keep their existing
      status.
+  8. Each of `cli` and `cli-windows` runs a `cargo test --release
+     --locked` step (CAND-R2-INF-CLI03-R3-F1-R1-L3-R1-F3, row 1265):
+     the release leg is what exercises the store-root seam in a
+     release build, and until this item existed nothing in-tree
+     required the step -- dropping it from either job left the
+     aggregate green while the release pin went vacuous. The step
+     must be one line carrying `cargo test` with both `--release` and
+     `--locked`, as a `run:` line or a command line inside a `run: |`
+     block; the flag order is free. A debug-only step, a release run
+     without `--locked`, or the flags in a comment does not count.
 
 Parsing is stdlib-only regex over the raw text, like
 `scripts/check_action_pins.py` -- no PyYAML dependency, so the gate runs
@@ -83,6 +93,8 @@ CONTRACT_CHECKOUT = re.compile(r"^\s+-\s+uses:\s*actions/checkout@")
 CONTRACT_PERSIST_FALSE = re.compile(r"^\s+persist-credentials:\s*false\s*(?:#.*)?$")
 JOB_LEVEL_KEY = re.compile(r"^    \S")
 NEXT_STEP = re.compile(r"^      -\s")
+RELEASE_RUN = re.compile(r"^\s+(?:-\s+)?run:\s")
+RELEASE_CONTINUATION = re.compile(r"^          \S")
 
 
 def parse_jobs(text):
@@ -126,6 +138,31 @@ def parse_flow_needs(inner):
             return [], f"needs: has an entry `{raw.strip()}` that is not a job name"
         names.append(item)
     return names, None
+
+
+def job_has_release_step(block):
+    """Item 8: does this job block run `cargo test --release --locked`?
+
+    One non-comment line in the block must carry `cargo test` with both
+    `--release` and `--locked`: either the `run:` line itself (both the
+    `run: ...` and the `- run: ...` spellings) or a command line inside
+    a `run: |` block (indented deeper than the step). The flag order is
+    free. The comment strip is deliberate: a step that only mentions
+    the command in a comment does not run it. A command split across
+    two lines does not count either -- the step must be readable as one
+    line, so a later edit cannot hide a dropped flag in a continuation.
+    """
+    for line in block:
+        code = line.split("#", 1)[0]
+        if "cargo test" not in code:
+            continue
+        if "--release" not in code or "--locked" not in code:
+            continue
+        if RELEASE_RUN.match(line):
+            return True
+        if RELEASE_CONTINUATION.match(line):
+            return True
+    return False
 
 
 def contract_job_problems(path, jobs):
@@ -269,6 +306,12 @@ def check(path):
     for leg in REQUIRED:
         if leg not in jobs:
             problems.append(f"{path}: job `{leg}` is not defined")
+        elif not job_has_release_step(jobs[leg]):
+            problems.append(
+                f"{path}: job `{leg}` has no `cargo test --release --locked` "
+                f"step -- the release leg is not enforced in-tree (the "
+                f"store-root seam pin would go vacuous in release if the "
+                f"step is dropped; CAND-R2-INF-CLI03-R3-F1-R1-L3-R1-F3)")
     return problems
 
 
@@ -311,7 +354,8 @@ def main(argv):
         else:
             print(f"  ok: `{AGGREGATE}` needs exactly "
                   f"{', '.join('`' + leg + '`' for leg in REQUIRED)}, "
-                  f"runs always, enforces success")
+                  f"runs always, enforces success, and both legs run "
+                  f"`cargo test --release --locked`")
     duplicates = duplicate_aggregate_files(scan_files)
     if duplicates:
         message = (

@@ -1290,7 +1290,8 @@ fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<()
 /// it cannot leak into any other test. The pin tests include a
 /// release-profile case
 /// (`store_get_seam_refuses_a_mismatched_root_in_release_builds` in
-/// tests/cli_tests.rs) that exists only in release test binaries, and
+/// tests/cli_tests.rs) that runs in both profiles since row 1265 (its
+/// `#[cfg(not(debug_assertions))]` was deleted), and
 /// the CI CLI jobs run the suite under `--release` too, so the pin is
 /// gated in both profiles.
 fn expected_store_root() -> Option<String> {

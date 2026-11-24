@@ -871,8 +871,9 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
 /// and the armed negative control next door pins the mismatch refusal.)
 /// The release-profile case is
 /// `store_get_seam_refuses_a_mismatched_root_in_release_builds` below
-/// (CAND-R2-INF-CLI03-R3-F1-R1-L3): it exists only in release test
-/// binaries, and the mismatch arm is the one that detects a vacuous pin
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L3; row 1265 removed its
+/// `#[cfg(not(debug_assertions))]`, so it now runs in both profiles),
+/// and the mismatch arm is the one that detects a vacuous pin
 /// -- this success test passes whether the seam is consulted or not.
 ///
 /// What this test does NOT pin, stated honestly: the re-check's refusal
@@ -1016,14 +1017,26 @@ fn store_get_refuses_when_the_seam_expects_a_different_root() {
     );
 }
 
-/// CAND-R2-INF-CLI03-R3-F1-R1-L3: the release-profile case for the
-/// store-root seam. This test exists only in release test binaries
-/// (`#[cfg(not(debug_assertions))]`): under `cargo test` (debug) it
-/// does not compile in, and the same scenario is covered there by
-/// `store_get_refuses_when_the_seam_expects_a_different_root`.
+/// CAND-R2-INF-CLI03-R3-F1-R1-L3-R1-F3 (row 1265): the release-profile
+/// case for the store-root seam. It used to exist only in release test
+/// binaries (`#[cfg(not(debug_assertions))]`): under `cargo test`
+/// (debug) it did not compile in, so a bare exact-name run in debug
+/// exited 0 with "0 passed" while running nothing, and the release leg
+/// was enforced only by convention -- `scripts/check_ci_jobs.py`
+/// checked the `cli-gate` aggregate, not the steps. The cfg is deleted
+/// (row 1265, reviewer option (a)): the test now runs in both profiles,
+/// and the script requires a `cargo test --release --locked` step in
+/// both `cli` and `cli-windows` (contract item 8). The same scenario is
+/// also covered by `store_get_refuses_when_the_seam_expects_a_different_root`,
+/// which carries the same mismatch arm plus the `"."` arm and fails on a
+/// vacuous seam in release (probe: checks-log legs P1c/P1d of this row);
+/// this test is kept as the dedicated named release pin -- not deleted --
+/// so the `ci.yml` release-leg comments that name it stay accurate.
+/// The name still describes the scenario it pins (the release-builds
+/// seam behaviour), even though the test now also runs in debug.
 ///
-/// Why a release-only test, and why the mismatch arm is the detecting
-/// one: the seam used to be consulted only in debug builds
+/// Why keep a dedicated release pin, and why the mismatch arm is the
+/// detecting one: the seam used to be consulted only in debug builds
 /// (`cfg!(debug_assertions)` at the call site in `write_output`), so a
 /// release binary ignored the variable entirely. The armed-success test
 /// cannot detect that -- a `store get` succeeds whether the seam is
@@ -1038,8 +1051,9 @@ fn store_get_refuses_when_the_seam_expects_a_different_root() {
 /// here: after the fix the check is profile-independent, so one
 /// mismatch arm proves the release path is consulted. The CI CLI jobs
 /// run the suite under `--release` too, so this test is gated, not
-/// just runnable.
-#[cfg(not(debug_assertions))]
+/// just runnable; `scripts/check_ci_jobs.py` (contract item 8) requires
+/// the `--release` step in both `cli` and `cli-windows`, so the leg
+/// cannot silently drop out of the workflow.
 #[test]
 fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
     let dir = sandbox("store-get-output-release-seam");

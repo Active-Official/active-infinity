@@ -19,8 +19,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_ci_jobs
 
 
-def workflow(needs_block):
-    """Minimal workflow; only the `needs:` block varies ("" = absent)."""
+def workflow(needs_block, release="single"):
+    """Minimal workflow; only the `needs:` block varies ("" = absent).
+
+    `release` selects the release-step shape in both legs: "single" (a
+    one-line `run: cargo test --release --locked` step, the live form),
+    "block" (a `run: |` block whose command line carries the step), or
+    "absent" (no release step -- the item-8 negative control).
+    """
+    if release == "single":
+        release_lines = ["      - run: cargo test --release --locked"]
+    elif release == "block":
+        release_lines = [
+            "      - name: CLI tests (release profile)",
+            "        run: |",
+            "          cargo test --release --locked",
+        ]
+    elif release == "absent":
+        release_lines = []
+    else:
+        raise ValueError(f"unknown release shape: {release!r}")
     lines = [
         "name: probe",
         "on: [push]",
@@ -29,10 +47,12 @@ def workflow(needs_block):
         "    runs-on: ubuntu-latest",
         "    steps:",
         "      - run: echo cli",
+        *release_lines,
         "  cli-windows:",
         "    runs-on: windows-latest",
         "    steps:",
         "      - run: echo cli-windows",
+        *release_lines,
         "  cli-gate:",
         "    if: always()",
     ]
@@ -127,6 +147,81 @@ class CheckCiJobsTest(unittest.TestCase):
     def test_block_form_missing_leg_fails(self):
         problems = self.check_text(workflow("    needs:\n      - cli"))
         self.assertTrue(any("missing `cli-windows`" in p for p in problems), problems)
+
+    def test_release_step_single_line_passes(self):
+        # CAND-R2-INF-CLI03-R3-F1-R1-L3-R1-F3 (row 1265, item 8): the
+        # live one-line form passes.
+        problems = self.check_text(workflow("    needs:\n      - cli\n      - cli-windows"))
+        self.assertEqual(problems, [])
+
+    def test_release_step_block_form_passes(self):
+        # The `run: |` block form passes: the command line carries the step.
+        problems = self.check_text(workflow(
+            "    needs:\n      - cli\n      - cli-windows", release="block"))
+        self.assertEqual(problems, [])
+
+    def test_release_step_flag_order_free(self):
+        # `--locked --release` counts the same as `--release --locked`.
+        text = workflow("    needs:\n      - cli\n      - cli-windows")
+        text = text.replace(
+            "cargo test --release --locked", "cargo test --locked --release")
+        self.assertEqual(self.check_text(text), [])
+
+    def test_release_step_missing_in_both_legs_fails(self):
+        # CI-contract negative control (row 1265): remove the step in a
+        # fixture and require the script to fail, naming both legs.
+        problems = self.check_text(workflow(
+            "    needs:\n      - cli\n      - cli-windows", release="absent"))
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(any(
+            "job `cli` has no `cargo test --release --locked` step" in p
+            for p in problems), problems)
+        self.assertTrue(any(
+            "job `cli-windows` has no `cargo test --release --locked` step" in p
+            for p in problems), problems)
+
+    def test_release_step_missing_in_one_leg_fails(self):
+        # Only the leg that lost the step is named; the other stays clean.
+        text = workflow("    needs:\n      - cli\n      - cli-windows")
+        head, sep, tail = text.partition("  cli-windows:")
+        tail = tail.replace(
+            "      - run: cargo test --release --locked\n", "", 1)
+        problems = self.check_text(head + sep + tail)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(any(
+            "job `cli-windows` has no `cargo test --release --locked` step" in p
+            for p in problems), problems)
+        self.assertFalse(any(
+            "job `cli` has no `cargo test --release --locked` step" in p
+            for p in problems), problems)
+
+    def test_release_step_without_locked_fails(self):
+        # A release run without --locked does not count.
+        text = workflow("    needs:\n      - cli\n      - cli-windows")
+        text = text.replace("cargo test --release --locked", "cargo test --release")
+        problems = self.check_text(text)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(all("has no `cargo test --release --locked` step" in p
+                            for p in problems), problems)
+
+    def test_release_step_without_release_fails(self):
+        # A debug-only step does not count.
+        text = workflow("    needs:\n      - cli\n      - cli-windows")
+        text = text.replace("cargo test --release --locked", "cargo test --locked")
+        problems = self.check_text(text)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(all("has no `cargo test --release --locked` step" in p
+                            for p in problems), problems)
+
+    def test_release_step_in_comment_does_not_count(self):
+        # The flags in a comment do not run the step (fail-closed).
+        text = workflow("    needs:\n      - cli\n      - cli-windows")
+        text = text.replace("      - run: cargo test --release --locked",
+                            "      # cargo test --release --locked")
+        problems = self.check_text(text)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(all("has no `cargo test --release --locked` step" in p
+                            for p in problems), problems)
 
     def test_non_utf8_file_yields_violation_and_exit_1(self):
         # CAND-R2-INF-CLI04-R3-F2-R1-L8: a non-UTF-8 file must yield a

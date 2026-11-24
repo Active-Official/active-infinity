@@ -747,6 +747,40 @@ fn bindings_reads_back_the_last_entry_on_a_multi_binding_image() {
     assert_eq!(bindings[1].1, root);
 }
 
+/// `check_bindings()` reads the root entry's reserved word at the
+/// bindings section base: the read used unchecked `base + 4` with no
+/// checked arithmetic and no bounds check against the bindings section
+/// end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2). The bindings section is
+/// written last, so on this image it ends exactly at the buffer end,
+/// and validation still succeeds through `Validated::new`.
+#[test]
+fn check_bindings_validates_an_image_whose_bindings_section_ends_at_the_buffer_end() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    // `Validated::new` runs `check_bindings` internally: the root-entry
+    // read at `base + 4` executes here, on a section that ends exactly
+    // at the buffer end.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Bindings);
+    assert_eq!(
+        span.offset as usize + span.count as usize * 8,
+        bytes.len(),
+        "the bindings section ends exactly at the buffer end"
+    );
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

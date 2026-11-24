@@ -1059,10 +1059,32 @@ impl<'a> Validated<'a> {
             });
         }
         let base = self.header.span(Section::Bindings).offset as usize;
-        if read_u32(self.buf, base + 4)? != 0 {
+        // Checked arithmetic throughout: `base + 4` in `usize` wraps on a
+        // 32-bit target for a near-`usize::MAX` section offset and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic -- the same shape `bindings` and
+        // `binding_entry` already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2).
+        let node = base.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: base as u64,
+        })?;
+        let end = node.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: node as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: node as u64,
+            });
+        }
+        if read_u32(self.buf, node)? != 0 {
             return Err(Error::ReservedNonZero {
                 section: "bindings",
-                offset: (base + 4) as u64,
+                offset: node as u64,
             });
         }
         if count > self.limits.max_bindings {

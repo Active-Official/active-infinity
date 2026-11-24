@@ -2269,8 +2269,36 @@ impl InfinityModule {
     /// like an out-of-range child (`validate_structure` already
     /// range-checks annotations before calling the sweeps, so this is
     /// belt-and-braces for a direct caller).
+    ///
+    /// CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): with no Constraint
+    /// annotation there is no annotation edge, so this returns empty
+    /// vectors without allocating anything, mirroring the encoder's
+    /// `check_annotation_graph` pre-CSR early return
+    /// (canonical.rs:419-424, rework 9 finding #4). The sweeps treat
+    /// an empty `offsets` as "no annotation edge" (`csr_range`), so a
+    /// content-only module pays no CSR allocation in either sweep.
+    /// (The wire `check_annotation_depth` early return is NOT the
+    /// model here: it builds its CSR first and only skips the sweep,
+    /// validate.rs:3010-3016.)
     fn annotation_expr_csr(&self, count: u32) -> Result<(Vec<u32>, Vec<u32>), super::Error> {
         use super::Error;
+        // CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): with no Constraint
+        // annotation there is no annotation edge to index, so skip
+        // the CSR arrays entirely -- offsets, targets, and the
+        // cursor clone -- instead of allocating two node-sized u32
+        // arrays per sweep for a graph that has no annotation edge.
+        // This mirrors the encoder's pre-CSR early return; the
+        // `#[cfg(test)]` note below therefore counts only calls
+        // that proceed past this return.
+        if !self
+            .annotations
+            .iter()
+            .any(|annotation| matches!(&annotation.kind, AnnotationKind::Constraint { .. }))
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        #[cfg(test)]
+        note_annotation_expr_csr_build();
         let mut offsets = vec![0u32; count as usize + 1];
         for annotation in &self.annotations {
             if let AnnotationKind::Constraint { .. } = &annotation.kind {
@@ -2355,9 +2383,7 @@ impl InfinityModule {
             // so a duplicate annotation (two identical edges) stays
             // balanced. `node` comes from the queue, so it is below
             // `count` and the CSR slice is in range.
-            let start = offsets[node as usize] as usize;
-            let end = offsets[node as usize + 1] as usize;
-            for target in &targets[start..end] {
+            for target in &targets[csr_range(&offsets, node as usize)] {
                 let slot = &mut incoming[*target as usize];
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
@@ -2460,9 +2486,7 @@ impl InfinityModule {
             // An annotation edge counts exactly as a content edge here:
             // the target's depth grows by one and the ceiling refuses it,
             // mirroring `validate::check_depth`.
-            let start = offsets[node as usize] as usize;
-            let end = offsets[node as usize + 1] as usize;
-            for target in &targets[start..end] {
+            for target in &targets[csr_range(&offsets, node as usize)] {
                 if next > max_depth {
                     return Err(Error::Depth { limit: max_depth });
                 }
@@ -2681,6 +2705,64 @@ fn annotation_order(kind: &AnnotationKind) -> u32 {
     }
 }
 
+// Test-only count of the annotation-expression CSR builds
+// `annotation_expr_csr` actually builds, per thread (same pattern
+// as `ANNOTATION_GRAPH_SWEEPS` in canonical.rs): the IR sweeps
+// must not build the CSR at all when no annotation is a constraint
+// (CAND-R2-INF-DEC02-OPT-C-R1-L2, LOW) -- a content-only module
+// used to allocate one node-sized u32 array per sweep plus a
+// same-sized cursor clone, twice per `validate_structure` call,
+// charged to neither `max_decoded_bytes` nor `max_working_bytes`.
+// The counter is noted once per call that proceeds past the early
+// return, so a test can prove the content-only module builds no
+// CSR while a constrained module still builds it (once per sweep).
+// The counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static IR_ANNOTATION_EXPR_CSR_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `IR_ANNOTATION_EXPR_CSR_BUILDS`.
+#[cfg(test)]
+fn annotation_expr_csr_builds() -> usize {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.get())
+}
+
+/// Test-only increment of `IR_ANNOTATION_EXPR_CSR_BUILDS`: one call per
+/// `annotation_expr_csr` call that proceeds past the early return.
+#[cfg(test)]
+fn note_annotation_expr_csr_build() {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.set(calls.get() + 1));
+}
+
+/// Test-only reset of `IR_ANNOTATION_EXPR_CSR_BUILDS`.
+/// A test that asserts on it must reset it first -- otherwise a
+/// build run by an earlier test on the same thread leaks into the
+/// reading (same reason as `reset_annotation_graph_sweeps`).
+#[cfg(test)]
+fn reset_annotation_expr_csr_builds() {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.set(0));
+}
+
+/// The annotation-expression targets of `node` in the CSR built by
+/// `annotation_expr_csr`: `offsets[node]..offsets[node + 1]`, or empty
+/// when the CSR was skipped (CAND-R2-INF-DEC02-OPT-C-R1-L2: no
+/// Constraint annotation, so `annotation_expr_csr` returns empty
+/// vectors without allocating). An empty `offsets` means every node
+/// has no annotation edge, so the range is empty for every node;
+/// a non-empty `offsets` always has `count + 1` entries, so the
+/// indexing below is in range for every node below `count`.
+fn csr_range(offsets: &[u32], node: usize) -> std::ops::Range<usize> {
+    if offsets.is_empty() {
+        0..0
+    } else {
+        offsets[node] as usize..offsets[node + 1] as usize
+    }
+}
+
 /// Builder helpers that keep the node graph consistent while constructing a
 /// module by hand or from another IR.
 #[derive(Debug, Default)]
@@ -2719,5 +2801,69 @@ impl ModuleBuilder {
 
     pub fn build(self) -> InfinityModule {
         self.module
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        annotation_expr_csr_builds, reset_annotation_expr_csr_builds, AnnotationKind,
+        InfinityModule, Inode,
+    };
+
+    /// CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): the IR sweeps must not
+    /// build the annotation-expression CSR at all when no annotation
+    /// is a constraint. After the fix `annotation_expr_csr` returns
+    /// empty vectors without allocating (mirroring the encoder's
+    /// `check_annotation_graph` pre-CSR early return), and the two
+    /// sweeps read the empty CSR as "no annotation edge" through
+    /// `csr_range`. This test proves the skip (zero builds for an
+    /// Intent-only module) and the guard (two builds - one per sweep -
+    /// for a module with a constraint) through `validate_structure`,
+    /// which runs both sweeps in order once the range checks pass.
+    #[test]
+    fn content_only_module_builds_no_annotation_expr_csr() {
+        // Rework 6 finding #8 (LOW): reset the thread counter first.
+        reset_annotation_expr_csr_builds();
+        // Intent-only module: no CSR must be built.
+        let mut free = InfinityModule::new();
+        let froot = free.push(Inode::Int(0));
+        free.set_root(Some(froot));
+        let fsubject = free.push(Inode::Array {
+            elements: vec![froot],
+        });
+        free.annotate(fsubject, AnnotationKind::Intent("s".to_string()));
+        free.validate_structure(u64::MAX, 4096)
+            .expect("the Intent-only module must validate");
+        assert_eq!(
+            annotation_expr_csr_builds(),
+            0,
+            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the content-only module must build no annotation-expression CSR"
+        );
+        // Constrained module: the CSR must still build (once per
+        // sweep - the counter itself must work). The module is
+        // acyclic: node `a` carries `Constraint { expr: b }`, and
+        // `b` has no outgoing edge, so the combined graph has the
+        // single annotation edge and validates.
+        reset_annotation_expr_csr_builds();
+        let mut constrained = InfinityModule::new();
+        let a = constrained.push(Inode::Int(0));
+        let b = constrained.push(Inode::Null);
+        constrained.set_root(Some(a));
+        constrained.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: b,
+            },
+        );
+        constrained
+            .validate_structure(u64::MAX, 4096)
+            .expect("the constrained acyclic module must validate");
+        assert_eq!(
+            annotation_expr_csr_builds(),
+            2,
+            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the constrained module must still build the CSR once per sweep (the counter itself must work)"
+        );
     }
 }

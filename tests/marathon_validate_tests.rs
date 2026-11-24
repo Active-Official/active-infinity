@@ -724,6 +724,29 @@ fn an_extension_index_out_of_range_is_an_offset_fault() {
     );
 }
 
+/// `bindings()` reads back every entry on a multi-binding image, last
+/// entry included: the loop used unchecked `base + index * 8` arithmetic
+/// with no bounds check against the bindings section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
+#[test]
+fn bindings_reads_back_the_last_entry_on_a_multi_binding_image() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

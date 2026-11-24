@@ -906,7 +906,13 @@ impl<'a> Validated<'a> {
         }
     }
 
-    /// Name bindings in canonical order (sorted by name).
+    /// Name bindings in canonical order (sorted by name). The entry
+    /// offset is computed with checked arithmetic and the whole 8-byte
+    /// read is bounds-checked against the bindings section end: a table
+    /// range fault is an offset fault (`Error::Offset`, section
+    /// `bindings`), never a panic or a wrap -- the same shape
+    /// `hash_entry`, `extension_entry` and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
     pub fn bindings(&self) -> Result<Vec<(&'a str, NodeId)>> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {
@@ -918,7 +924,32 @@ impl<'a> Validated<'a> {
         let base = self.header.span(Section::Bindings).offset as usize;
         let mut out = Vec::with_capacity(count.saturating_sub(1) as usize);
         for index in 1..count {
-            let offset = base + index as usize * 8;
+            // Checked arithmetic throughout: `index * 8` in `usize`
+            // wraps on a 32-bit target for a near-`u32::MAX` count and would
+            // panic in a debug build, so a broken `Validated` invariant must
+            // report, never wrap or panic.
+            let offset = base
+                .checked_add((index as usize).checked_mul(8).ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?)
+                .ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?;
+            let end = offset.checked_add(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            })?;
+            // `validate_layout` proved the table is inside the buffer, so this
+            // is defence in depth: a validator gap must report `Error::Offset`,
+            // never read past the section end.
+            if end > self.ends[Section::Bindings as usize] as usize {
+                return Err(Error::Offset {
+                    section: "bindings",
+                    offset: offset as u64,
+                });
+            }
             let name = read_u32(self.buf, offset)?;
             let node = read_u32(self.buf, offset + 4)?;
             if node >= self.node_count() {

@@ -101,6 +101,25 @@ Store::len() / Store::try_len()
 - `len` counts regular files named `<64 lowercase hex>.ainf`; `try_len` fails
   when the directory cannot be read, while `len` reports zero.
 
+- The `store get` write path carries a deny-only test seam
+  (`ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT`). When the variable is set to
+  a non-empty value, it names the store root `write_output` must see: a
+  `store get` whose forbidden root is missing or resolves to a different
+  directory is refused, and the seam is consulted in every build,
+  including release builds. It can only deny, never allow: when the
+  variable is unset or empty the binary behaves exactly as before. Other
+  commands pass `None` legitimately (no store is in play there); the seam
+  is armed only for the `store get` invocations in the pin tests, as an
+  environment variable on those child processes -- never process-wide. It
+  is a deliberate, documented exception to H2.33 ("No debug unlock or
+  test ambient authority in release builds"): the shipped CLI still reads
+  this one variable in release builds, so it is recorded as a residual in
+  `docs/hardening/STATUS.md`; the H2.33 audit
+  (`tests/redteam_battery.rs::h2_33_cfg_audit`) scans the CLI sources
+  and allowlists exactly this variable and the production signing seed
+  (`ACTIVE_INFINITY_SIGN_SEED`). See `cli/active-infinity-cli/src/lib.rs`
+  (`expected_store_root`).
+
 A detached signature envelope (`SignedImage`, feature `signatures`) wraps the
 same image. The signature is sidecar evidence; the content hash remains the
 identity. See ADR 0013 and `docs/spec/schema.md`.

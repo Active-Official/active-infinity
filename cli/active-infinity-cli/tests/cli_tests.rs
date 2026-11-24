@@ -4216,3 +4216,82 @@ fn inverted_posix_acl_example_is_refused_on_crlf_text() {
         "negative gate must accept the corrected POSIX-ACL wording in CRLF text"
     );
 }
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the H2.33 audit in
+/// `tests/redteam_battery.rs` (`h2_33_cfg_audit`) used to scan only the
+/// core crate's `src/`, so the CLI crate's environment-variable reads
+/// were invisible to it -- the shipped CLI had env-var-controlled
+/// behaviour (the `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` test seam)
+/// the audit could not see. This test is the mirror of that audit for
+/// the CLI crate's own sources: it enforces the same two rules here --
+/// no `debug_assert!` / `cfg!(debug_assertions)` outside `//` comments,
+/// and no runtime environment-variable read outside the allowlist below.
+/// It lives here (not only in the red-team battery) because the core
+/// package excludes `cli/**`: on a packaged crate the battery silently
+/// skips the absent CLI directory, while this crate ships its own
+/// sources, so this test always runs here. The allowlist is duplicated
+/// from `h2_33_cfg_audit`; update both copies together.
+const H2_33_ALLOWED_ENV_VARS: [&str; 2] = [
+    "ACTIVE_INFINITY_SIGN_SEED",
+    "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+];
+
+/// The mirror of `h2_33_cfg_audit` for one source line: the debug
+/// patterns match only outside `//` comments (the `lib.rs` doc comments
+/// narrate the seam's debug-only history in prose), and an env read
+/// whose name is not a string literal fails closed.
+fn h2_33_cli_line_is_clean(file: &std::path::Path, line: &str) -> Result<(), String> {
+    let code = line.split_once("//").map_or(line, |(code, _)| code);
+    if code.contains("debug_assert!") || code.contains("cfg!(debug_assertions)") {
+        return Err(format!(
+            "{} contains a debug-only assertion or branch",
+            file.display()
+        ));
+    }
+    for marker in ["env::var(\"", "env::var_os(\""] {
+        let mut rest = code;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let Some(end) = after.find('"') else {
+                return Err(format!(
+                    "{} has an environment-variable read whose name is not a string literal",
+                    file.display()
+                ));
+            };
+            let name = &after[..end];
+            if !H2_33_ALLOWED_ENV_VARS.contains(&name) {
+                return Err(format!(
+                    "{} reads environment variable `{}` outside the H2.33 allowlist",
+                    file.display(),
+                    name
+                ));
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_sources_pass_the_h2_33_audit() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("cli src exists").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "no CLI source files found");
+    for file in files {
+        let text = fs::read_to_string(&file).expect("cli source reads");
+        for line in text.lines() {
+            h2_33_cli_line_is_clean(&file, line).unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+}

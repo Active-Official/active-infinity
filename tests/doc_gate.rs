@@ -550,6 +550,9 @@ fn status_publishes_residual_risks_and_the_sign_off_block() {
         // New finding CAND-CANON03-RW3-F2: the skeleton false-positive
         // surface is a documented residual risk in STATUS, not a silent one.
         "A short skeleton vetoes unrelated labels",
+        // CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the deny-only
+        // store-root test seam is a documented residual risk in STATUS.
+        "The shipped CLI reads one test-seam variable in release builds",
     ] {
         assert!(status.contains(phrase), "STATUS must contain {phrase}");
     }
@@ -1838,6 +1841,42 @@ fn store_spec_states_get_reads_under_this_handles_ceiling() {
     assert!(
         store.contains("The bytes are read under this handle's size ceiling"),
         "the get rustdoc must state that the read is under this handle's size ceiling"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the `store get` write path
+/// carries a deny-only test seam (`ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT`)
+/// that the H2.33 audit could not see (it scanned only root `src/`), and
+/// `docs/spec/store.md` did not mention it at all. This gate pins the
+/// seam paragraph in the store spec: the variable name, the deny-only
+/// character, the every-build (including release) consultation, the
+/// legitimate `None` from non-store commands, and the documented
+/// exception to H2.33. The audit half lives in
+/// `tests/redteam_battery.rs` (`h2_33_cfg_audit`, extended in the same
+/// row) and its CLI mirror in `cli/active-infinity-cli/tests/cli_tests.rs`
+/// (`cli_sources_pass_the_h2_33_audit`).
+#[test]
+fn store_spec_documents_the_store_root_test_seam() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
+        "store spec must name the store-root test seam variable"
+    );
+    assert!(
+        spec.contains("deny-only test seam"),
+        "store spec must call the seam deny-only"
+    );
+    assert!(
+        spec.contains("consulted in every build"),
+        "store spec must state that the seam is consulted in every build, including release builds"
+    );
+    assert!(
+        spec.contains("commands pass `None` legitimately"),
+        "store spec must state that non-store commands pass None legitimately"
+    );
+    assert!(
+        spec.contains("documented exception to H2.33"),
+        "store spec must mark the seam as a documented exception to H2.33"
     );
 }
 

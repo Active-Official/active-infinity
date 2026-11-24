@@ -442,9 +442,10 @@ fn store_command(args: &[String]) -> Result<(), String> {
             // pre-write check above ran before the store read, and it
             // resolves the not-yet-created root lexically.
             // (CAND-R2-INF-CLI03-R3-F1: this routing is NOT structurally
-            // forced -- a refactor can pass `None` here and every existing
-            // test still passes. The wiring is pinned by the run()-level
-            // seam test in tests/cli_tests.rs, not by this call.)
+            // forced -- a refactor can pass `None` here, and the armed
+            // success test in tests/cli_tests.rs fails if it does (row 1266
+            // probe P2: the armed arm refuses with the seam error). The
+            // wiring is pinned by the run()-level seam test, not by this call.)
             store_get_output(
                 root.as_str(),
                 flags.get("--output").map(String::as_str),
@@ -1282,8 +1283,11 @@ fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<()
 /// only purpose is to let the run()-level e2e tests prove that `store
 /// get`'s write path carries the root through the production path -- the
 /// helper unit test alone cannot, because a refactor can drop the root at
-/// the call site (or bypass `store_get_output`) and every existing test
-/// still passes (probe: checks-log runs 03/05/06 of the 970 fix). Other
+/// the call site (or bypass `store_get_output`); the armed success test
+/// (`store_get_carries_the_store_root_into_write_output_when_the_seam_is_armed`)
+/// is the pin that catches that (row 1266 probe P2 proves the armed test
+/// fails on a dropped root today; the 970 runs 03/05/06 predate the L2
+/// seam change, so their pass does not describe the current pin). Other
 /// commands pass `None` legitimately (no store is in play there); the seam
 /// is armed only for the `store get` invocations in the pin tests, as an
 /// environment variable on those child processes -- never process-wide, so

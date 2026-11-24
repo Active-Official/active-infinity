@@ -290,6 +290,20 @@ durable evidence, and the CI run is the remote oracle.
   operands fragment sources changes the accepted set and needs its own
   decision. The normative statement is `layout.md` §3.1.
 
+- **The shipped CLI reads one test-seam variable in release builds.**
+  `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is a deny-only test seam for
+  the `store get` root pin: when armed it can only refuse a `store get`
+  whose root is missing or mismatched, never allow a write, and unarmed
+  it changes nothing -- but it is still environment-controlled behaviour
+  in a release binary, a deliberate exception to H2.33 ("No debug unlock
+  or test ambient authority in release builds"). It is allowlisted in the
+  H2.33 audit (`tests/redteam_battery.rs::h2_33_cfg_audit`, which scans
+  `cli/active-infinity-cli/src` and flags any other environment-variable
+  read) and documented in `docs/spec/store.md`. Pinned by
+  `store_spec_documents_the_store_root_test_seam` in `tests/doc_gate.rs`
+  and `cli_sources_pass_the_h2_33_audit` in
+  `cli/active-infinity-cli/tests/cli_tests.rs`.
+
 ### Sustained-assurance window (H9.5)
 
 The maturity claim is point-in-time: every gate above is green on the final
@@ -403,7 +417,7 @@ Invariants: 6 covered, 0 partial, 0 gap, 6 not applicable. Checklist items: 103 
 | **H2.30** | Stale capability after ownership change refused | `n/a` | - |
 | **H2.31** | Another worker's secret-bearing subgraph denied or fully redacted | `n/a` | - |
 | **H2.32** | Public errors do not enable secret or capability oracles | `done` | `test:tests/unit_tests.rs::error_codes_are_stable_and_documented`, `test:tests/redteam_tests.rs::threat_anti_oracle_equality`, `test:tests/redteam_battery.rs::redteam_battery_is_green` |
-| **H2.33** | No debug unlock or test ambient authority in release builds | `done` | `test:tests/redteam_battery.rs::redteam_battery_is_green` |
+| **H2.33** | No debug unlock or test ambient authority in release builds | `done` | `test:tests/redteam_battery.rs::redteam_battery_is_green`, `test:cli/active-infinity-cli/tests/cli_tests.rs::cli_sources_pass_the_h2_33_audit` |
 | **H2.34** | Fuzz corpus treated as permanently hostile input | `done` | `test:tests/redteam_battery.rs::redteam_battery_is_green` |
 | **H2.35** | Docs and examples do not teach insecure patterns without warnings | `done` | `test:tests/doc_gate.rs::hardening_documents_exist_and_state_their_rules`, `doc:SECURITY.md` |
 | **H2.36** | Allocation ceiling for untrusted counts, not only an error code | `done` | `test:tests/redteam_tests.rs::threat_size_limits_are_enforced_without_allocation`, `test:tests/redteam_tests.rs::threat_count_bombs_in_every_section`, `test:tests/redteam_battery.rs::redteam_battery_is_green`, `test:tests/redteam_tests.rs::header_try_write_refuses_a_short_buffer_without_panicking` |

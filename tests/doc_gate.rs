@@ -1752,15 +1752,59 @@ fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
 /// cross-reference ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`")
 /// names the attribute without claiming it blocks anything, so it passes,
 /// even in the DACL paragraph itself.
-/// Known limits, by design: a causal claim split across two clauses ("the
-/// DACL read is impossible; this is because of forbid(unsafe_code)") or
-/// two sentences is not caught, and a denial that names the attribute in
-/// the same clause as the DACL read ("not because of
-/// forbid(unsafe_code)") trips the pin -- rephrase the denial without the
-/// literal, or file a follow-up. The positive pin on "not because it is
-/// technically impossible" is the backstop for both limits.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the triple the L8 revision used
+/// -- the literal `forbid(unsafe_code)` AND `dacl` AND one of 11 blocking
+/// words, all in one clause -- was simultaneously over- and
+/// under-inclusive. It refused the truthful denial, which row 1279 owns
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3), while admitting the same claim
+/// reworded: "is why", "is the reason", "prohibits", "means ... not
+/// possible", the crate's own "forbids `unsafe`" vocabulary, and bare
+/// "ACL" for "DACL". The matcher below closes the under-inclusive half.
+/// The ban arm now also matches the crate's own vocabulary -- `forbid`
+/// plus `unsafe` in one clause, which subsumes the literal -- the object
+/// arm also matches `acl` and `security descriptor`, not only `dacl`,
+/// and the cue list gains the six capability-denial cues the review
+/// names -- `prohibits`, `out of reach`, `requires`, `means`, `reason`,
+/// `why` -- alongside the 11 blocking words. All 11 are retained: the
+/// denial refusal is F3's scope, not this row's, so no blocking word was
+/// removed. The "acl" needle is a substring: it also matches "oracle"
+/// (`docs/spec/store.md:90-91`, the F4 message/timing oracle). No shipped
+/// clause trips on that -- the oracle clauses carry no ban in the same
+/// clause and no ban in the next clause -- but a future oracle clause
+/// that also names the ban and a cue would false-positive; that is a
+/// known limit of the substring needle.
+/// A verbatim paragraph pin was considered instead and rejected: the DACL
+/// paragraph (`docs/spec/store.md:63-70`) carries the same "(it forbids
+/// `unsafe` in its own code ...)" parenthetical row 1277 proved
+/// rewordable, so a verbatim paragraph pin would refuse the probe's
+/// passing cross-reference exactly as the whole-bullet pin would have;
+/// and a verbatim pin catches nothing about a paraphrase inserted
+/// elsewhere in the spec, which is this row's threat.
+/// The two-clause split ("the DACL read is impossible; this is because
+/// of forbid(unsafe_code)") IS caught, by a forward-only adjacent-pair
+/// arm: a clause carrying the object plus a cue, immediately followed by
+/// a clause carrying the ban. The general pair arm (ban plus object plus
+/// cue anywhere across the pair) is deliberately NOT used: it refuses
+/// the shipped spec, whose DACL paragraph is itself an object clause
+/// followed by a ban-plus-cue clause (`store.md:64-66`), and it refuses
+/// the probe's passing cross-reference for the same reason. The forward
+/// order is proven clean on the shipped spec and on the cross-reference
+/// mutation: no object-plus-cue clause is followed by a ban clause in
+/// either.
+/// Known limits, by design: a causal claim split across two clauses with
+/// the ban FIRST ("this is because of forbid(unsafe_code); the DACL read
+/// is impossible") is not caught -- the reverse pair order would refuse
+/// the shipped spec (its DACL paragraph is itself a ban clause followed
+/// by an object-plus-cue clause, `store.md:64-70`) and the literal-only
+/// reverse would refuse the probe's passing cross-reference; a split with
+/// a clause in between is not caught; and a claim that hides the object
+/// behind a pronoun ("it is impossible because of forbid(unsafe_code)")
+/// is not caught. The positive pins on "policy choice" and "not because
+/// it is technically impossible" are the backstop for a rewrite of the
+/// paragraph.)
 fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
-    const BLOCKING: [&str; 11] = [
+    const OBJECT: [&str; 3] = ["dacl", "acl", "security descriptor"];
+    const CUE: [&str; 17] = [
         "prevents",
         "blocks",
         "makes",
@@ -1772,13 +1816,27 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
         "unable",
         "impossible",
         "because",
+        "prohibits",
+        "out of reach",
+        "requires",
+        "means",
+        "reason",
+        "why",
     ];
     let lower = spec.to_lowercase();
-    spec_clauses(&lower).iter().any(|clause| {
+    let clauses = spec_clauses(&lower);
+    let carries_ban = |clause: &str| {
         clause.contains("forbid(unsafe_code)")
-            && clause.contains("dacl")
-            && BLOCKING.iter().any(|word| clause.contains(word))
-    })
+            || (clause.contains("forbid") && clause.contains("unsafe"))
+    };
+    let carries_object = |clause: &str| OBJECT.iter().any(|word| clause.contains(word));
+    let carries_cue = |clause: &str| CUE.iter().any(|word| clause.contains(word));
+    clauses
+        .iter()
+        .any(|clause| carries_ban(clause) && carries_object(clause) && carries_cue(clause))
+        || clauses
+            .windows(2)
+            .any(|pair| carries_object(&pair[0]) && carries_cue(&pair[0]) && carries_ban(&pair[1]))
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: probe -- the gate must catch the false
@@ -1796,6 +1854,11 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the closure wordings also
 /// cover the bare "closes on Unix" adjacency, a line-wrapped insertion,
 /// and OS-named claims -- "macOS", "Darwin", and "closed on Unix".)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the unsafe-ban wordings are
+/// appended at the end of the spec -- the parenthetical anchor sits in a
+/// clause that already carries "because" and "impossible", so it cannot
+/// isolate a paraphrase's own cue -- and the loop covers the six
+/// paraphrases, the original wording, and the two-clause split.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1886,21 +1949,42 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         );
     }
 
-    // The unsafe-ban-as-block claim, reworded -- must fail at the forbid pin.
-    let mutated = spec.replacen(
-        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+    // The unsafe-ban-as-block claim, reworded -- each must fail at the
+    // forbid pin. (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the reviewer's six
+    // paraphrases -- "why" / "reason" / "prohibits" / "means ... not
+    // possible" / the crate's own "forbids `unsafe`" vocabulary / bare
+    // "ACL" -- plus the original "(forbid(unsafe_code) makes a DACL read
+    // impossible)" wording, plus the two-clause split. Each wording is
+    // APPENDED at the end of the spec, not inserted at the parenthetical:
+    // the parenthetical sits in a clause that already carries "because"
+    // and "impossible" from the shipped "not because it is technically
+    // impossible", so an insertion there trips the pre-fix helper on the
+    // shipped words and never isolates the paraphrase's own cue. The
+    // append keeps every other pin intact, so the only assertion that
+    // can fail is the intended one.)
+    for wording in [
+        "(forbid(unsafe_code) is why the DACL read is skipped)",
+        "(forbid(unsafe_code) is the reason no DACL check exists)",
+        "(a DACL read needs unsafe, which forbid(unsafe_code) prohibits)",
+        "(forbid(unsafe_code) means a DACL read is not possible)",
+        "(the crate forbids `unsafe`, so a DACL read is out of reach)",
+        "(forbid(unsafe_code) prevents reading the Windows ACL)",
         "(forbid(unsafe_code) makes a DACL read impossible)",
-        1,
-    );
-    assert_ne!(
-        mutated, spec,
-        "probe setup: the unsafe-ban rewording must change the spec"
-    );
-    let message = gate_failure_message(&mutated).expect("gate must fail on the unsafe-ban claim");
-    assert!(
-        message.contains("must not present the unsafe ban as a technical block"),
-        "gate must fail at the unsafe-ban pin, got: {message}"
-    );
+        "The DACL read is impossible; this is because of forbid(unsafe_code).",
+    ] {
+        let mutated = format!("{spec}\n{wording}\n");
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' rewording must change the spec"
+        );
+        let message = gate_failure_message(&mutated).unwrap_or_else(|| {
+            panic!("gate must fail on the reworded unsafe-ban claim '{wording}'")
+        });
+        assert!(
+            message.contains("must not present the unsafe ban as a technical block"),
+            "gate must fail at the unsafe-ban pin on '{wording}', got: {message}"
+        );
+    }
 
     // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the pre-L7 misattribution,
     // restored verbatim -- must fail the gate at the new negative pin.

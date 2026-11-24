@@ -37,12 +37,16 @@ Store::len() / Store::try_len()
   `Store::open` accepts a root any local user can write, because a
   Windows directory inherits its parent ACL. The check itself is a
   mode-bit test only (`mode & 0o022`): on Linux it refuses such a root,
-  but it cannot see non-POSIX ACLs -- macOS (`chmod +a "everyone allow
-  write"` leaves `0755`), NFSv4/SMB mounts -- or a writable parent directory
+  but it cannot see non-POSIX ACLs -- macOS (the directory grant
+  `chmod +a "everyone allow list,search,add_file,add_subdirectory,delete_child"`
+  leaves `0755`), NFSv4/SMB mounts -- or a writable parent directory
   of the destination, which the root check says nothing about.
   On macOS `Store::open` accepts such a root: on Unix the mode-bit test
   refuses a mode-writable root, but on macOS it is blind to ACLs, so an
-  ACL-broadened `0755` root is accepted. The post-creation temp-name swap
+  ACL-broadened `0755` root is accepted. A plain `everyone allow write`
+  ACE is NOT such a broadening: `write` is a non-directory permission
+  on macOS, so that ACE is inert on a directory -- it is stored, but
+  grants no other user anything there. The post-creation temp-name swap
   the CLI's re-check closes on Linux stays open there, the same residual
   as on Windows. A real Windows
   check would need a DACL read; the project declines that as a policy choice

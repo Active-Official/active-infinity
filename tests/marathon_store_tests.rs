@@ -308,16 +308,24 @@ fn assert_no_broad_ace(path: &Path) {
     }
 }
 
-/// Grant Everyone write access on `path` (macOS only), via `chmod +a`.
-/// The ACE lives in a layer separate from the POSIX mode bits, so the
-/// mode stays `0755` (CAND-R2-INF-CLI03-R3-F3). Panics when `chmod`
-/// cannot run or the grant fails: a test that cannot broaden the root
-/// must fail closed, not pass vacuously.
+/// Grant Everyone directory-write access on `path` (macOS only), via
+/// `chmod +a`. The grant is the directory permissions
+/// `list,search,add_file,add_subdirectory,delete_child`: on macOS the
+/// `read`/`write`/`append`/`execute` permissions are non-directory
+/// permissions (`chmod(1)`), so the old `everyone allow write` grant
+/// was inert on a directory -- it stored an ACE and left the mode at
+/// `0755`, but granted no other user anything. The ACE lives in a layer
+/// separate from the POSIX mode bits, so the mode stays `0755`
+/// (CAND-R2-INF-CLI03-R3-F3). Panics when `chmod` cannot run or the
+/// grant fails: a test that cannot broaden the root must fail closed,
+/// not pass vacuously.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the grant changed from the
+/// inert `write` to the directory permissions.)
 #[cfg(target_os = "macos")]
 fn grant_everyone_write_macos(path: &Path) {
     let output = std::process::Command::new("chmod")
         .arg("+a")
-        .arg("everyone allow write")
+        .arg("everyone allow list,search,add_file,add_subdirectory,delete_child")
         .arg(path)
         .output()
         .expect("spawn chmod");
@@ -328,12 +336,39 @@ fn grant_everyone_write_macos(path: &Path) {
     );
 }
 
+/// Grant Everyone plain `write` access on `path` (macOS only), via
+/// `chmod +a` -- the pre-fix grant, kept ONLY as the negative control
+/// for `an_inert_write_ace_does_not_count_as_broadening` below. On a
+/// directory `write` is a non-directory permission (`chmod(1)`), so
+/// this ACE is inert: it is stored and printed by `ls -le`, the mode
+/// stays `0755`, and no other user gains anything. It must never be
+/// used as the broadening fixture (see `grant_everyone_write_macos`).
+/// Panics when `chmod` cannot run or the grant fails, like the real
+/// grant: a control whose grant did not land would be vacuous.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1.)
+#[cfg(target_os = "macos")]
+fn grant_everyone_inert_write_macos(path: &Path) {
+    let output = std::process::Command::new("chmod")
+        .arg("+a")
+        .arg("everyone allow write")
+        .arg(path)
+        .output()
+        .expect("spawn chmod");
+    assert!(
+        output.status.success(),
+        "chmod +a inert grant failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The ACL entries on `path`, via `ls -le` (macOS only): one `N: ...`
-/// line per ACE, e.g. `0: group:everyone allow write`. The tripwire in
-/// the test matches on the `everyone allow write` substring, which is
-/// present in either rendering (`everyone` or `group:everyone`). Panics
-/// when `ls` cannot run or the query fails: a test that cannot inspect
-/// the ACL must fail closed, not pass vacuously.
+/// line per ACE, e.g. `0: group:everyone allow
+/// list,search,add_file,add_subdirectory,delete_child`. The tripwire in
+/// the test matches on the `add_file` substring, which is present in
+/// either rendering (`everyone` or `group:everyone`) and absent from
+/// the inert `everyone allow write` ACE, which carries no directory
+/// permission. Panics when `ls` cannot run or the query fails: a test
+/// that cannot inspect the ACL must fail closed, not pass vacuously.
 #[cfg(target_os = "macos")]
 fn acl_entries_macos(path: &Path) -> String {
     let output = std::process::Command::new("ls")
@@ -348,6 +383,87 @@ fn acl_entries_macos(path: &Path) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Whether an `ls -le` listing shows a directory-write grant (macOS).
+///
+/// A directory ACE must carry one of the directory permissions
+/// (`list`, `search`, `add_file`, `add_subdirectory`, `delete_child`):
+/// `read`/`write`/`append`/`execute` are non-directory permissions
+/// (macOS `chmod(1)`), so a bare `everyone allow write` ACE on a
+/// directory is inert -- it grants no other user anything on that
+/// directory. The tripwire is therefore the `add_file` substring: it
+/// is present in the real directory-write rendering (`group:everyone
+/// allow list,search,add_file,add_subdirectory,delete_child`) and
+/// absent from the inert one. Pure function, so the discrimination is
+/// unit-testable on every platform
+/// (`directory_write_tripwire_rejects_the_inert_write_ace` below); the
+/// macOS arm and the negative control below both call it.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1.)
+fn ace_grants_directory_write(entries: &str) -> bool {
+    entries.contains("add_file")
+}
+
+/// Prove the ACE on `path` grants effective directory-write access to
+/// a second identity (macOS only): `sudo -u nobody touch path/probe`
+/// must succeed, i.e. a user who is not the owner can create a file in
+/// the directory -- the `add_file` the tripwire asserts is real, not
+/// just ACE text. The probe file is removed again before returning, so
+/// the store never sees it. The ancestors of `path` are made
+/// traversable (`o+x`) first, because the test temp dir sits under a
+/// `0700` per-user `$TMPDIR` and `nobody` could otherwise not reach
+/// `path` at all; only ancestors the current user owns can be changed,
+/// and a directory that is already world-traversable is left alone.
+/// Changed ancestors are restored to their old mode before the
+/// assertions run, so a failure does not leave the temp tree
+/// traversable. `sudo -n` (non-interactive) is used: if the machine
+/// cannot run passwordless `sudo`, the test fails closed with a message
+/// saying so instead of hanging on a password prompt or passing
+/// vacuously. (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1.)
+#[cfg(target_os = "macos")]
+fn assert_writable_by_nobody_macos(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // Make every ancestor traversable by others, recording what changed
+    // so it can be restored: an ancestor the current user does not own
+    // (or that is already traversable) is left as it is, and the touch
+    // below is the arbiter -- it fails closed if `nobody` still cannot
+    // reach the directory.
+    let mut changed: Vec<(std::path::PathBuf, u32)> = Vec::new();
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if let Ok(metadata) = fs::metadata(dir) {
+            let mode = metadata.permissions().mode();
+            if (mode & 0o001) == 0
+                && fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o001)).is_ok()
+            {
+                changed.push((dir.to_path_buf(), mode));
+            }
+        }
+        ancestor = dir.parent();
+    }
+    let probe = path.join(".nobody-probe");
+    let status = std::process::Command::new("sudo")
+        .arg("-n")
+        .arg("-u")
+        .arg("nobody")
+        .arg("touch")
+        .arg(&probe)
+        .status()
+        .expect("spawn sudo");
+    // Restore the ancestors before asserting, so a failure does not
+    // leave the temp tree traversable.
+    for (dir, mode) in &changed {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(*mode));
+    }
+    assert!(
+        status.success(),
+        "sudo -n -u nobody touch failed with {status}: the directory-write ACE is not effective for a second identity (this needs passwordless sudo on the macOS runner; see the fix record)"
+    );
+    assert!(
+        probe.exists(),
+        "the nobody probe file was not created; the touch reported success but the file is absent"
+    );
+    fs::remove_file(&probe).expect("remove the nobody probe file");
 }
 
 /// Grant Everyone write access on `path` with inheritance (macOS only),
@@ -592,6 +708,33 @@ fn open_refuses_a_junction_root() {
         .is_none());
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the directory-write tripwire
+/// (`ace_grants_directory_write`, used by the macOS arm below) must
+/// accept the real directory-write ACE text and reject the inert
+/// `everyone allow write` ACE text. The tripwire is a pure function
+/// over `ls -le` output, so this discrimination is unit-testable on
+/// every platform -- including this Windows lab, where the macOS arm
+/// itself cannot run. The renderings are the ones `ls -le` prints
+/// (`N: group:everyone allow ...`).
+#[test]
+fn directory_write_tripwire_rejects_the_inert_write_ace() {
+    let inert = "0: group:everyone allow write\n";
+    assert!(
+        !ace_grants_directory_write(inert),
+        "the tripwire must reject the inert write ACE"
+    );
+    let broadened = "0: group:everyone allow list,search,add_file,add_subdirectory,delete_child\n";
+    assert!(
+        ace_grants_directory_write(broadened),
+        "the tripwire must accept the directory-write ACE"
+    );
+    let plain_everyone = "0: everyone allow list,search,add_file,add_subdirectory,delete_child\n";
+    assert!(
+        ace_grants_directory_write(plain_everyone),
+        "the tripwire must accept the directory-write ACE without the group: prefix"
+    );
+}
+
 #[test]
 fn a_group_or_world_writable_root_is_refused() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -612,26 +755,36 @@ fn a_group_or_world_writable_root_is_refused() {
     #[cfg(target_os = "macos")]
     {
         // CAND-R2-INF-CLI03-R3-F3: macOS ACLs are not visible to the
-        // mode-bit test -- `chmod +a "everyone allow write"` leaves the
-        // mode at `0755`, so `Store::open` accepts the broadened root
-        // (the mode-bit test is blind to ACLs). This arm pins that boundary the
-        // way the Windows arm pins its own: the root really is broadened
-        // (the ACE is verified via `ls -le`), the store still opens and
-        // round-trips, and if a DACL-style check ever lands this test
-        // must flip to assert the refusal. Compile-verified only: no Mac
-        // exists in the lab, so this arm has never executed (see the fix
-        // record); the gates-macos CI job runs it on every push.
+        // mode-bit test -- `chmod +a "everyone allow
+        // list,search,add_file,add_subdirectory,delete_child"` leaves
+        // the mode at `0755`, so `Store::open` accepts the broadened
+        // root (the mode-bit test is blind to ACLs). This arm pins that
+        // boundary the way the Windows arm pins its own. The root
+        // really is broadened this time: the ACE grants the directory
+        // permissions (see `grant_everyone_write_macos`), the
+        // `add_file` tripwire below proves the ACE landed, and
+        // `assert_writable_by_nobody_macos` proves the grant is
+        // effective for a second identity -- ACE text alone is not
+        // effective directory-write (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1:
+        // the pre-fix arm granted the inert `everyone allow write`,
+        // which is a non-directory permission, so it proved only that
+        // `Store::open` accepts an ordinary `0755` root). If a
+        // DACL-style check ever lands this test must flip to assert the
+        // refusal. Compile-verified only: no Mac exists in the lab, so
+        // this arm has never executed (see the fix record); the
+        // gates-macos CI job runs it on every push.
         use std::os::unix::fs::PermissionsExt;
         grant_everyone_write_macos(&root);
         assert!(
-            acl_entries_macos(&root).contains("everyone allow write"),
-            "the chmod +a grant did not land; the tripwire is vacuous"
+            ace_grants_directory_write(&acl_entries_macos(&root)),
+            "the chmod +a grant did not land a directory-write ACE; the tripwire is vacuous"
         );
         let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(
             mode, 0o755,
             "a macOS ACL grant leaves the mode bits at 0755"
         );
+        assert_writable_by_nobody_macos(&root);
         let store = Store::open(&root).expect("a broadened root is accepted on macOS");
         let image = encode(&module()).expect("encode");
         let hash = store.put(&image).expect("put");
@@ -665,6 +818,41 @@ fn a_group_or_world_writable_root_is_refused() {
         let hash = store.put(&image).expect("put");
         assert_eq!(store.get(&hash).expect("get"), image);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_inert_write_ace_does_not_count_as_broadening() {
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1 (negative control for the
+    // macOS arm above): the pre-fix fixture granted `everyone allow
+    // write`, which is a non-directory permission, so the ACE was
+    // inert -- stored and printed by `ls -le`, mode still `0755`,
+    // but no other user gained anything on the directory. This test
+    // grants exactly that ACE and asserts the new tripwire rejects
+    // it: the ACE text is present (the grant landed -- the control is
+    // not vacuous), `add_file` is absent, and the mode is still
+    // `0755`. If the tripwire ever degenerated to matching on
+    // `write`, this test would fail. Compile-verified only, like the
+    // arm: the gates-macos CI job runs it on every push.
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("shared");
+    fs::create_dir(&root).expect("create");
+    grant_everyone_inert_write_macos(&root);
+    let entries = acl_entries_macos(&root);
+    assert!(
+        entries.contains("everyone allow write"),
+        "the inert grant did not land; the control is vacuous"
+    );
+    assert!(
+        !ace_grants_directory_write(&entries),
+        "the inert write ACE must not count as directory-write broadening"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(&root).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "an inert macOS ACE leaves the mode bits at 0755"
+    );
 }
 
 #[cfg(target_os = "macos")]

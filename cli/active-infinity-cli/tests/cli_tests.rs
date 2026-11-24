@@ -4043,6 +4043,12 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
 /// crate panicked at `.expect("cli lib.rs exists")`. This crate ships its
 /// own sources, so the pin reads `src/lib.rs` relative to this crate's
 /// own manifest.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the macOS grant needle
+/// changed -- `everyone allow write` is a non-directory permission, so
+/// it is inert on a directory and no longer counts as the broadening
+/// example. The pin now requires the directory permissions
+/// (`list,search,add_file,add_subdirectory,delete_child`) and forbids
+/// the inert grant.)
 #[test]
 fn cli_comment_states_the_non_posix_acl_residual() {
     let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -4056,8 +4062,14 @@ fn cli_comment_states_the_non_posix_acl_residual() {
         "cli comment must name non-POSIX ACLs as the mode-bit blind spot"
     );
     assert!(
-        lib.contains("chmod +a \"everyone allow write\""),
-        "cli comment must name the macOS ACL grant that leaves 0755"
+        lib.contains(
+            "chmod +a \"everyone allow list,search,add_file,add_subdirectory,delete_child\"",
+        ),
+        "cli comment must name the macOS directory-permission ACL grant that leaves 0755"
+    );
+    assert!(
+        !lib.contains("everyone allow write"),
+        "cli comment must not keep the inert macOS 'everyone allow write' grant"
     );
     assert!(
         !lib.contains("That closes the window on Unix"),

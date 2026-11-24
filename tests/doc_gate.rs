@@ -1490,6 +1490,9 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// positively. The probe test
 /// `store_spec_acl_residual_probe_catches_reworded_claims` reintroduces
 /// both false claims reworded and confirms the gate fails on them.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the spec's macOS example
+/// used to grant the inert `everyone allow write`; the gate now pins
+/// the directory permissions via the `add_file` needle below.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1516,6 +1519,10 @@ fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("macOS"),
         "store spec must name macOS among the mode-bit blind spots"
+    );
+    assert!(
+        spec.contains("add_file"),
+        "store spec must name the macOS directory permissions (add_file) in the ACL grant, not the inert 'write' grant"
     );
     assert!(
         spec.contains("NFSv4"),

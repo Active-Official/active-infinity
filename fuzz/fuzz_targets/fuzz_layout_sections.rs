@@ -76,7 +76,8 @@ fuzz_target!(|data: &[u8]| {
             }
             3 => {
                 // Overlap: point this section at another section's start.
-                let other = Section::ALL[data[(round + 8) % data.len()] as usize % Section::ALL.len()];
+                let other =
+                    Section::ALL[data[(round + 8) % data.len()] as usize % Section::ALL.len()];
                 let other_offset = Header::parse(&bytes)
                     .map(|header| header.span(other).offset)
                     .unwrap_or(0);

@@ -1256,7 +1256,25 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 /// debug-only, so a release binary ignored the variable entirely and
 /// the pin was vacuous there).
 fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
-    write_output(output, bytes, Some(root))
+    store_get_output_checked(root, output, bytes, expected_store_root().as_deref())
+}
+
+/// The `store get` write path with the seam value supplied by the caller
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1): the production call passes the
+/// value `store_get_output` read from the environment, so the seam still
+/// pins the wiring there; the lib unit tests pass `None`, so an exported
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in a developer or CI shell
+/// cannot refuse them before the containment re-check. The re-check
+/// itself always runs -- `None` only skips the seam, never the
+/// containment gate -- so the unit tests still pin the refusal they were
+/// written for.
+fn store_get_output_checked(
+    root: &str,
+    output: Option<&str>,
+    bytes: &[u8],
+    expected: Option<&str>,
+) -> Result<(), String> {
+    write_output_checked(output, bytes, Some(root), expected)
 }
 
 /// The expected store root carried by the test seam for the
@@ -1393,10 +1411,41 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// is no longer enumerable. The write still fails closed if all 64
 /// names are occupied -- the failure mode is unchanged, only the
 /// attacker's ability to force it is gone.
+///
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1: this function reads the
+/// store-root test seam (`expected_store_root`) once and delegates to
+/// `write_output_checked`. The lib unit tests call that function
+/// directly with `expected: None`, so an exported
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in a developer or CI shell
+/// cannot refuse them before the containment re-check -- the crate
+/// suite is hermetic to the ambient seam. The seam wiring itself is
+/// pinned by the run()-level e2e tests in tests/cli_tests.rs, not by
+/// the unit tests.
 fn write_output(
     output: Option<&str>,
     bytes: &[u8],
     forbidden_root: Option<&str>,
+) -> Result<(), String> {
+    write_output_checked(
+        output,
+        bytes,
+        forbidden_root,
+        expected_store_root().as_deref(),
+    )
+}
+
+/// The write with the seam value supplied by the caller
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1): `Some(expected)` is the
+/// production path -- the value `write_output` read from the
+/// environment; `None` is the lib-unit-test path, which never consults
+/// the seam. `None` only skips the seam check below; the containment
+/// re-check further down always runs, so the unit tests still pin the
+/// refusal they were written for.
+fn write_output_checked(
+    output: Option<&str>,
+    bytes: &[u8],
+    forbidden_root: Option<&str>,
+    expected: Option<&str>,
 ) -> Result<(), String> {
     // CAND-R2-INF-CLI03-R3-F1-R1-L2/L3 (test seam): fail closed when the
     // caller carries no forbidden root, or a root that does not resolve
@@ -1411,7 +1460,7 @@ fn write_output(
     // release binary ignored the variable entirely and the pin was
     // vacuous there. It can only deny, never allow -- unarmed it
     // changes nothing.
-    if let Some(expected) = expected_store_root() {
+    if let Some(expected) = expected {
         if forbidden_root.is_none() {
             return Err(concat!(
                 "internal error: write_output reached without the store root ",
@@ -1420,7 +1469,7 @@ fn write_output(
             )
             .to_string());
         }
-        if !forbidden_root_matches_expected(forbidden_root, &expected) {
+        if !forbidden_root_matches_expected(forbidden_root, expected) {
             return Err(format!(
                 "internal error: write_output reached with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
                 forbidden_root.unwrap_or(""),
@@ -1970,6 +2019,9 @@ mod tests {
     /// -- is refused, the temp file is removed, and nothing lands in the
     /// root. The control next door proves the check does not over-refuse:
     /// the same call with a genuinely outside destination writes the file.
+    /// The call goes through `write_output_checked` with `expected: None`
+    /// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the ambient seam cannot
+    /// refuse it -- the re-check is what this test pins, not the seam.
     #[test]
     fn write_output_refuses_a_temp_whose_real_parent_is_the_forbidden_root() {
         let dir = temp_dir("write-output-forbidden-root");
@@ -1980,10 +2032,11 @@ mod tests {
         link_dir(&root, &outside.join("link"));
 
         let through_link = outside.join("link").join("out.ainf");
-        let refused = write_output(
+        let refused = write_output_checked(
             Some(through_link.to_str().expect("output path")),
             b"retrieved image",
             Some(root.to_str().expect("root path")),
+            None,
         );
         let Err(error) = refused else {
             panic!("write through a link into the root must refuse");
@@ -2013,10 +2066,11 @@ mod tests {
 
         // Control: the same bytes to a genuinely outside path succeed.
         let control = outside.join("out.ainf");
-        write_output(
+        write_output_checked(
             Some(control.to_str().expect("control path")),
             b"retrieved image",
             Some(root.to_str().expect("root path")),
+            None,
         )
         .expect("control write");
         assert_eq!(
@@ -2040,6 +2094,10 @@ mod tests {
     /// the root after the pre-write check, exactly as in the rework-1
     /// unit test -- the difference is the call under test: the helper
     /// `store get` actually uses, not `write_output` called directly.
+    /// The call goes through `store_get_output_checked` with
+    /// `expected: None` (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the
+    /// ambient seam cannot refuse it -- the helper and the re-check are
+    /// what this test pins, not the seam.
     #[test]
     fn store_get_output_refuses_a_write_through_a_link_into_the_root() {
         let dir = temp_dir("store-get-output-forbidden-root");
@@ -2050,10 +2108,11 @@ mod tests {
         link_dir(&root, &outside.join("link"));
 
         let through_link = outside.join("link").join("out.ainf");
-        let refused = store_get_output(
+        let refused = store_get_output_checked(
             root.to_str().expect("root path"),
             Some(through_link.to_str().expect("output path")),
             b"retrieved image",
+            None,
         );
         let Err(error) = refused else {
             panic!("store_get_output through a link into the root must refuse");
@@ -2070,15 +2129,72 @@ mod tests {
         // Control: the same bytes to a genuinely outside path, through
         // the same helper, succeed -- the helper does not over-refuse.
         let control = outside.join("out.ainf");
-        store_get_output(
+        store_get_output_checked(
             root.to_str().expect("root path"),
             Some(control.to_str().expect("control path")),
             b"retrieved image",
+            None,
         )
         .expect("control write");
         assert_eq!(
             fs::read(&control).expect("control read"),
             b"retrieved image".to_vec()
+        );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1: the lib unit tests are
+    /// hermetic to the ambient store-root seam. Before this fix, an
+    /// exported `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` made the two
+    /// containment tests above fail: `write_output` read the seam and
+    /// refused before the containment re-check, so the assertion on
+    /// "must not be inside the store root" never ran (row-1267 probe
+    /// P0: 2 passed, 2 failed). The containment tests now call the
+    /// `*_checked` variants with `expected: None`, so they never
+    /// consult the seam; this test proves it by re-running exactly
+    /// those tests in a child process -- this test binary, via
+    /// `std::env::current_exe` -- with the variable armed to an
+    /// unrelated root, and asserting the child passes them. The child
+    /// is filtered with `--exact` to the test names below: the filter
+    /// must NOT match this test itself, or the child would spawn its
+    /// own children forever. On Unix the filter also covers the
+    /// temp-name test (`write_output_succeeds_when_the_predictable_
+    /// temp_names_are_occupied`), which calls `write_output` in-process
+    /// too; on Windows that test does not exist (`#[cfg(unix)]`), so
+    /// the child reports 2 passed there and 3 on Unix. The seam wiring
+    /// itself -- the outer `write_output` reading the variable -- is
+    /// pinned by the run()-level e2e tests in tests/cli_tests.rs, not
+    /// here.
+    #[test]
+    fn lib_unit_tests_are_hermetic_to_the_ambient_store_root_seam() {
+        let dir = temp_dir("hermetic-gate-root");
+        let armed = dir.path.join("armed-root");
+        fs::create_dir_all(&armed).expect("armed root");
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .env("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", &armed)
+            .args([
+                "--exact",
+                "tests::write_output_refuses_a_temp_whose_real_parent_is_the_forbidden_root",
+                "tests::store_get_output_refuses_a_write_through_a_link_into_the_root",
+                "tests::write_output_succeeds_when_the_predictable_temp_names_are_occupied",
+            ])
+            .output()
+            .expect("spawn child test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child suite with the seam armed must pass.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // The child reports exactly the filtered tests: 2 on Windows,
+        // 3 on Unix (the temp-name test is Unix-only).
+        #[cfg(unix)]
+        let expected_summary = "3 passed; 0 failed";
+        #[cfg(not(unix))]
+        let expected_summary = "2 passed; 0 failed";
+        assert!(
+            stdout.contains(expected_summary),
+            "child must report the containment tests passing ({expected_summary}).\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 
@@ -2286,6 +2402,10 @@ mod tests {
     /// (`.{name}.tmp.{pid}.{slot}`); the pre-fix probe run is the
     /// evidence the mirror is exact -- a wrong format would not block
     /// the old scheme and the probe would not reproduce.
+    /// The call goes through `write_output_checked` with `expected: None`
+    /// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the ambient seam cannot
+    /// refuse it on Unix either -- the temp-name behaviour is what this
+    /// test pins, not the seam.
     #[cfg(unix)]
     #[test]
     fn write_output_succeeds_when_the_predictable_temp_names_are_occupied() {
@@ -2359,9 +2479,10 @@ mod tests {
                 continue;
             }
             let output = attempt_dir.join(name);
-            let result = write_output(
+            let result = write_output_checked(
                 Some(output.to_str().expect("output path")),
                 b"retrieved image",
+                None,
                 None,
             );
             match result {

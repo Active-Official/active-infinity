@@ -221,3 +221,67 @@ fn dec02_opt_c_benign_annotation_chain_still_passes() {
         .validate_structure(u64::MAX, 4096)
         .expect("a 200-edge chain passes validate_structure at the 4096 ceiling by design");
 }
+
+#[test]
+fn dec02_opt_c_zero_max_depth_rejected_before_acyclicity_check() {
+    // CAND-R2-INF-DEC02-OPT-C-R1-L1 (row 1143): the `validate_structure`
+    // doc promises `max_depth` 0 is rejected with `Error::InvalidArgument`,
+    // but `validate_structure` ran `check_acyclic` before `check_depth`,
+    // so a module with an annotation cycle and `max_depth` 0 got
+    // `Error::Cycle` instead. The `max_depth == 0` check is hoisted to
+    // the top of `validate_structure`, so the argument error wins over
+    // every module-dependent refusal, exactly as `check_depth` already
+    // rejected 0 on its own. Both annotation-cycle shapes in this file
+    // are pinned (self-loop first, then the 2-cycle); the acyclic
+    // control below proves 0 was already `InvalidArgument` without a
+    // cycle, and the 128 control proves non-zero behaviour is unchanged.
+    let module = self_loop_module();
+    let error = module
+        .validate_structure(u64::MAX, 0)
+        .expect_err("max_depth 0 must be rejected with InvalidArgument even for a cyclic module");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+
+    // The 2-cycle shape: same hoist, same argument error.
+    let module = cycle_module();
+    let error = module
+        .validate_structure(u64::MAX, 0)
+        .expect_err("max_depth 0 must be rejected with InvalidArgument even for a 2-cycle module");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+
+    // Acyclic control: a single Null node, no annotations. This returned
+    // `InvalidArgument` before the fix too (the acyclicity sweep passed
+    // and `check_depth` rejected 0); it must keep doing so.
+    let mut acyclic = InfinityModule::new();
+    let node = acyclic.push(Inode::Null);
+    acyclic.set_root(Some(node));
+    let error = acyclic
+        .validate_structure(u64::MAX, 0)
+        .expect_err("max_depth 0 must be rejected with InvalidArgument for an acyclic module");
+    assert_eq!(error.code(), "infinity/invalid-argument", "{error}");
+    match error {
+        Error::InvalidArgument(msg) => {
+            assert_eq!(msg, "max_depth must be non-zero")
+        }
+        other => panic!("expected Error::InvalidArgument, got {other:?}"),
+    }
+
+    // Non-zero behaviour unchanged: the self-loop module at the normal
+    // ceiling is still refused with `Cycle`, as the first test pins.
+    let module = self_loop_module();
+    let error = module
+        .validate_structure(u64::MAX, 128)
+        .expect_err("a self-referential annotation must still be refused at max_depth 128");
+    assert_cycle(&error, 0);
+}

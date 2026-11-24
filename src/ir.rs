@@ -1982,6 +1982,9 @@ impl InfinityModule {
     /// exceeds its combined depth.
     pub fn validate_structure(&self, max_nodes: u64, max_depth: u32) -> Result<(), super::Error> {
         use super::Error;
+        if max_depth == 0 {
+            return Err(Error::InvalidArgument("max_depth must be non-zero"));
+        }
         if self.nodes.len() as u64 > max_nodes {
             return Err(Error::Limit {
                 kind: "nodes",

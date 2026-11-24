@@ -1465,7 +1465,9 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// non-POSIX ACLs (macOS, NFSv4/SMB) or a writable destination parent, so
 /// the residual is broader than Windows. This gate pins the corrected
 /// wording on the spec side: the spec states the broader residual and
-/// scopes the closure to Linux. The macOS execution pin lives in
+/// attributes the post-creation closure on Linux to the root's
+/// mode-bit refusal, not to the re-check (which catches only
+/// pre-creation swaps). The macOS execution pin lives in
 /// `tests/marathon_store_tests.rs`
 /// (`a_group_or_world_writable_root_is_refused`, macOS arm).
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L6: the CLI-comment half of this pin used
@@ -1493,6 +1495,13 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the spec's macOS example
 /// used to grant the inert `everyone allow write`; the gate now pins
 /// the directory permissions via the `add_file` needle below.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the "closes on Linux" pin
+/// below used to credit the re-check with the post-creation closure.
+/// The re-check runs once, after the temp file is created and before
+/// the write/rename, so it cannot see a swap after creation; what
+/// closes that swap on Linux is the root's mode-bit refusal. The pin
+/// is now a positive assertion on the root-unwritability mechanism,
+/// plus a negative assertion rejecting the re-check attribution.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1509,12 +1518,16 @@ fn assert_store_spec_acl_residual(spec: &str) {
         "store spec must state that the writable-root check is a mode-bit test only"
     );
     assert!(
-        spec.contains("closes on Linux"),
-        "store spec must scope the re-check's closure to Linux, not Unix"
+        spec.contains("root's mode-bit refusal"),
+        "store spec must attribute the post-creation closure on Linux to the root's mode-bit refusal"
     );
     assert!(
         !spec_carries_the_unix_closure_claim(spec),
         "store spec must not keep the false 'closes on Unix' claim in any wording"
+    );
+    assert!(
+        !spec_carries_the_recheck_postcreation_closure_claim(spec),
+        "store spec must not claim the re-check closes the post-creation swap"
     );
     assert!(
         spec.contains("macOS"),
@@ -1574,7 +1587,8 @@ fn spec_clauses(lower: &str) -> Vec<String> {
 /// direct "closes on unix" adjacency. That covers "closes the window on
 /// Unix" (with or without "That"), "closes on every Unix", "closes the
 /// window on every Unix" and "closes on Unix", in any capitalisation (the
-/// spec is lowercased first). The corrected "closes on Linux" has no
+/// spec is lowercased first). The corrected wording ("what closes the
+/// post-creation swap on Linux is the root's mode-bit refusal") has no
 /// "unix" and matches nothing, and an unrelated "closes ... on Unix"
 /// clause without a window or scope word does not match either. ("The
 /// window" is matched with its article so the OS name "Windows" does not
@@ -1586,6 +1600,35 @@ fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
         clause.contains("closes")
             && clause.contains("unix")
             && SCOPE.iter().any(|word| clause.contains(word))
+    })
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the false "the re-check closes
+/// the post-creation swap" claim, in the wordings the gate must catch.
+/// The re-check runs once, after the temp file is created and before
+/// the write/rename, so it cannot see a swap after creation; the
+/// corrected spec credits the root's mode-bit refusal instead. The claim
+/// is matched on its shape, per clause: a clause that has the re-check
+/// closing something ("re-check closes" / "recheck closes", adjacent)
+/// AND names the post-creation swap. That covers "the re-check closes
+/// the post-creation swap", "the CLI's re-check closes the
+/// post-creation temp-name swap", and the shipped-then-reverted "the
+/// post-creation temp-name swap the CLI's re-check closes on Linux", in
+/// any capitalisation (the spec is lowercased first). The corrected
+/// sentence does not match: its re-check "catches only a swap that
+/// happened before the temp file was created", and the "closes" there is
+/// predicated of the root's mode-bit refusal, not of the re-check
+/// ("what closes the post-creation swap on Linux is the root's
+/// mode-bit refusal").
+/// Known limits, by design: a claim that hides the object behind a
+/// pronoun ("the re-check closes it") or splits the re-check and the
+/// "closes" across two clauses is not caught; the positive pin on the
+/// root's mode-bit refusal is the backstop for both.
+fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("post-creation")
+            && (clause.contains("re-check closes") || clause.contains("recheck closes"))
     })
 }
 
@@ -1634,8 +1677,9 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// exact gate logic (`assert_store_spec_acl_residual`) under
 /// `catch_unwind`, and the probe asserts on the panic message, so a
 /// failure lands at the intended assertion, not at some other pin. Every
-/// rewording keeps the corrected wording ("closes on Linux", "policy
-/// choice", "not because it is technically impossible") intact, so the
+/// rewording keeps the corrected wording ("root's mode-bit refusal",
+/// "policy choice", "not because it is technically impossible") intact,
+/// so the
 /// only assertion that can fail is the intended one.
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
@@ -1652,8 +1696,8 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "The re-check closes the window on every Unix",
     ] {
         let mutated = spec.replacen(
-            "closes on Linux stays open there",
-            &format!("closes on Linux stays open there. {wording}"),
+            "stays open there, the same residual as on Windows",
+            &format!("stays open there, the same residual as on Windows. {wording}"),
             1,
         );
         assert_ne!(
@@ -1665,6 +1709,32 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         assert!(
             message.contains("must not keep the false 'closes on Unix' claim"),
             "gate must fail at the closure pin on '{wording}', got: {message}"
+        );
+    }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check-post-creation
+    // claim, reworded -- each must fail the gate at the new negative
+    // pin. The corrected root-refusal wording stays intact, so the only
+    // assertion that can fail is the intended one.
+    for wording in [
+        "The re-check closes the post-creation swap",
+        "The CLI's re-check closes the post-creation temp-name swap",
+        "The post-creation temp-name swap the CLI's re-check closes on Linux",
+    ] {
+        let mutated = spec.replacen(
+            "stays open there, the same residual as on Windows",
+            &format!("stays open there, the same residual as on Windows. {wording}"),
+            1,
+        );
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' rewording must change the spec"
+        );
+        let message = gate_failure_message(&mutated)
+            .expect("gate must fail on the reworded re-check-post-creation claim");
+        assert!(
+            message.contains("must not claim the re-check closes the post-creation swap"),
+            "gate must fail at the re-check-post-creation pin on '{wording}', got: {message}"
         );
     }
 

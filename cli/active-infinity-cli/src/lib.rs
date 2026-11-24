@@ -1356,13 +1356,20 @@ fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str)
 /// with the retrieved image. So once the temp file is created, its real
 /// parent directory is canonicalized and compared against the canonical
 /// root; if it resolves inside the root the temp is removed and the write
-/// is refused. The re-check closes the window on Linux as far as the
-/// mode-bit test reaches: a swap before creation is caught by the
-/// canonical parent. A swap after creation is a different matter -- it
+/// is refused. The re-check catches only a swap that happened before
+/// the temp file was created: it canonicalizes the temp's parent once,
+/// after creation and before the write, so a swap after creation is
+/// invisible to it. A swap after creation is a different matter -- it
 /// needs write access to the destination's parent directory, and the
-/// root check says nothing about that directory. What `Store::open`
-/// refuses on Linux is a group- or world-writable root, and that refusal
-/// is a mode-bit test only (`mode & 0o022`). POSIX.1e stores the ACL
+/// root check says nothing about that directory. What closes the
+/// post-creation swap on Linux is the root's mode-bit refusal:
+/// `Store::open` refuses a group- or world-writable root, so another
+/// user cannot plant the temp name inside the root (and the final
+/// rename then has no source). That refusal is a mode-bit test only
+/// (`mode & 0o022`) (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: this paragraph
+/// used to credit the re-check with the Linux closure; the re-check runs
+/// once, after creation, so a post-creation swap is invisible to it).
+/// POSIX.1e stores the ACL
 /// mask in the mode group bits, so a POSIX ACL grant that needs a mask
 /// write shows up there and is refused with it: a `0755` root with a
 /// POSIX ACL granting another user `rwx` is refused on Linux, not passed

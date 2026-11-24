@@ -4049,6 +4049,12 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
 /// example. The pin now requires the directory permissions
 /// (`list,search,add_file,add_subdirectory,delete_child`) and forbids
 /// the inert grant.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check attribution
+/// changed -- the comment used to credit the re-check with closing the
+/// post-creation swap on Linux ("closes the window on Linux"); the
+/// re-check catches only pre-creation swaps, and the Linux closure is
+/// the root's mode-bit refusal. The pin now requires both wordings
+/// and forbids the false closure claim.)
 #[test]
 fn cli_comment_states_the_non_posix_acl_residual() {
     let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -4074,6 +4080,18 @@ fn cli_comment_states_the_non_posix_acl_residual() {
     assert!(
         !lib.contains("That closes the window on Unix"),
         "cli comment must not keep the false 'closes the window on Unix' claim"
+    );
+    assert!(
+        lib.contains("catches only a swap that happened before"),
+        "cli comment must state that the re-check catches only pre-creation swaps"
+    );
+    assert!(
+        lib.contains("root's mode-bit refusal"),
+        "cli comment must attribute the post-creation closure on Linux to the root's mode-bit refusal"
+    );
+    assert!(
+        !lib.contains("The re-check closes the window on Linux"),
+        "cli comment must not keep the false 're-check closes the window on Linux' claim"
     );
     assert!(
         cli_comment_has_no_inverted_posix_acl_example(&lib),

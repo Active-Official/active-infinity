@@ -47,8 +47,12 @@ Store::len() / Store::try_len()
   ACE is NOT such a broadening: `write` is a non-directory permission
   on macOS, so that ACE is inert on a directory -- it is stored, but
   grants no other user anything there. The post-creation temp-name swap
-  the CLI's re-check closes on Linux stays open there, the same residual
-  as on Windows. A real Windows
+  stays open there, the same residual as on Windows: the CLI's re-check
+  catches only a swap that happened before the temp file was created,
+  and what closes the post-creation swap on Linux is
+  the root's mode-bit refusal -- `Store::open` refuses a group- or
+  world-writable root, so another user cannot plant the temp name
+  inside the root. A real Windows
   check would need a DACL read; the project declines that as a policy choice
   (it forbids `unsafe` in its own code and adds no new dependency for this),
   not because it is technically impossible -- a dependency may use `unsafe`

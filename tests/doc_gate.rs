@@ -2206,8 +2206,39 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
 
 /// Runs the ACL-residual gate logic and returns its panic message when it
 /// fails, `None` when it passes. (L8 probe helper.)
+///
+/// The gate's pin panics are caught by `catch_unwind` -- on a green run
+/// the probe catches one panic per failing gate call, and the default
+/// panic hook prints a `thread '...' panicked` trace for each one
+/// before the unwind reaches `catch_unwind`. To keep a green run quiet,
+/// this helper installs a no-op hook for the duration of the
+/// `catch_unwind` call only (`take_hook` / `set_hook` / restore) and
+/// restores the previous hook before returning, so a panic anywhere
+/// else -- the probe's own assertions, the gate itself, any later test
+/// -- still prints loudly. (Row 1281,
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F5.)
+///
+/// Unwind requirement: `catch_unwind` can only catch a panic if the
+/// test binary unwinds on panic. No profile sets `panic = "abort"`
+/// today -- the crate `Cargo.toml` has no `[profile.*]` section and
+/// there is no `.cargo/config.toml` -- but a future
+/// `[profile.test]` / `[profile.release]` with `panic = "abort"` would
+/// abort the test binary inside this helper instead of failing the
+/// probe at the intended assertion. Do not add such a profile without
+/// reworking this helper first.
+///
+/// Known limit: the panic hook is process-global, so the no-op window
+/// is one `catch_unwind` call at a time and tiny, but a concurrent
+/// test's panic trace landing exactly inside that window would be
+/// swallowed (its failure would still be reported by the harness).
+/// On a green run no other test panics, so nothing is swallowed in
+/// practice.
 fn gate_failure_message(spec: &str) -> Option<String> {
-    match std::panic::catch_unwind(|| assert_store_spec_acl_residual(spec)) {
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let outcome = std::panic::catch_unwind(|| assert_store_spec_acl_residual(spec));
+    std::panic::set_hook(previous_hook);
+    match outcome {
         Ok(()) => None,
         Err(payload) => {
             if let Some(message) = payload.downcast_ref::<&str>() {

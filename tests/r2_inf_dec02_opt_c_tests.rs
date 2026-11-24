@@ -16,14 +16,20 @@
 //! exactly as a content chain does.
 //!
 //! Scope note (read before "fixing" the last test): `validate_structure`
-//! enforces the CALLER's ceiling over the combined graph. It does NOT
-//! enforce the absolute 128 annotation-edge ceiling -- that ceiling lives
-//! at the encode boundary (`prepare` / `check_annotation_graph`) and at
-//! the decode boundary (`Validated::check_annotation_depth`), exactly as
-//! before. So a 200-edge chain still passes `validate_structure` when the
-//! caller passes a ceiling above its combined depth (4096 here); the last
-//! test pins that deliberately, so a future change to the ceiling layer
-//! shows up as a test failure instead of a silent semantic drift.
+//! enforces the CALLER's ceiling over the combined graph, and -- since
+//! CAND-R2-INF-DEC02-OPT-C-R1-S8 -- the absolute 128 annotation-edge
+//! ceiling too, by a third IR sweep (`check_annotation_depth`) that
+//! refuses with `Error::Limit { kind: "annotation depth", limit: 128 }`
+//! regardless of the caller's ceiling. The ceiling is still also
+//! enforced at the encode boundary (`prepare` /
+//! `check_annotation_graph`) and at the decode boundary
+//! (`Validated::check_annotation_depth`). The last test's final pin
+//! changed with R1-S8: a 200-edge chain is now REFUSED by
+//! `validate_structure` at 4096 (and at any ceiling), where it used to
+//! pass by design -- that old pin is superseded, see
+//! `tests/r2_inf_dec02_opt_c_r1_s8_tests.rs`, which pins the new
+//! ceiling, its exact 128/129 boundary, and the annotation/content
+//! asymmetry (content depth still follows the caller's ceiling).
 
 use active_infinity::{AnnotationKind, Error, InfinityModule, Inode, Limits, NodeId};
 
@@ -45,6 +51,24 @@ fn chain_module(edges: usize) -> InfinityModule {
         );
     }
     module.set_root(Some(ids[0]));
+    module
+}
+
+/// A content chain of `edges` edges: nested single-element arrays, the
+/// leaf a Null node. No annotations at all, so its annotation depth is
+/// 0 while its content (combined) depth is `edges + 1`.
+/// (CAND-R2-INF-DEC02-OPT-C-R1-S8: the default-ceiling boundary test
+/// uses this instead of `chain_module`, because an annotation chain
+/// past 128 edges is now refused by the absolute ceiling.)
+fn content_chain_module(edges: usize) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut child = module.push(Inode::Null);
+    for _ in 0..edges {
+        child = module.push(Inode::Array {
+            elements: vec![child],
+        });
+    }
+    module.set_root(Some(child));
     module
 }
 
@@ -105,6 +129,23 @@ fn assert_depth(error: &Error, limit: u32) {
             "the depth refusal must name the caller's ceiling"
         ),
         other => panic!("expected Error::Depth, got {other:?}"),
+    }
+}
+
+fn assert_annotation_limit(error: &Error) {
+    assert_eq!(error.code(), "infinity/limit", "{error}");
+    match error {
+        Error::Limit { kind, limit } => {
+            assert_eq!(
+                *kind, "annotation depth",
+                "the refusal must name the annotation-depth ceiling"
+            );
+            assert_eq!(
+                *limit, 128,
+                "the refusal must name the absolute 128-edge ceiling"
+            );
+        }
+        other => panic!("expected Error::Limit annotation depth 128, got {other:?}"),
     }
 }
 
@@ -208,18 +249,20 @@ fn dec02_opt_c_benign_annotation_chain_still_passes() {
         .validate_structure(u64::MAX, 128)
         .expect("a subject with one content edge and one annotation edge must pass");
 
-    // Scope pin (see the module header): the absolute 128
-    // annotation-edge ceiling is NOT `validate_structure`'s job -- it is
-    // enforced at encode (`prepare` / `check_annotation_graph`) and at
-    // decode (`Validated::check_annotation_depth`). A 200-edge chain
-    // therefore still passes `validate_structure` when the caller
-    // passes a ceiling above its combined depth (4096, the default).
-    // If that layering ever changes, this assertion fails loudly
-    // instead of drifting silently.
+    // Scope pin, SUPERSEDED by CAND-R2-INF-DEC02-OPT-C-R1-S8 (see the
+    // module header): the absolute 128 annotation-edge ceiling used to
+    // be only the encode (`prepare` / `check_annotation_graph`) and
+    // decode (`Validated::check_annotation_depth`) boundaries' job, so
+    // a 200-edge chain passed `validate_structure` when the caller
+    // passed a ceiling above its combined depth (4096, the default).
+    // The 1054 pin existed so this exact layering change would fail
+    // loudly instead of drifting silently -- and it did. The third IR
+    // sweep now refuses the chain here too, at any caller ceiling.
     let module = chain_module(200);
-    module
+    let error = module
         .validate_structure(u64::MAX, 4096)
-        .expect("a 200-edge chain passes validate_structure at the 4096 ceiling by design");
+        .expect_err("a 200-edge chain must now be refused at the 4096 ceiling (R1-S8)");
+    assert_annotation_limit(&error);
 }
 
 #[test]
@@ -637,31 +680,47 @@ fn dec02_opt_c_r1_l5_default_ceiling_boundary() {
     // CAND-R2-INF-DEC02-OPT-C-R1-L5 (row 1147; review of the 1054 fix,
     // finding F5(e)): the boundary at the DEFAULT ceiling, not only at
     // the caller-supplied 128 pinned by the earlier tests. The default is
-    // `Limits::default().max_depth` (4096); an annotation chain of N
-    // edges has combined depth N + 1, so the 4095-edge chain (depth 4096)
-    // is the last one admitted and the 4096-edge chain (depth 4097) is
-    // the first one refused. The ceiling is taken from `Limits` itself,
+    // `Limits::default().max_depth` (4096); a chain of N edges has
+    // combined depth N + 1, so the 4095-edge chain (depth 4096) is the
+    // last one admitted and the 4096-edge chain (depth 4097) is the
+    // first one refused. The ceiling is taken from `Limits` itself,
     // so if the default ever moves this pin moves with it.
+    //
+    // CAND-R2-INF-DEC02-OPT-C-R1-S8: this boundary is now demonstrated
+    // with a CONTENT chain, not an annotation chain. The 1054 version
+    // used an annotation chain, which passed at 4096 by the combined
+    // rule alone -- but the third IR sweep now refuses any annotation
+    // chain past 128 edges with `Error::Limit { kind: "annotation
+    // depth", limit: 128 }` regardless of the caller's ceiling, so a
+    // 4095-edge annotation chain no longer passes here (pinned below).
+    // Content depth still follows the caller's ceiling, so the content
+    // chain keeps the exact boundary this test exists to pin.
     let default = Limits::default().max_depth;
     assert_eq!(default, 4096, "Limits::default().max_depth must be 4096");
-    let at_ceiling = chain_module(4095);
+    let at_ceiling = content_chain_module(4095);
     at_ceiling
         .validate_structure(u64::MAX, default)
-        .expect("a 4095-edge chain (combined depth 4096) must pass at the default ceiling");
+        .expect("a 4095-deep content chain (combined depth 4096) must pass at the default ceiling");
     at_ceiling
         .check_depth(default)
-        .expect("check_depth must admit a 4095-edge chain at the default ceiling");
-    let past_ceiling = chain_module(4096);
+        .expect("check_depth must admit a 4095-deep content chain at the default ceiling");
+    let past_ceiling = content_chain_module(4096);
     let error = past_ceiling
         .validate_structure(u64::MAX, default)
         .expect_err(
-            "a 4096-edge chain (combined depth 4097) must be refused at the default ceiling",
-        );
+        "a 4096-deep content chain (combined depth 4097) must be refused at the default ceiling",
+    );
     assert_depth(&error, default);
     let error = past_ceiling
         .check_depth(default)
-        .expect_err("check_depth must refuse a 4096-edge chain at the default ceiling");
+        .expect_err("check_depth must refuse a 4096-deep content chain at the default ceiling");
     assert_depth(&error, default);
+    // The R1-S8 half of this pin: the annotation chain the 1054 version
+    // of this test used no longer passes at the default ceiling at all.
+    let error = chain_module(4095)
+        .validate_structure(u64::MAX, default)
+        .expect_err("a 4095-edge annotation chain must be refused at the default ceiling (R1-S8)");
+    assert_annotation_limit(&error);
 }
 
 #[test]

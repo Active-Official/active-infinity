@@ -382,12 +382,17 @@ fn check_combined_depth(nodes: &[Inode], annotations: &[Annotation], max_depth: 
 /// content+annotation-expression graph, or a weighted annotation-edge
 /// path longer than `MAX_ANNOTATION_SIGNATURE_DEPTH`.
 ///
-/// `validate_structure` now refuses annotation cycles and counts
+/// `validate_structure` now refuses annotation cycles, counts
 /// annotation edges against the caller's depth ceiling
-/// (CAND-R2-INF-DEC02-OPT-C), but it does not enforce the absolute 128
-/// annotation-edge ceiling, so without this sweep an untied >128-edge
-/// chain (p17/p19) still encoded to an image both decode modes refused --
-/// and a foreign conforming encoder's such image was unreadable here.
+/// (CAND-R2-INF-DEC02-OPT-C), and enforces the absolute 128
+/// annotation-edge ceiling too (CAND-R2-INF-DEC02-OPT-C-R1-S8, a
+/// third IR sweep mirroring `Validated::check_annotation_depth`).
+/// This sweep stays as the encode boundary's own enforcement on the
+/// exact graph being encoded: it runs after promotion and dedup,
+/// which the pre-promotion `validate_structure` gate cannot see,
+/// so an untied >128-edge chain (p17/p19) still cannot encode to an
+/// image both decode modes refuse -- and a foreign conforming
+/// encoder's such image was unreadable here.
 /// The two sweeps below mirror the validator's order and errors
 /// (`validate::check_acyclic`, then `check_annotation_depth`): first a
 /// Kahn peel over the combined graph for acyclicity, then a weighted
@@ -712,15 +717,16 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
     // node id, which is deterministic here.
     let deduped_annotations = sorted_annotations(redacted_annotations, &HashMap::new());
     // Rework 8 finding #2 (HIGH): refuse at encode what the decoder
-    // refuses. `validate_structure` above now refuses annotation cycles
-    // and counts annotation edges against the default depth ceiling
-    // (CAND-R2-INF-DEC02-OPT-C), but it does not enforce the absolute
-    // 128 annotation-edge ceiling, so a >128-edge annotation chain used
-    // to encode to an image both decode modes refused. This sweep runs
-    // on the exact nodes and annotations the order is derived from,
-    // before the order is derived, and returns the same errors the wire
-    // validator returns (`Error::Cycle`, `Error::Limit { kind:
-    // "annotation depth" }`).
+    // refuses. `validate_structure` above now refuses annotation cycles,
+    // counts annotation edges against the default depth ceiling
+    // (CAND-R2-INF-DEC02-OPT-C), and enforces the absolute 128
+    // annotation-edge ceiling too (CAND-R2-INF-DEC02-OPT-C-R1-S8).
+    // This sweep still runs on the exact nodes and annotations the
+    // order is derived from, before the order is derived, and returns
+    // the same errors the wire validator returns (`Error::Cycle`,
+    // `Error::Limit { kind: "annotation depth" }`) -- it is the encode
+    // boundary's own enforcement after promotion and dedup, which the
+    // pre-promotion gate cannot see.
     check_annotation_graph(&canonical_nodes, &deduped_annotations)?;
     // Follow-up 3 F1 (HIGH): refuse at encode the combined-depth shapes
     // the decoder refuses. `validate_structure` above checks combined

@@ -1975,12 +1975,21 @@ impl InfinityModule {
     /// annotation, exactly as `validate::Validated` checks the wire image
     /// (CAND-R2-INF-DEC02-OPT-C): a hand-built module with an annotation
     /// cycle is refused with `Error::Cycle`, and an annotation chain
-    /// counts against `max_depth` exactly as a content chain does. The
-    /// absolute 128 annotation-edge ceiling is NOT enforced here -- it is
-    /// enforced at encode (`prepare` / `check_annotation_graph`) and at
-    /// decode (`Validated::check_annotation_depth`) -- so a >128-edge
-    /// chain still passes this function when the caller's `max_depth`
-    /// exceeds its combined depth.
+    /// counts against `max_depth` exactly as a content chain does. On
+    /// top of the caller's ceiling, the absolute 128 annotation-edge
+    /// ceiling is enforced here too, by a third sweep
+    /// (`check_annotation_depth`, CAND-R2-INF-DEC02-OPT-C-R1-S8,
+    /// mirroring `Validated::check_annotation_depth`): a >128-edge
+    /// annotation chain is refused with `Error::Limit { kind:
+    /// "annotation depth", limit: 128 }` regardless of `max_depth` --
+    /// the same refusal the encode boundary (`prepare` /
+    /// `check_annotation_graph`) and the decode boundary (`Validated`)
+    /// already give. Content depth, by contrast, still follows only
+    /// the caller's ceiling: a 200-deep content chain passes at 4096
+    /// while a 200-edge annotation chain is refused there. That
+    /// annotation/content asymmetry is deliberate -- the 128 cap is a
+    /// property of annotation signatures, not of the caller's budget --
+    /// and is pinned by `tests/r2_inf_dec02_opt_c_r1_s8_tests.rs`.
     pub fn validate_structure(&self, max_nodes: u64, max_depth: u32) -> Result<(), super::Error> {
         use super::Error;
         if max_depth == 0 {
@@ -2103,6 +2112,17 @@ impl InfinityModule {
         }
         self.check_acyclic(count)?;
         self.check_depth(max_depth)?;
+        // CAND-R2-INF-DEC02-OPT-C-R1-S8: the absolute 128
+        // annotation-edge ceiling, as a third IR sweep mirroring
+        // `validate::Validated::check_annotation_depth`. It runs last
+        // so existing error precedence is preserved: a cycle still
+        // reports `Error::Cycle` and a combined depth past the
+        // caller's ceiling still reports `Error::Depth`; the absolute
+        // ceiling is observable only when the caller's ceiling
+        // exceeds the combined depth. See the asymmetry note on
+        // `check_annotation_depth`: annotation depth is absolute
+        // while content depth follows the caller's ceiling.
+        self.check_annotation_depth()?;
         Ok(())
     }
 
@@ -2263,9 +2283,10 @@ impl InfinityModule {
     /// CAND-R2-INF-DEC02-OPT-C: `check_acyclic` / `check_depth` used to
     /// walk node children only, so a hand-built module with an annotation
     /// cycle or a >128-edge annotation chain passed `validate_structure`.
-    /// The annotation edges join the content edges in both sweeps, mirroring
-    /// `validate::Validated` (`annotation_expr_csr`, `check_acyclic`,
-    /// `check_depth`) and the encoder's `canonical::annotation_expr_csr`.
+    /// The annotation edges join the content edges in all three sweeps,
+    /// mirroring `validate::Validated` (`annotation_expr_csr`,
+    /// `check_acyclic`, `check_depth`, `check_annotation_depth`) and the
+    /// encoder's `canonical::annotation_expr_csr`.
     /// A subject or expression at or past `count` is `Error::NodeRef`,
     /// like an out-of-range child (`validate_structure` already
     /// range-checks annotations before calling the sweeps, so this is
@@ -2510,6 +2531,141 @@ impl InfinityModule {
             for target in &targets[csr_range(&offsets, node as usize)] {
                 if next > max_depth {
                     return Err(Error::Depth { limit: max_depth });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
+        }
+        if processed as usize != count {
+            // Acyclicity runs first, so this is defensive; report the lowest
+            // node that could not be ordered, like `check_acyclic`.
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        Ok(())
+    }
+
+    /// Absolute annotation-depth ceiling over the combined graph
+    /// (third IR sweep).
+    ///
+    /// Mirrors `validate::Validated::check_annotation_depth`
+    /// (CAND-R2-INF-DEC02-OPT-C-R1-S8): a weighted longest-path
+    /// sweep in topological order (acyclicity runs first in
+    /// `validate_structure`, so the peel below is total). Content
+    /// edges do not grow an annotation chain -- a content child
+    /// inherits its parent's depth (weight 0) -- while an
+    /// annotation-expression target sits one deeper than its subject
+    /// (weight +1). Depth starts at 0, as in the encoder's
+    /// signature frames (the tie-break subject is depth 0): the
+    /// 128th edge's target sits at depth 128, and the 129th edge's
+    /// target would sit at 129 and trips the cap with
+    /// `Error::Limit { kind: "annotation depth", limit: 128 }`,
+    /// regardless of the `max_depth` the caller passed to
+    /// `validate_structure` -- there is no ceiling argument here on
+    /// purpose, because the ceiling is absolute.
+    ///
+    /// ANNOTATION/CONTENT ASYMMETRY (recorded per Bud's decision
+    /// 2026-11-23 ~20:30): this sweep makes annotation depth
+    /// absolute while content depth still follows the caller's
+    /// ceiling (`check_depth` refuses only past `max_depth`). A
+    /// 200-deep content chain passes `validate_structure` at 4096
+    /// while a 200-edge annotation chain is refused there. The
+    /// asymmetry is deliberate: the 128 cap is a property of
+    /// annotation signatures (`canonical::
+    /// MAX_ANNOTATION_SIGNATURE_DEPTH`), not of the caller's depth
+    /// budget, and the encode and decode boundaries already enforce
+    /// it -- this sweep only closes the gap for a hand-built
+    /// in-memory module, which could otherwise pass
+    /// `validate_structure` at a high caller ceiling. It is pinned
+    /// by `tests/r2_inf_dec02_opt_c_r1_s8_tests.rs`
+    /// (`dec02_opt_c_r1_s8_content_chain_still_follows_caller_ceiling`).
+    ///
+    /// Each edge is examined exactly once, so a wide or
+    /// diamond-shaped graph is linear rather than polynomial, and
+    /// the sweep is iterative by construction, like its siblings.
+    pub fn check_annotation_depth(&self) -> Result<(), super::Error> {
+        use super::Error;
+        let count = self.nodes.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let (offsets, targets) = self.annotation_expr_csr(count as u32)?;
+        // With no constraint annotation there is no annotation edge
+        // to check; skip the three node-sized vectors and the sweep
+        // entirely. This mirrors the wire sweep's early return
+        // (`validate::check_annotation_depth`), except the IR CSR
+        // builder already returns empty vectors without building
+        // anything in that case, so nothing is allocated at all here.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut incoming = vec![0u32; count];
+        for node in &self.nodes {
+            for child in node.children() {
+                if child.index() >= count {
+                    return Err(Error::NodeRef(child.0));
+                }
+                incoming[child.index()] = incoming[child.index()].saturating_add(1);
+            }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
+        }
+        // `depth` counts constraint-expression edges from the chain
+        // head, as in the encoder (the tie-break subject is depth 0):
+        // the head sits at depth 0, the 128th edge's target sits at
+        // depth 128, and the 129th edge's target would sit at 129 and
+        // trips the cap. Starting at 1 here (as `check_depth` does
+        // for its own content-depth ceiling) would allow only 127
+        // edges, refusing a module the encoder accepts -- the same
+        // off-by-one the validator fixed in its own sweep (rework 7).
+        let mut depth = vec![0u32; count];
+        let mut queue: std::collections::VecDeque<u32> = incoming
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| node as u32)
+            .collect();
+        if queue.is_empty() {
+            // Acyclicity runs first; stay total for a direct caller.
+            return Err(Error::Cycle { node: 0 });
+        }
+        let mut processed = 0u32;
+        while let Some(node) = queue.pop_front() {
+            processed += 1;
+            // Saturating: `depth` is bounded by the node count, so this
+            // cannot wrap in practice (INF-L13 defence-in-depth); a wrap
+            // would have turned a too-deep chain into a shallow one.
+            let next = depth[node as usize].saturating_add(1);
+            for child in self.nodes[node as usize].children() {
+                // Content edges do not grow an annotation chain: the
+                // child's weighted depth is the node's.
+                if depth[node as usize] > depth[child.index()] {
+                    depth[child.index()] = depth[node as usize];
+                }
+                let slot = &mut incoming[child.index()];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(child.0);
+                }
+            }
+            // An annotation edge counts exactly one deeper than its
+            // subject, mirroring `validate::check_annotation_depth`:
+            // the target's depth grows by one and the absolute cap
+            // refuses it, whatever the caller passed as `max_depth`.
+            for target in &targets[csr_range(&offsets, node as usize)] {
+                if next > crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u32 {
+                    return Err(Error::Limit {
+                        kind: "annotation depth",
+                        limit: crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                    });
                 }
                 if next > depth[*target as usize] {
                     depth[*target as usize] = next;
@@ -2836,12 +2992,14 @@ mod tests {
     /// build the annotation-expression CSR at all when no annotation
     /// is a constraint. After the fix `annotation_expr_csr` returns
     /// empty vectors without allocating (mirroring the encoder's
-    /// `check_annotation_graph` pre-CSR early return), and the two
+    /// `check_annotation_graph` pre-CSR early return), and the three
     /// sweeps read the empty CSR as "no annotation edge" through
     /// `csr_range`. This test proves the skip (zero builds for an
-    /// Intent-only module) and the guard (two builds - one per sweep -
+    /// Intent-only module) and the guard (three builds - one per sweep -
     /// for a module with a constraint) through `validate_structure`,
-    /// which runs both sweeps in order once the range checks pass.
+    /// which runs all three sweeps in order once the range checks pass
+    /// (CAND-R2-INF-DEC02-OPT-C-R1-S8 added the third sweep,
+    /// `check_annotation_depth`, so the guard moved from two to three).
     #[test]
     fn content_only_module_builds_no_annotation_expr_csr() {
         // Rework 6 finding #8 (LOW): reset the thread counter first.
@@ -2883,8 +3041,8 @@ mod tests {
             .expect("the constrained acyclic module must validate");
         assert_eq!(
             annotation_expr_csr_builds(),
-            2,
-            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the constrained module must still build the CSR once per sweep (the counter itself must work)"
+            3,
+            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the constrained module must still build the CSR once per sweep (the counter itself must work) -- three sweeps since CAND-R2-INF-DEC02-OPT-C-R1-S8"
         );
     }
 }

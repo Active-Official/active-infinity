@@ -664,6 +664,12 @@ impl<'a> Validated<'a> {
     }
 
     /// Read one extension directory entry: (tag, payload offset, payload len).
+    /// The entry offset is computed with checked arithmetic and the whole
+    /// 16-byte read is bounds-checked against the extensions section end:
+    /// a table range fault is an offset fault (`Error::Offset`, section
+    /// `extensions`), never a panic or a wrap -- the same shape `hash_entry`
+    /// and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
     pub fn extension_entry(&self, index: u32) -> Result<(u64, u32, u32)> {
         let count = self.header.span(Section::Extensions).count;
         if index >= count {
@@ -676,7 +682,33 @@ impl<'a> Validated<'a> {
                 offset: u64::from(index),
             });
         }
-        let offset = self.header.span(Section::Extensions).offset as usize + index as usize * 16;
+        let base = self.header.span(Section::Extensions).offset as usize;
+        // Checked arithmetic throughout: `index * 16` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let offset = base
+            .checked_add((index as usize).checked_mul(16).ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(16).ok_or(Error::Offset {
+            section: "extensions",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Extensions as usize] as usize {
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: offset as u64,
+            });
+        }
         Ok((
             read_u64(self.buf, offset)?,
             read_u32(self.buf, offset + 8)?,

@@ -832,6 +832,51 @@ fn hash_entry_reads_back_the_last_hash_and_refuses_count_as_an_offset_fault() {
     );
 }
 
+/// `extension_entry()` reads back the last extension entry on a
+/// two-extension image and refuses `count` as an offset fault: the entry
+/// offset used unchecked `base + index * 16` arithmetic with no bounds
+/// check against the extensions section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
+#[test]
+fn extension_entry_reads_back_the_last_entry_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    // The last entry reads back: tag, payload offset and payload length.
+    let (tag, payload_offset, payload_len) =
+        validated.extension_entry(count - 1).expect("last entry");
+    assert_eq!(tag, 7);
+    assert_eq!(payload_len, 5, "payload is b\"seven\"");
+    assert_eq!(
+        validated
+            .extension_payload(payload_offset, payload_len)
+            .expect("last payload"),
+        b"seven"
+    );
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

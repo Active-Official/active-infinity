@@ -38,7 +38,9 @@ fn cli() -> Command {
     // after this clear (`Command::env` adds to the cleared
     // environment -- pinned by
     // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`
-    // and by `a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put`).
+    // (`tests/parent_shell_seam.rs`) and by
+    // `a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put`
+    // (`tests/parent_sign_seed.rs`).
     command.env_clear();
     command
 }
@@ -152,59 +154,6 @@ fn run_env(args: &[&str], vars: &[(&str, &str)]) -> Output {
         command.env(key, value);
     }
     command.output().expect("spawn cli")
-}
-
-/// Restores `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in the test
-/// process when dropped (CAND-R2-INF-CLI03-R3-F1-R1-L4): the hermeticity
-/// test sets the variable process-wide, and the previous value -- if
-/// any -- must come back, so a developer shell that already had it set
-/// (the scenario under test) is not disturbed for the rest of the run.
-struct ParentSeamVar(Option<String>);
-
-impl ParentSeamVar {
-    fn set(value: &str) -> Self {
-        let previous = std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT").ok();
-        std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
-        Self(previous)
-    }
-}
-
-impl Drop for ParentSeamVar {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => {
-                std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
-            }
-            None => std::env::remove_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
-        }
-    }
-}
-
-/// Restores `ACTIVE_INFINITY_SIGN_SEED` in the test process when dropped
-/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2): the hermeticity test sets the
-/// variable process-wide, and the previous value -- if any -- must come
-/// back, so a developer shell that already had it set (the scenario
-/// under test) is not disturbed for the rest of the run. The mirror of
-/// `ParentSeamVar` above, for the seed rather than the seam.
-struct ParentSignSeedVar(Option<String>);
-
-impl ParentSignSeedVar {
-    fn set(value: &str) -> Self {
-        let previous = std::env::var("ACTIVE_INFINITY_SIGN_SEED").ok();
-        std::env::set_var("ACTIVE_INFINITY_SIGN_SEED", value);
-        Self(previous)
-    }
-}
-
-impl Drop for ParentSignSeedVar {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => {
-                std::env::set_var("ACTIVE_INFINITY_SIGN_SEED", value);
-            }
-            None => std::env::remove_var("ACTIVE_INFINITY_SIGN_SEED"),
-        }
-    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -1161,200 +1110,6 @@ fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
     );
     assert!(armed.status.success(), "{}", stderr(&armed));
     assert_eq!(fs::read(&restored).expect("restored"), bytes);
-}
-
-/// CAND-R2-INF-CLI03-R3-F1-R1-L4: the test environment is hermetic.
-///
-/// `cli()` strips `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` from every
-/// child it spawns, so a developer or CI shell that has the variable set
-/// cannot break unarmed commands: with the variable set in the parent
-/// (test) process's environment, an unarmed `encode` -- which reaches
-/// `write_output` with no forbidden root -- still succeeds. The armed
-/// child is the other half of the control: the same `encode` armed
-/// through `run_env` still refuses, which proves the strip does not
-/// prevent arming (`run_env` sets the variable after `cli()` removes
-/// it, and `Command::env` wins over the earlier `env_remove`). The
-/// store-get arm is the positive control from finding 1: the same `get`
-/// armed with the real store root succeeds even though the parent shell
-/// names an unrelated directory, so arming overrides both the inherited
-/// value and the strip on the production path. Without the strip this
-/// test fails at the first assertion: the unarmed `encode` is refused
-/// with the seam error (probe: checks-log legs P1a/P1b).
-///
-/// The variable is set process-wide for the duration of this test, so
-/// it is restored by a guard on drop (its previous value, if any --
-/// including the case where the developer shell already had it set, which
-/// is the scenario under test). That is safe while other tests run in
-/// parallel in the same process: every child in this suite is spawned
-/// through `cli()`, which strips the variable, and no test in this file
-/// calls `write_output` in-process (the seam lives in the CLI binary,
-/// not in the linked `active_infinity` library).
-#[test]
-fn unarmed_commands_succeed_when_the_parent_shell_arms_the_seam() {
-    let dir = sandbox("parent-shell-seam");
-    let source = dir.join("app.active");
-    write(
-        &source,
-        b"[app]\nname = \"service\"\nhost = \"node.internal\"\nport = 8000\nratio = 5%\n",
-    );
-    let unrelated = dir.join("unrelated");
-    let _restore = ParentSeamVar::set(unrelated.to_str().expect("unrelated path"));
-
-    // Arm 1: the unarmed `encode` (to stdout, so `write_output` is
-    // reached with no forbidden root) succeeds even though the parent
-    // shell has the seam armed. Without the strip in `cli()` this fails
-    // at this assertion with the seam error.
-    let encoded = run(&["encode", source.to_str().expect("source path")]);
-    assert!(encoded.status.success(), "{}", stderr(&encoded));
-    assert!(
-        !stdout(&encoded).is_empty(),
-        "encode must write the image to stdout"
-    );
-
-    // Arm 2: the same `encode` armed through `run_env` still refuses --
-    // the strip does not prevent arming. The refusal must name the
-    // seam, not `store get`: this is an encode, and the error is generic
-    // since L4.
-    let refused = run_env(
-        &["encode", source.to_str().expect("source path")],
-        &[(
-            "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
-            unrelated.to_str().expect("unrelated path"),
-        )],
-    );
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(
-        stderr(&refused).contains("without the store root"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(
-        !stderr(&refused).contains("store get"),
-        "the seam error must not blame store get for an encode: {}",
-        stderr(&refused)
-    );
-
-    // Arm 3 (the positive control from finding 1): a `store get` armed
-    // with the real store root succeeds even though the parent shell
-    // names an unrelated directory -- arming overrides both the
-    // inherited value and the strip. `store put` needs no arming: it
-    // never reaches `write_output`, so it runs unarmed here.
-    let image_path = dir.join("image.ainf");
-    let bytes = image(89);
-    write(&image_path, &bytes);
-    let store = dir.join("Store");
-    let store_arg = store.to_str().expect("store path");
-    let put = run(&[
-        "store",
-        "put",
-        image_path.to_str().expect("image path"),
-        "--root",
-        store_arg,
-    ]);
-    assert!(put.status.success(), "{}", stderr(&put));
-    let hash = stdout(&put).trim().to_string();
-
-    let restored = dir.join("restored.ainf");
-    let get_args: [&str; 7] = [
-        "store",
-        "get",
-        &hash,
-        "--root",
-        store_arg,
-        "--output",
-        restored.to_str().expect("restored path"),
-    ];
-    let armed = run_env(
-        &get_args,
-        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
-    );
-    assert!(armed.status.success(), "{}", stderr(&armed));
-    assert_eq!(fs::read(&restored).expect("restored"), bytes);
-}
-
-/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2: a parent shell exporting
-/// `ACTIVE_INFINITY_SIGN_SEED` must neither break nor sign a plain
-/// `store put`. The seed is read unconditionally by `signing_seed` for
-/// every `store put`, so before the `env_clear` in `cli()` an empty
-/// parent seed made every plain put fail with exit 2, and a valid parent
-/// seed silently signed every plain put (a signature-negative
-/// expectation -- "no .sig", `store signature` fails -- went
-/// ambient-dependent). Both arms set the variable process-wide, exactly
-/// as a parent shell would, and restore it on drop; the child starts
-/// from the cleared environment, so it must see neither value. Arm 1
-/// (empty seed): the put succeeds and the object is unsigned. Arm 2
-/// (valid seed): the put succeeds, stays unsigned, and stderr carries
-/// no "signed with the seed" note -- the seed never reached the child.
-/// The arms run in one test, like the three arms of
-/// `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`: two
-/// tests setting the same process-wide variable in parallel could hand
-/// each other's child the wrong value.
-#[test]
-fn a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put() {
-    let dir = sandbox("parent-sign-seed");
-    let image_path = dir.join("image.ainf");
-    write(&image_path, &image(6));
-    let seed = "01".repeat(32);
-
-    // Arm 1: an empty parent seed. Without the strip the put fails
-    // with exit 2 ("is set but empty") and no object is stored.
-    let store = dir.join("store-empty");
-    let store_arg = store.to_str().expect("store path");
-    let _restore_empty = ParentSignSeedVar::set("");
-    let put = run(&[
-        "store",
-        "put",
-        image_path.to_str().expect("image path"),
-        "--root",
-        store_arg,
-    ]);
-    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
-    assert!(
-        !stderr(&put).contains("is set but empty"),
-        "stderr must not name an empty seed the child never saw: {}",
-        stderr(&put)
-    );
-    let hash = stdout(&put).trim().to_string();
-    assert_eq!(hash.len(), 64);
-    let signature = run(&["store", "signature", &hash, "--root", store_arg]);
-    assert!(
-        !signature.status.success(),
-        "store signature must fail for an unsigned object, got {}: {}",
-        signature.status,
-        stderr(&signature)
-    );
-    drop(_restore_empty);
-
-    // Arm 2: a valid parent seed. Without the strip the put signs the
-    // object: `store signature` would exit 0 and print the signer key,
-    // and stderr would carry the "signed with the seed" note. A
-    // separate store keeps the arms independent.
-    let store = dir.join("store-valid");
-    let store_arg = store.to_str().expect("store path");
-    let _restore_valid = ParentSignSeedVar::set(seed.as_str());
-    let put = run(&[
-        "store",
-        "put",
-        image_path.to_str().expect("image path"),
-        "--root",
-        store_arg,
-    ]);
-    assert_eq!(put.status.code(), Some(0), "{}", stderr(&put));
-    assert!(
-        !stderr(&put).contains("signed with the seed from ACTIVE_INFINITY_SIGN_SEED"),
-        "stderr must not claim a signature from a seed the child never saw: {}",
-        stderr(&put)
-    );
-    let hash = stdout(&put).trim().to_string();
-    assert_eq!(hash.len(), 64);
-    let signature = run(&["store", "signature", &hash, "--root", store_arg]);
-    assert!(
-        !signature.status.success(),
-        "store signature must fail: the parent seed must not sign a plain put, got {}: {}",
-        signature.status,
-        stderr(&signature)
-    );
-    drop(_restore_valid);
 }
 
 #[test]
@@ -4421,5 +4176,91 @@ fn cli_sources_pass_the_h2_33_audit() {
         for line in text.lines() {
             h2_33_cli_line_is_clean(&file, line).unwrap_or_else(|error| panic!("{error}"));
         }
+    }
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F3: process-environment mutation is
+/// confined to the two single-test targets
+/// (`tests/parent_shell_seam.rs`, `tests/parent_sign_seed.rs`). The guards
+/// there mutate the process environment, which is not thread-safe (see the
+/// target headers for the mechanism); the shared `cli_tests` binary runs its
+/// ~70 tests concurrently, so no mutation may live here. This pin scans
+/// every `.rs` file under this crate's `tests/` for the mutation calls and
+/// requires the hit set to be exactly the two single-test targets; it also
+/// requires each target to hold exactly one test, the expected test, and the
+/// confinement + edition-2024 notes. A doc-gate pin in the root crate cannot
+/// do this: the root package excludes `cli/**`, so a root test reading these
+/// files would panic on a packaged crate (the L6 move precedent).
+/// The needles are assembled from parts, never written as one literal: this
+/// test's own source is one of the scanned files, and a literal needle here
+/// would trip the scan it runs.
+fn process_env_mutation_needles() -> [String; 2] {
+    [
+        ["std::env::set_", "var("].concat(),
+        ["std::env::remove_", "var("].concat(),
+    ]
+}
+
+#[test]
+fn process_env_mutation_is_confined_to_the_single_test_targets() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let needles = process_env_mutation_needles();
+    let mut hits: Vec<String> = Vec::new();
+    let mut stack = vec![tests.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("cli tests dir exists").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).expect("cli test source reads");
+                if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                    hits.push(
+                        path.strip_prefix(&tests)
+                            .expect("scanned file is under tests")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+    }
+    hits.sort();
+    assert_eq!(
+        hits,
+        vec![
+            "parent_shell_seam.rs".to_string(),
+            "parent_sign_seed.rs".to_string(),
+        ],
+        "process-env mutation must live only in the two single-test targets, found in: {hits:?}"
+    );
+    for (file, test_fn) in [
+        (
+            "parent_shell_seam.rs",
+            "unarmed_commands_succeed_when_the_parent_shell_arms_the_seam",
+        ),
+        (
+            "parent_sign_seed.rs",
+            "a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put",
+        ),
+    ] {
+        let text = fs::read_to_string(tests.join(file)).expect("single-test target exists");
+        assert_eq!(
+            text.matches("#[test]").count(),
+            1,
+            "{file} must hold exactly one test"
+        );
+        assert!(
+            text.contains(&format!("fn {test_fn}")),
+            "{file} must hold {test_fn}"
+        );
+        assert!(
+            text.contains("process-env mutation is confined"),
+            "{file} must carry the confinement note"
+        );
+        assert!(
+            text.contains("edition 2024"),
+            "{file} must carry the edition-2024 note"
+        );
     }
 }

@@ -2593,7 +2593,7 @@ impl<'a> Validated<'a> {
                 .saturating_add(key.len() as u64)
                 .saturating_add(value_len)
                 // R2-INF-DEC-03 rework 2 (F2): each entry also materialises
-                // one `ProvEntry` struct (64 bytes) on push, so a flood of
+                // one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, on push, so a flood of
                 // zero-text entries (`Int`/`Flag`/`Hash`) projects its
                 // structs too, not just its keys.
                 .saturating_add(size_of::<ProvEntry>() as u64);

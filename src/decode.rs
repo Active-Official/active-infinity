@@ -168,21 +168,21 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// empty extension payload, an empty field name, an empty enum member)
 /// still allocates a full
 /// struct on push, and charging only payload bytes let 50,000 zero-payload
-/// annotations (2,000,000 bytes of structs) pass a 1 MiB budget
+/// annotations (2,000,000 bytes of structs on 64-bit) pass a 1 MiB budget
 /// (R2-INF-DEC-03 rework 2, F1) -- and 65,536 zero-payload extensions
-/// (2,097,152 bytes of tuples) the same until CAND-R2-INF-DEC-03-R3-F1,
-/// and 262,144 four-field tables (33,554,432 bytes of field Vecs under a
+/// (2,097,152 bytes of tuples on 64-bit) the same until CAND-R2-INF-DEC-03-R3-F1,
+/// and 262,144 four-field tables (33,554,432 bytes of field Vecs on 64-bit under a
 /// 1,048,576-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F2,
 /// and 209,715 five-char bindings (11,744,040 bytes of tuples on 64-bit
 /// under a 1,048,575-byte name charge) the same until
 /// CAND-R2-INF-DEC-03-R3-F3,
 /// and one 65,536-empty-member enum named by one SchemaField (1,572,864
-/// bytes of member `String`s under a 0-byte member-text charge) the same
+/// bytes of member `String`s on 64-bit under a 0-byte member-text charge) the same
 /// until CAND-R2-INF-DEC-03-R3-F2-R1-F1, and one Array root holding
 /// 2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a
 /// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN,
 /// and one Interpolate node with 65,536 `Expr` parts (1,572,864 bytes of
-/// parts Vec under a 0-byte charge) the same until
+/// parts Vec on 64-bit under a 0-byte charge) the same until
 /// CAND-R2-INF-DEC-03-R3-F2-PARTS.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
@@ -221,7 +221,7 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     // Materialised bytes of each type entry's enum members, computed once
     // per type (not once per referencing node): only code 8 (`Enum`) clones
     // strings, and only its `AUX_TYPE_ENUM_ITEM` aux records do. Each member
-    // costs one `String` slot (24 bytes) plus its text, per referencing
+    // costs one `String` slot, charged at `size_of::<String>()`, plus its text, per referencing
     // `SchemaField` -- the slot is charged here so the per-type figure
     // matches what `decode_type` clones per node. The sum is saturated, not
     // budget-checked, here: it is only a per-type figure, and the budget
@@ -237,12 +237,12 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 let (tag, value) = validated.aux(offset)?;
                 if tag == crate::layout::AUX_TYPE_ENUM_ITEM {
                     // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL): every member
-                    // materialises one `String` (24 bytes measured) per
+                    // materialises one `String`, charged at `size_of::<String>()`, per
                     // referencing `SchemaField`, even when it is empty, so the
                     // slot cost is charged per member on top of the member
                     // text. Charging only the text let one 65,536-empty-member
                     // enum pass a 1 MiB budget while materialising 1,572,864
-                    // bytes of member Strings per referencing field.
+                    // bytes of member Strings on 64-bit per referencing field.
                     cost = cost.saturating_add(
                         size_of::<String>() as u64 + validated.string(value)?.len() as u64,
                     );
@@ -284,12 +284,12 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 for offset in start..end {
                     let (name, _node) = validated.field(offset)?;
                     // CAND-R2-INF-DEC-03-R3-F2 (HIGH): every field materialises
-                    // one `(String, NodeId)` tuple (32 bytes measured) even when
+                    // one `(String, NodeId)` tuple, charged at `size_of::<(String, NodeId)>()`, even when
                     // its name is empty, so the tuple cost is charged per field
                     // on top of the name length. Charging only the name lengths
                     // let 262,144 four-field tables (1,048,576 bytes of names,
                     // exactly the 1 MiB budget) pass while materialising
-                    // 33,554,432 bytes of field Vecs.
+                    // 33,554,432 bytes of field Vecs on 64-bit.
                     charge(&mut total, size_of::<(String, NodeId)>() as u64)?;
                     charge(&mut total, validated.string(name)?.len() as u64)?;
                 }
@@ -305,17 +305,17 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 for offset in start..end {
                     let (tag, value) = validated.part(offset)?;
                     // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH): every part
-                    // materialises one `InterpPart` (24 bytes measured) in
+                    // materialises one `InterpPart`, charged at `size_of::<InterpPart>()`, in
                     // the parts Vec even when the part itself costs 0 (an
                     // `Expr` part charges nothing else; an empty `Literal`
                     // part charges no payload), so the slot cost is charged
                     // per part on top of the literal text. Charging only the
                     // text let one Interpolate node with 65,536 `Expr` parts
                     // pass a 1 MiB budget while materialising 1,572,864
-                    // bytes of parts Vec. The slot charge is NOT a double
+                    // bytes of parts Vec on 64-bit. The slot charge is NOT a double
                     // count for `Literal` parts: the text charge covers the
                     // String's heap payload (its length) while the slot
-                    // charge covers the 24-byte `InterpPart` enum itself in
+                    // charge covers the `InterpPart` enum itself in
                     // the Vec -- disjoint memory, the same split the field
                     // arm makes between the `(String, NodeId)` tuple and the
                     // name length. `capacity_hint` is exact (the min of the
@@ -381,11 +381,11 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (_node, kind, a, _b) = validated.annotation(index)?;
         // R2-INF-DEC-03 rework 2 (F1, HIGH): every annotation materialises
-        // one `Annotation` struct (40 bytes measured) even when its kind
+        // one `Annotation` struct, charged at `size_of::<Annotation>()`, even when its kind
         // carries no string (`AiImmutable`), so the struct cost is charged
         // per annotation on top of the payload string. Charging only the
         // string let 50,000 zero-payload annotations (2,000,000 bytes of
-        // structs) pass a 1 MiB budget.
+        // structs on 64-bit) pass a 1 MiB budget.
         charge(&mut total, size_of::<Annotation>() as u64)?;
         if kind == ANN_KIND_INTENT || kind == ANN_KIND_CONSTRAINT {
             charge(&mut total, validated.string(a)?.len() as u64)?;
@@ -413,11 +413,11 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     }
     charge(&mut total, validated.provenance_string_bytes()?)?;
     // R2-INF-DEC-03 rework 2 (F1, HIGH, provenance analogue): every entry
-    // materialises one `ProvEntry` struct (64 bytes measured) even when its
+    // materialises one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, even when its
     // value carries no string (`Int`/`Flag`/`Hash`), so the struct cost is
     // charged per entry on top of the key and `Text` lengths. Charging only
     // the strings let 65,536 zero-text `Flag` entries (4,194,304 bytes of
-    // structs, 393,216 bytes of keys) pass a 1 MiB budget.
+    // structs on 64-bit, 393,216 bytes of keys) pass a 1 MiB budget.
     charge(
         &mut total,
         (validated.provenance_entry_count()?)
@@ -430,10 +430,10 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     for index in 0..validated.span(crate::layout::Section::Extensions).count {
         let (_tag, _offset, len) = validated.extension_entry(index)?;
         // CAND-R2-INF-DEC-03-R3-F1 (HIGH): every extension materialises
-        // one `(u64, Vec<u8>)` tuple (32 bytes measured) even when its
+        // one `(u64, Vec<u8>)` tuple, charged at `size_of::<(u64, Vec<u8>)>()`, even when its
         // payload is empty, so the tuple cost is charged per extension on
         // top of the payload bytes. Charging only the lengths let 65,536
-        // zero-payload extensions (2,097,152 bytes of tuples) pass a
+        // zero-payload extensions (2,097,152 bytes of tuples on 64-bit) pass a
         // 1 MiB budget.
         charge(&mut total, size_of::<(u64, Vec<u8>)>() as u64)?;
         charge(&mut total, len as u64)?;

@@ -2141,3 +2141,208 @@ fn metadata_accessors_document_the_binding_charge() {
         "check_decoded_budget must state the binding charge reaches the accessors"
     );
 }
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1: the remaining architecture-specific
+/// charge figures in prose must be stated without 64-bit byte counts
+/// (follow-up to the L3 fix, same defect class, different charges). The L3
+/// fix made the binding-tuple charge architecture-neutral; the same 64-bit
+/// figures stated unconditionally remained for the other charges. Every
+/// figure below was verified live before rewording, by measuring
+/// `size_of` on the 64-bit host and by executing the same probe under
+/// wasmtime on wasm32-wasip1 (sizes-host.log, sizes-wasm-run.log):
+/// `String` 24 -> 12, `Annotation` 40 -> 20, `ProvEntry` 64 -> 56,
+/// `InterpPart` 24 -> 12, `(String, NodeId)` 32 -> 16,
+/// `(u64, Vec<u8>)` 32 -> 24, `(&str, NodeId)` 24 -> 12 (L3), and the
+/// worked-example totals move with them (50,000 annotations 2,000,000 ->
+/// 1,000,000; 65,536 `ProvEntry` structs 4,194,304 -> 3,670,016; 65,536
+/// extension tuples 2,097,152 -> 1,572,864; 1,048,576 field tuples
+/// 33,554,432 -> 16,777,216; 65,536 member `String`s and 65,536 parts
+/// 1,572,864 -> 786,432 each). Charge statements therefore state
+/// `size_of` with no literal, and worked-example figures carry their
+/// "on 64-bit" qualifier, exactly as the L3 fix does.
+///
+/// Three figures were verified target-INDEPENDENT and are deliberately
+/// NOT reworded, pinned here so a later pass does not "fix" them:
+/// `NodeId` is `u32` (ir.rs), measured 4 bytes on both targets, so the
+/// "(4 bytes measured)" charge and the 8,388,608-byte elements-Vec total
+/// (2,097,152 x 4) are true on every target; and the CSR term (24 bytes
+/// per node + 12 per annotation) is `u32` arithmetic -- the CSR arrays
+/// are `Vec<u32>` (`annotation_expr_csr`, validate.rs), the three Kahn
+/// passes build only `Vec<u32>` / `VecDeque<u32>` arrays, and the code
+/// computes `nodes * 24 + annotations * 12` literally, so the term is
+/// true on every target and its existing pin is untouched. The
+/// `validate_working_bytes` formula terms (`bindings * 24`,
+/// `(prov_bytes / 16) * 64`) likewise describe the code's literal
+/// arithmetic, which is the code on every target; on 32-bit those
+/// literals over-count the true allocation (12 per binding, 56 per
+/// `ProvEntry`) in the fail-closed direction, which is a code observation
+/// for the coordinator, not a prose fix, so the formula is left alone.
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes. The pins cover the
+/// five prose files only; the `decode_budget_tests.rs` boundary-test
+/// comments state the same 64-bit figures as host arithmetic for tests
+/// that derive their boundaries from `size_of`, as the L3 item left
+/// them, and are out of scope here.
+#[test]
+fn remaining_charge_figures_are_architecture_neutral() {
+    // The decode.rs charge comments state the charge as `size_of`
+    // expressions. The binding comment uses `//`, not `///`, so strip
+    // both markers: otherwise the `//` token sits inside a pinned
+    // sentence (L3 transform lesson).
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("costs one `String` slot, charged at `size_of::<String>()`, plus its text, per referencing `SchemaField`"),
+        "decode.rs String-slot comment must state the slot charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("materialises one `String`, charged at `size_of::<String>()`, per referencing `SchemaField`, even when it is empty"),
+        "decode.rs enum-member comment must state the String charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `(String, NodeId)` tuple, charged at `size_of::<(String, NodeId)>()`, even when its name is empty"),
+        "decode.rs field comment must state the field-tuple charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("materialises one `InterpPart`, charged at `size_of::<InterpPart>()`, in the parts Vec even when the part itself costs 0"),
+        "decode.rs Interpolate comment must state the part charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("the slot charge covers the `InterpPart` enum itself in the Vec"),
+        "decode.rs Interpolate comment must not restate the InterpPart size as a 24-byte literal"
+    );
+    assert!(
+        flat.contains("one `Annotation` struct, charged at `size_of::<Annotation>()`, even when its kind carries no string"),
+        "decode.rs annotation comment must state the struct charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, even when its value carries no string"),
+        "decode.rs provenance comment must state the struct charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `(u64, Vec<u8>)` tuple, charged at `size_of::<(u64, Vec<u8>)>()`, even when its payload is empty"),
+        "decode.rs extension comment must state the tuple charge as a size_of expression"
+    );
+    // The validate.rs provenance comment states the same ProvEntry charge
+    // as `size_of`: the code there charges `size_of::<ProvEntry>()`.
+    let validate =
+        fs::read_to_string(repo_path("src/validate.rs")).expect("src/validate.rs exists");
+    let vflat = validate
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        vflat.contains("one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, on push"),
+        "validate.rs provenance comment must state the ProvEntry charge as a size_of expression"
+    );
+    // Worked-example figures: every occurrence in decode.rs (the doc and
+    // the per-charge comment that restates it) must carry the "on 64-bit"
+    // qualifier. Count equality pins that no unqualified occurrence
+    // survives anywhere in the file.
+    for (bare, qualified) in [
+        (
+            "2,000,000 bytes of structs",
+            "2,000,000 bytes of structs on 64-bit",
+        ),
+        (
+            "2,097,152 bytes of tuples",
+            "2,097,152 bytes of tuples on 64-bit",
+        ),
+        (
+            "33,554,432 bytes of field Vecs",
+            "33,554,432 bytes of field Vecs on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of member `String`s",
+            "1,572,864 bytes of member `String`s on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of member Strings",
+            "1,572,864 bytes of member Strings on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of parts Vec",
+            "1,572,864 bytes of parts Vec on 64-bit",
+        ),
+        (
+            "4,194,304 bytes of structs",
+            "4,194,304 bytes of structs on 64-bit",
+        ),
+    ] {
+        assert_eq!(
+            flat.matches(bare).count(),
+            flat.matches(qualified).count(),
+            "every '{bare}' in decode.rs must carry its on-64-bit qualifier"
+        );
+        assert!(
+            flat.matches(qualified).count() >= 1,
+            "decode.rs must state the qualified figure '{qualified}' at least once"
+        );
+    }
+    // Deliberately unqualified: the elements-Vec total is
+    // target-independent (`NodeId` is `u32`, 4 bytes on both targets, so
+    // 2,097,152 x 4 = 8,388,608 everywhere), and the `NodeId` charge
+    // itself is 4 bytes on every target.
+    assert!(
+        flat.contains("2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a 0-byte charge)"),
+        "decode.rs Array worked example keeps its target-independent elements-Vec total unqualified"
+    );
+    assert!(
+        flat.contains("materialising 8,388,608 bytes of elements Vec"),
+        "decode.rs Array comment keeps its target-independent elements-Vec total unqualified"
+    );
+    assert!(
+        flat.contains("one `NodeId` (4 bytes measured) in the elements Vec"),
+        "decode.rs Array comment keeps its target-independent NodeId size"
+    );
+    // Deliberately unchanged: the CSR term is `u32` arithmetic, true on
+    // every target, in both its prose sites.
+    for relative in ["src/layout.rs", "docs/spec/layout.md"] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let f = text
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            f.contains("annotation-expression CSR arrays (24 bytes per node + 12 per annotation)"),
+            "{relative} must keep the target-independent CSR term as stated"
+        );
+    }
+    // Negative pins: the stale 64-bit literals must occur nowhere in the
+    // five prose sites.
+    for relative in [
+        "docs/spec/layout.md",
+        "src/layout.rs",
+        "src/ir.rs",
+        "src/decode.rs",
+        "src/validate.rs",
+    ] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        for stale in [
+            "`Annotation` struct (40 bytes measured)",
+            "`ProvEntry` struct (64 bytes measured)",
+            "`ProvEntry` struct (64 bytes)",
+            "`String` slot (24 bytes)",
+            "`String` (24 bytes measured)",
+            "`InterpPart` (24 bytes measured)",
+            "the 24-byte `InterpPart` enum",
+            "`(String, NodeId)` tuple (32 bytes measured)",
+            "`(u64, Vec<u8>)` tuple (32 bytes measured)",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "{relative} must not state the stale 64-bit '{stale}'"
+            );
+        }
+    }
+}

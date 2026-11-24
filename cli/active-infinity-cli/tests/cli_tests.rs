@@ -1726,7 +1726,7 @@ fn a_conformance_case_cannot_escape_the_manifest_directory() {
 
 #[test]
 fn the_man_page_matches_the_command_surface() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let man = fs::read_to_string(root.join("docs/man/active-infinity-cli.1")).expect("man page");
     for command in [
         "encode",

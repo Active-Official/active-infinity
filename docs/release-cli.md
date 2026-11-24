@@ -52,6 +52,6 @@ yank the bad one.
 
 ## Manual and install docs
 
-- `docs/man/active-infinity-cli.1` (also linked from the top-level README).
+- `cli/active-infinity-cli/docs/man/active-infinity-cli.1` (also linked from the top-level README).
 - `cli/active-infinity-cli/README.md` carries the full command reference and
   examples; `--help` prints the same set.

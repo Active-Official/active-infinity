@@ -3906,3 +3906,182 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
         "layout spec section 11 must not cite promotion as section 2 step 2 (CAND-R2-INF-ENC-02-R3-DOC2)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
+/// caller-limits parentheticals in docs/spec/layout.md section 6 -- the
+/// node ceiling is the default `Limits::max_nodes` on the default path and
+/// `encode_with_limits` enforces the caller's `Limits::max_nodes` instead
+/// -- occur at :771-776 and :827-832. The existing section-6 test pins
+/// only "the default `Limits::max_nodes`", a substring that survives
+/// deleting the parenthetical, so the parenthetical itself was unpinned.
+/// Flattened assertions on the section-6 slice only (heading
+/// "## 6. Canonical form" to the next "## 7."), so the pin fails if the
+/// sentence leaves section 6 even if the words survive elsewhere in the
+/// spec; the count must be exactly 2, so deleting either occurrence
+/// fails the gate. (The companion total-bytes parenthetical is row 1330's
+/// territory and is not pinned here.)
+#[test]
+fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 6. Canonical form")
+        .expect("layout spec has a section 6");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 7.")
+        .expect("a section 7 bounds section 6");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "the node ceiling is the default `Limits::max_nodes` on the default path (`encode_with_limits` enforces the caller's `Limits::max_nodes` instead)"
+        )
+        .count(),
+        2,
+        "layout spec section 6 must state the caller-limits node-ceiling parenthetical exactly twice, once per occurrence (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
+/// node-ceiling sentence in docs/spec/layout.md section 11 (:1121-1127)
+/// attributes the refusal to `check_prepared_limits` on the prepared
+/// counts with kind "nodes". Row 1308's pin
+/// (`layout_spec_states_the_promotion_ordering_node_ceiling_refusal`)
+/// covers the ordering qualification, the depth-sweep-first clause, the
+/// foreign-image validator clause and the section-6-step-2 citation, but
+/// not this attribution clause -- a reword that dropped the mechanism
+/// would stay green there. Flattened assertions on the section-11 slice
+/// only (heading "## 11. Limits" to the next "\n## 12."), so the pin
+/// fails if the clause leaves section 11 even if the words survive
+/// elsewhere in the spec.
+#[test]
+fn layout_spec_states_the_node_ceiling_check_prepared_limits_clause() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 11. Limits")
+        .expect("layout spec has a section 11");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 12.")
+        .expect("a section 12 bounds section 11");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "refused at encode with `infinity/limit` (kind \"nodes\"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02)"
+        )
+        .count(),
+        1,
+        "layout spec section 11 must attribute the node-ceiling refusal to check_prepared_limits on the prepared counts with kind nodes exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (b)): the four
+/// locations that state the decoded-budget mirror is closed must keep
+/// the row-1307 attribution -- the mirror was closed by
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307), which added the Array,
+/// Interpolate, and SchemaField type-enum slot arms. Row 1307's own pin
+/// (`prepared_decoded_budget_mirror_is_closed`) covers the three arms,
+/// the unconditional term-for-term claim, and the absence of the
+/// three-class exception language, but not the attribution itself: a
+/// reword could drop "row 1307" from a location and the mirror would
+/// still read closed while its provenance was gone. Each location's
+/// exact flattened wording is pinned once (rustdoc `///` markers
+/// stripped first), so a dropped or reworded attribution fails the gate.
+#[test]
+fn mirror_closure_attribution_is_pinned_in_all_four_locations() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let flat = canonical
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat.matches(
+            "The mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307), which added the Array, Interpolate, and SchemaField type-enum slot arms"
+        )
+        .count(),
+        1,
+        "canonical.rs Doc B must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat.matches(
+            "(CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)"
+        )
+        .count(),
+        1,
+        "canonical.rs check_prepared_decoded_budget doc must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let eflat = encode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        eflat
+            .matches(
+                "the mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, which added the Array, Interpolate, and SchemaField type-enum slot arms"
+            )
+            .count(),
+        1,
+        "src/encode.rs must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    let cflat = changelog.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        cflat
+            .matches(
+                "the decoded-budget mirror is closed (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307), so `check_prepared_decoded_budget` charges the Array-children `NodeId`, Interpolate-part `InterpPart`, and SchemaField type-enum member `String` slots exactly as `decode` does"
+            )
+            .count(),
+        1,
+        "CHANGELOG.md must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (b)/(c)): two
+/// `src/canonical.rs` sentences the row-1296 round-3 review found
+/// unpinned. (b) Doc B's exact-numbers sentence -- "the numbers checked
+/// are exactly the numbers that will be emitted and that the decoder
+/// will count" -- was FALSE before row 1307 (the decoder counted three
+/// slot classes the encoder did not check) and is TRUE now that the arms
+/// exist; row 1307's pin covers the term-for-term phrase but not this
+/// sentence. The constraint-enum-item `String` slot stays uncharged on
+/// BOTH sides (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), so it does not
+/// break the equality. (c) The `prepare_with_limits` rustdoc sentence --
+/// "a strict-profile encoding is refused here instead of producing an
+/// image the strict decoder refuses" -- was FALSE before row 1307 (the
+/// round-3 F1 probe encoded Ok under strict) and is TRUE now; its
+/// executable pin is the strict canary
+/// `r2_inf_enc02_mirror1307_strict_canary_encode_refuses`
+/// (tests/decode_budget_tests.rs, landed by row 1307), and this test is
+/// the prose pin. Both sentences are pinned flattened (rustdoc `///`
+/// markers stripped first), exactly once each.
+#[test]
+fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let flat = canonical
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat.matches(
+            "the numbers checked are exactly the numbers that will be emitted and that the decoder will count"
+        )
+        .count(),
+        1,
+        "canonical.rs Doc B must state the exact-numbers sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat.matches(
+            "a strict-profile encoding is refused here instead of producing an image the strict decoder refuses"
+        )
+        .count(),
+        1,
+        "canonical.rs prepare_with_limits doc must state the strict-refusal sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+}

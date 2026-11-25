@@ -4019,6 +4019,16 @@ fn assert_encode_side_refusal_pin(flat: &str) {
 /// adjacency; step zero proved the old fragment blind, and the same
 /// mutation fails against the new pin. This extends the assertion the
 /// row-1326 note above calls untouched (it was untouched by 1326).
+/// Row 1334 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2, LOW):
+/// the flattened pin above cannot see a blank line between the carve-out
+/// sentence and the encode-claim sentence: split_whitespace().join(" ")
+/// collapses it to one space, so the carve-out sentence could move into a
+/// different paragraph and the pin would stay green, leaving "the charged
+/// slots" without its local referent. The raw-section pin below asserts
+/// the "(open)." end is immediately followed by the encode-claim start on
+/// the same line, with no blank line between them; step zero (blank-line
+/// insertion) proved the flattened pin blind, and the same mutation fails
+/// against the new pin.
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4074,6 +4084,17 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
             "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
         ),
         "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at 'One slot is not yet charged:' so a negation flip fails the pin (row 1333)"
+    );
+    // Row 1334 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2, LOW):
+    // the flattened pin above cannot see a blank line between the two
+    // sentences, so assert on the unflattened section slice that the
+    // "(open)." end is immediately followed by the encode-claim start
+    // on the same line, with no blank line between them.
+    assert!(
+        section.contains(
+            "open). `encode_with_limits`/`encode` refuse"
+        ),
+        "layout spec section 11 must keep the carve-out sentence in the same paragraph as the encode-claim sentence, with no blank line between them, so \"the charged slots\" keeps its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2); a blank line between the sentences fails this pin (row 1334)"
     );
 }
 

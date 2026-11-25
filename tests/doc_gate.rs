@@ -3201,23 +3201,7 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // widen the slice and keep the pin green. Anchor the slice on the
     // field declaration instead: walk back its contiguous `///` doc lines.
     let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
-    let field_at = layout
-        .find("pub max_decoded_bytes: u64")
-        .expect("max_decoded_bytes field exists");
-    let field_line_start = layout[..field_at].rfind('\n').map_or(0, |i| i + 1);
-    let mut doc_start = field_line_start;
-    while doc_start > 0 {
-        let prev_line_start = layout[..doc_start - 1].rfind('\n').map_or(0, |i| i + 1);
-        if layout[prev_line_start..doc_start]
-            .trim_start()
-            .starts_with("///")
-        {
-            doc_start = prev_line_start;
-        } else {
-            break;
-        }
-    }
-    let field_doc = &layout[doc_start..field_line_start];
+    let field_doc = max_decoded_bytes_field_doc(&layout);
     let flat = field_doc
         .replace("///", " ")
         .split_whitespace()
@@ -3241,14 +3225,15 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // doc now qualifies it with the uncharged slot, mirroring spec
     // section 11 (docs/spec/layout.md:1082); the negative pin fails if
     // the sentence reverts to the unqualified wording.
-    assert!(
-        flat.contains("decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by this ceiling plus the node arena"),
-        "Limits::max_decoded_bytes field doc must qualify the decoded-output bound with the uncharged constraint-enum-item slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342 mirrors docs/spec/layout.md:1082)"
-    );
-    assert!(
-        !flat.contains("decoded output is bounded by this ceiling"),
-        "Limits::max_decoded_bytes field doc must not revert to the unqualified decoded-output bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342)"
-    );
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1
+    // (row 1441): the row-1342 qualification said 'noted below', but the
+    // carve-out sits ABOVE the sentence (:486-488), so the direction
+    // dangled -- and the pin locked the wrong direction in. The sentence
+    // now names the slot locally, with no direction adverb, and the pin
+    // below (assert_max_decoded_bytes_field_doc_pin) re-pins the
+    // direction-free phrase, the carve-out sentence itself, and the
+    // absence of any dangling direction.
+    assert_max_decoded_bytes_field_doc_pin(&flat);
     // The `check_decoded_budget` doc: the qualified claim, the residual,
     // and the negative pin on the stale unqualified claim.
     let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
@@ -4055,6 +4040,69 @@ fn assert_encode_side_refusal_pin(flat: &str) {
     );
 }
 
+/// The direction-free bound fragment in the `Limits::max_decoded_bytes`
+/// field doc (row 1441): the decoded-output bound qualified with the
+/// uncharged constraint-enum-item `String` slot, named locally with no
+/// direction adverb -- true whether the carve-out sits above the sentence
+/// (field doc) or below it (spec section 11).
+const MAX_DECODED_BYTES_BOUND_FRAGMENT: &str = "decoded output, apart from the uncharged constraint-enum-item `String` slot (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), is bounded by this ceiling plus the node arena";
+
+/// The carve-out sentence in the `Limits::max_decoded_bytes` field doc
+/// (row 1441): the uncharged slot named in place. Hoisted to a const so
+/// the field-doc pin and the row-1441 meta-test share one fragment.
+const MAX_DECODED_BYTES_CARVE_OUT_SENTENCE: &str = "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).";
+
+/// Slice the `Limits::max_decoded_bytes` field doc out of `src/layout.rs`:
+/// the field declaration, walked back over its contiguous `///` doc lines.
+/// (Row 1339: anchoring on the field declaration, not a whole-file `.find`
+/// of the doc's opening phrase, so a duplicate phrase above the field
+/// cannot widen the slice.)
+fn max_decoded_bytes_field_doc(layout: &str) -> &str {
+    let field_at = layout
+        .find("pub max_decoded_bytes: u64")
+        .expect("max_decoded_bytes field exists");
+    let field_line_start = layout[..field_at].rfind('\n').map_or(0, |i| i + 1);
+    let mut doc_start = field_line_start;
+    while doc_start > 0 {
+        let prev_line_start = layout[..doc_start - 1].rfind('\n').map_or(0, |i| i + 1);
+        if layout[prev_line_start..doc_start]
+            .trim_start()
+            .starts_with("///")
+        {
+            doc_start = prev_line_start;
+        } else {
+            break;
+        }
+    }
+    &layout[doc_start..field_line_start]
+}
+
+/// Pin the `Limits::max_decoded_bytes` field-doc bound (rows 1342/1441):
+/// the positive pin on the direction-free qualified fragment, the
+/// negative pin on the unqualified wording (row 1342), the negative pin
+/// on any dangling direction adverb, and the carve-out sentence itself --
+/// the row-1441 gap was that deleting the carve-out left all three
+/// row-1342 pins green. Hoisted to a helper so the row-1441 meta-test can
+/// replay the detachment against the same pin the gate uses.
+fn assert_max_decoded_bytes_field_doc_pin(flat: &str) {
+    assert!(
+        flat.contains(MAX_DECODED_BYTES_BOUND_FRAGMENT),
+        "Limits::max_decoded_bytes field doc must qualify the decoded-output bound with the uncharged constraint-enum-item `String` slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
+    );
+    assert!(
+        !flat.contains("decoded output is bounded by this ceiling"),
+        "Limits::max_decoded_bytes field doc must not revert to the unqualified decoded-output bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342)"
+    );
+    assert!(
+        !flat.contains("noted below"),
+        "Limits::max_decoded_bytes field doc must not point at the carve-out with a dangling direction: the carve-out sits above the bound sentence, so 'noted below' has no referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
+    );
+    assert!(
+        flat.contains(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE),
+        "Limits::max_decoded_bytes field doc must name the uncharged constraint-enum-item slot in the carve-out sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
+    );
+}
+
 /// The carve-out/encode-claim adjacency fragment in layout.md section 11
 /// (rows 1335/1414): the carve-out sentence immediately followed by the
 /// encode-claim start, flattened (whitespace-joined, so the pin is on the
@@ -4262,6 +4310,53 @@ fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
     );
     // The gate's pin must fail: the whole-sentence fragment is absent.
     assert_encode_side_refusal_pin(&mutated);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1 (LOW,
+/// row 1441): meta-test for the field-doc-scoped carve-out pin. Row 1441
+/// records that deleting the carve-out from the field doc left all three
+/// row-1342 pins green with `noted below` dangling: the positive pin only
+/// checked the bound sentence, the negative pin only the unqualified
+/// wording, and neither checked the carve-out sentence itself. This test
+/// replays that mutation in memory: the carve-out sentence is removed
+/// from the field-doc slice -- as if parked elsewhere in the file, which
+/// is outside the slice, so the words surviving elsewhere cannot keep
+/// the pin green -- the old pins stay green, and the gate's pin must fail.
+#[test]
+#[should_panic(expected = "must name the uncharged constraint-enum-item slot")]
+fn max_decoded_bytes_field_doc_pin_rejects_detached_carve_out() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let field_doc = max_decoded_bytes_field_doc(&layout);
+    let flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mutated_flat = flat.replacen(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE, "", 1);
+    assert_ne!(
+        mutated_flat, flat,
+        "the mutation must remove the carve-out sentence from the field-doc slice"
+    );
+    // The words survive elsewhere in the file: the detached sentence parked
+    // outside the field doc keeps the whole-file wording intact.
+    let parked_elsewhere = format!("{mutated_flat} {MAX_DECODED_BYTES_CARVE_OUT_SENTENCE}");
+    assert!(
+        parked_elsewhere.contains(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE),
+        "the detached carve-out sentence survives elsewhere in the file"
+    );
+    // The old row-1342 pins stay green on this mutation: the bound sentence
+    // is untouched and the unqualified wording is still absent -- which is
+    // exactly the defect the row records.
+    assert!(
+        mutated_flat.contains(MAX_DECODED_BYTES_BOUND_FRAGMENT),
+        "the mutated slice must still contain the bound fragment (old pin stays green)"
+    );
+    assert!(
+        !mutated_flat.contains("decoded output is bounded by this ceiling"),
+        "the mutated slice must still lack the unqualified wording (old pin stays green)"
+    );
+    // The gate's pin must fail: the carve-out sentence is gone from the field doc.
+    assert_max_decoded_bytes_field_doc_pin(&mutated_flat);
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1 (LOW, row 1325):

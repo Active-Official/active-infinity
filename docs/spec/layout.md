@@ -1093,9 +1093,13 @@ allocates a full struct or tuple on push. One slot is not yet charged: the
 open). `encode_with_limits`/`encode` refuse what the same-profile decoder
 refuses on `max_decoded_bytes`: the encode side charges the same decoded
 budget over the charged slots (`check_prepared_decoded_budget`,
-CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns decodes
-under `decode_with` with the same `limits`. `validate()` (no materialisation)
-and the zero-copy `view` path are unaffected. `Limits` additionally bounds
+CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under
+the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`)
+decodes under `decode_with` with the same `limits`.
+`validate_with(verify_canonical:false)` (no materialisation) and the
+zero-copy view accessors are unaffected; default `validate()` and
+`InfinityView::new` run the canonical proof, whose decode leg is bounded
+by `max_decoded_bytes`. `Limits` additionally bounds
 the validator's own
 transient working set: `max_working_bytes` (default 512 MiB) caps the bytes
 structural validation may allocate — the aux-used bitmap, the type-table

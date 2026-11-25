@@ -3172,6 +3172,19 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
             "layout spec section 11 must state {phrase}"
         );
     }
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3-R1-F1 (row 1341,
+    // round 2 rework of review round 1 finding 1, MEDIUM): the "unaffected"
+    // sentence claimed default `validate()` and the `view` path are
+    // unaffected by `max_decoded_bytes`, but default `validate()` runs the
+    // canonical proof, whose decode leg is bounded by `max_decoded_bytes`
+    // (validate.rs:164-171, decode.rs:93-94; bomb test
+    // decode_budget_tests.rs:118). The qualified wording below is pinned
+    // in spec section 11 (the field-doc slice pins the same words below);
+    // the pin is on the words, not the line breaks.
+    assert!(
+        flat.contains("`validate_with(verify_canonical:false)` (no materialisation) and the zero-copy view accessors are unaffected; default `validate()` and `InfinityView::new` run the canonical proof, whose decode leg is bounded by `max_decoded_bytes`."),
+        "layout spec section 11 must qualify the validate/view unaffected claim: validate_with(verify_canonical:false) and the zero-copy view accessors are unaffected, while default validate() and InfinityView::new run the canonical proof (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3-R1-F1; row 1341 round 2)"
+    );
     // The `Limits::max_decoded_bytes` field doc and the
     // `decoded_payload_bytes` divergence doc (rustdoc: strip the markers,
     // then flatten so the pin is on the words, not the line breaks).
@@ -3234,6 +3247,14 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // direction-free phrase, the carve-out sentence itself, and the
     // absence of any dangling direction.
     assert_max_decoded_bytes_field_doc_pin(&flat);
+    assert!(
+        flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
+        "Limits::max_decoded_bytes field doc must scope the encode-side round-trip to the default EncodeOpts (mark_canonical: true and write_hash: true) (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3; row 1341)"
+    );
+    assert!(
+        flat.contains("`validate_with(verify_canonical:false)` (no materialisation) and the zero-copy view accessors are unaffected; default `validate()` and `InfinityView::new` run the canonical proof, whose decode leg is bounded by `max_decoded_bytes`."),
+        "Limits::max_decoded_bytes field doc must qualify the validate/view unaffected claim: validate_with(verify_canonical:false) and the zero-copy view accessors are unaffected, while default validate() and InfinityView::new run the canonical proof (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3-R1-F1; row 1341 round 2)"
+    );
     // The `check_decoded_budget` doc: the qualified claim, the residual,
     // and the negative pin on the stale unqualified claim.
     let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
@@ -4022,7 +4043,7 @@ fn section_11(spec: &str) -> &str {
 /// -- used to keep the gate green, because the refusal fragment and the scope
 /// clause were pinned by two independent `contains` checks (row 1326,
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2).
-const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns decodes under `decode_with` with the same `limits`.";
+const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
 
 /// Pin the whole encode-side refusal sentence as one flattened fragment, and
 /// exactly once. Shared by the gate test below and the detachment meta-test,

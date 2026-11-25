@@ -430,7 +430,11 @@ fn check_total_bytes(total: u64, limits: Limits) -> Result<()> {
 /// (`src/canonical.rs`); only the counts that need the built tables
 /// are checked here: children, fields, parts, aux (node-table aux plus
 /// every type's aux -- the same sum `exact_image_size` charges) and the
-/// derived edges. The working-bytes bound closes the list: it is a pure
+/// derived edges -- plus the prepared annotation count, re-checked
+/// under the emission limits (CAND-R2-INF-ENC-02-R3-DEF1), so a
+/// `Prepared` emitted under tighter limits than it was prepared under
+/// is refused instead of emitted. The working-bytes bound closes the
+/// list: it is a pure
 /// function of the header counts (`layout::working_bytes_bound`, shared
 /// with `validate_working_bytes`), so a module that passes it here
 /// passes the validator's admission check too.
@@ -464,6 +468,19 @@ fn check_emitted_limits(
     )?;
     refuse_if_over(tables.parts.len() as u64, limits.max_parts as u64, "parts")?;
     refuse_if_over(edges.len() as u64, limits.max_edges as u64, "edges")?;
+    // CAND-R2-INF-ENC-02-R3-DEF1: the prepared annotation count is
+    // re-checked here under the EMISSION limits, in decoder
+    // `validate_counts` section order (after edges, before aux), so a
+    // `Prepared` emitted under tighter limits than it was prepared
+    // under is refused with infinity/limit (kind "annotations")
+    // instead of emitted. The public path prepares and emits under
+    // the same limits, so this never fires there; only a future
+    // crate-internal caller that mixes profiles can trip it.
+    refuse_if_over(
+        prepared.annotations.len() as u64,
+        limits.max_annotations as u64,
+        "annotations",
+    )?;
     let aux = tables.aux.len() as u64
         + prepared
             .types
@@ -1460,7 +1477,10 @@ fn encode_extensions(
 mod tests {
     use super::*;
     use crate::canonical::BlobPayload;
-    use crate::ir::{ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec};
+    use crate::ir::{
+        Annotation, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes,
+        TypeSpec,
+    };
     use crate::unit::UnitTag;
 
     /// Estimated size of `module` through the same path `encode` takes:
@@ -2000,6 +2020,85 @@ mod tests {
             other => panic!(
                 "an image past the total-bytes ceiling must refuse with infinity/limit; got {other:?}"
             ),
+        }
+    }
+
+    #[test]
+    fn encode_prepared_refuses_annotations_past_the_emission_ceiling() {
+        // CAND-R2-INF-ENC-02-R3-DEF1: pins the
+        // encode_prepared_into -> check_emitted_limits annotation
+        // re-check. A Prepared prepared under the default limits
+        // (max_annotations 1 << 22) and emitted under a tighter
+        // profile (max_annotations 2) must be refused with
+        // infinity/limit (kind "annotations") before any bytes are
+        // written -- without the re-check the row-1298 claim ("a
+        // module past the caller's max_annotations ceiling is refused
+        // at encode") holds only under same-limits call discipline.
+        // The fabrication pins the wiring, not the ceiling: the
+        // annotation count is all the re-check reads, so three
+        // AiImmutable annotations (no string-index entry needed,
+        // unlike Intent/Constraint) suffice.
+        let prepared = over_annotations_prepared(3);
+        let tight = Limits {
+            max_annotations: 2,
+            ..Limits::default()
+        };
+        let mut image = Vec::new();
+        let error = encode_prepared_into(&prepared, EncodeOpts::default(), tight, &mut image)
+            .expect_err("three annotations past a max_annotations of 2 must be refused");
+        assert!(
+            image.is_empty(),
+            "a refused encode must leave no partial image behind"
+        );
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
+        match error {
+            Error::Limit { kind, limit: got } => {
+                assert_eq!(kind, "annotations");
+                assert_eq!(got, 2);
+            }
+            other => panic!(
+                "three annotations past the ceiling must refuse with infinity/limit; got {other:?}"
+            ),
+        }
+        // Positive control -- the same Prepared emits fine under the
+        // default limits (the re-check must not break the normal
+        // path), and a Prepared under the tighter ceiling emits under
+        // the tighter limits too (the re-check must not refuse too
+        // eagerly: control (b) of the row brief).
+        let mut image = Vec::new();
+        encode_prepared_into(
+            &prepared,
+            EncodeOpts::default(),
+            Limits::default(),
+            &mut image,
+        )
+        .expect("three annotations under the default ceiling must emit");
+        assert!(!image.is_empty(), "a successful encode must write an image");
+        let mut image = Vec::new();
+        encode_prepared_into(
+            &over_annotations_prepared(1),
+            EncodeOpts::default(),
+            tight,
+            &mut image,
+        )
+        .expect("one annotation under a max_annotations of 2 must emit");
+        assert!(!image.is_empty(), "a successful encode must write an image");
+    }
+
+    /// A `Prepared` whose only content is `count` annotations, with no
+    /// other sections. `AiImmutable` needs no string-index entry (unlike
+    /// `Intent`/`Constraint`, which the encoder resolves through
+    /// `prepared.string_index`), so the fabrication stays encodable
+    /// under the default limits for the positive control.
+    fn over_annotations_prepared(count: usize) -> Prepared {
+        Prepared {
+            annotations: (0..count)
+                .map(|_| Annotation {
+                    node: NodeId(0),
+                    kind: AnnotationKind::AiImmutable(true),
+                })
+                .collect(),
+            ..Prepared::default()
         }
     }
 }

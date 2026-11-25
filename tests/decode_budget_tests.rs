@@ -2175,3 +2175,62 @@ fn r2_inf_enc02_mirror1307_default_profile_enum_fanout_encode_refuses() {
         &format!("default encode must refuse {charge} bytes of type-enum member Strings"),
     );
 }
+
+#[test]
+fn r2_dec03_prov1402_provenance_capacity_within_decoded_budget() {
+    // Row 1402 (HIGH, row-1323 formal review round 3, finding F1):
+    // `Validated::provenance()` reserved `count.min(1024)` and grew by
+    // doubling, so 1,025 entries decoded at exactly the charge retained a
+    // 2,048-slot Vec (131,072 bytes of ProvEntry structs) against a
+    // 71,750-byte ceiling -- 1.83x the budget. The fix reserves the exact
+    // feasible count, so the retained structs (1,025 x 64 = 65,600 bytes)
+    // fit inside the charge. The fixture charges nothing else: one Null
+    // node costs 0, there are no bindings, no annotations, no extensions,
+    // and the entries carry no Text values and no producer/model/tool.
+    // Charge: 1,025 x 6-byte keys ("k{i:05}") = 6,150 + 1,025 x 64 =
+    // 65,600, total 71,750 bytes. Wire block 96 + 1,025*16 = 16,496 B,
+    // under the default max_prov_bytes (65,536), so the default profile
+    // admits it with no raised ceiling.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: None,
+        timestamp_ms: 1,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: (0..1_025)
+            .map(|i| ProvEntry {
+                key: format!("k{i:05}"),
+                value: ProvValue::Flag(i % 2 == 0),
+            })
+            .collect(),
+    }));
+    let image = encode(&module).expect("encode 1,025-entry provenance module");
+    let charge = 1_025u64 * 6 + 1_025u64 * std::mem::size_of::<ProvEntry>() as u64;
+    assert_eq!(
+        charge, 71_750,
+        "charge arithmetic: 6,150 key bytes + 65,600 struct bytes"
+    );
+    let opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: charge,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    let prov = decode_provenance_with(&image, opts)
+        .expect("a charge-sized budget must admit exactly 71,750 bytes")
+        .expect("provenance present");
+    assert_eq!(prov.entries.len(), 1_025);
+    assert!(
+        prov.entries.capacity() as u64 * std::mem::size_of::<ProvEntry>() as u64 <= charge,
+        "retained provenance capacity ({} slots x {} B = {} B) must fit the {}-byte charge",
+        prov.entries.capacity(),
+        std::mem::size_of::<ProvEntry>(),
+        prov.entries.capacity() * std::mem::size_of::<ProvEntry>(),
+        charge
+    );
+}

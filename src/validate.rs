@@ -794,7 +794,16 @@ impl<'a> Validated<'a> {
         if block[64..PROV_HEADER_SIZE].iter().any(|byte| *byte != 0) {
             return Err(Error::Provenance("non-zero provenance reserved bytes"));
         }
-        let mut entries = Vec::with_capacity(count.min(1024) as usize);
+        // Row 1402 (HIGH): reserve the exact feasible count. The old
+        // `count.min(1024)` grew by doubling, so the retained capacity
+        // could reach ~2x the decoded-bytes charge, which bills exactly
+        // `count * size_of::<ProvEntry>()` (1,025 entries: 2,048 slots =
+        // 131,072 B against a 71,750 B charge). The cap is exact for
+        // validated images (`check_provenance` already proves
+        // `96 + count*16 <= len`) and still bounded on a broken invariant.
+        let cap =
+            (count as usize).min(block.len().saturating_sub(PROV_HEADER_SIZE) / PROV_ENTRY_SIZE);
+        let mut entries = Vec::with_capacity(cap);
         for index in 0..count as usize {
             let offset = PROV_HEADER_SIZE
                 .checked_add(

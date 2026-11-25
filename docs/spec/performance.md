@@ -73,7 +73,7 @@ Budgets, not wall-clock luck, bound the work:
 | slowloris stream | per-frame and total byte ceilings | H2.7 |
 | repeated validation | no per-call state; RSS non-growth test | H4.4 |
 | 32-bit `usize` | full suite under i686 | `scripts/check_32bit.sh` |
-| fragment-scan veto | one shared fragment-scan budget bounds every label/fragment/heap/prose comparison; encode refuses with `infinity/limit` (kind "fragment scan") when it is spent; the fragment list is capped; the scan budget and fragment cap are fixed constants, not derived from Limits; and encode is bounded by the default `Limits::max_nodes` node ceiling on the default path (`encode_with_limits` enforces the caller's `Limits::max_nodes` instead) and the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` enforces the caller's `Limits::max_total_bytes` instead) | `fragment_scan_is_budgeted` |
+| fragment-scan veto | one shared fragment-scan budget bounds every label/fragment/heap/prose comparison; encode refuses with `infinity/limit` (kind "fragment scan") when it is spent; the fragment list is capped; the scan budget and fragment cap are fixed constants, not derived from Limits; and encode is bounded by the default `Limits::max_nodes` node ceiling on the default path (`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_nodes` instead) and the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_total_bytes` instead) | `fragment_scan_is_budgeted` |
 
 No hostile input in the battery reaches host OOM: each fails closed with an
 `infinity/*` code before the allocation or traversal that would be unbounded.

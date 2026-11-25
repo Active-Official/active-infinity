@@ -1073,7 +1073,7 @@ additionally bounds decoded output: `max_decoded_bytes` (default 256 MiB)
 caps the bytes `decode_validated` may materialise as owned data, charged per
 use before any cloning — a string referenced by N nodes is charged N times,
 and a type-enum member is charged once per `SchemaField` that names the type
-(INF-01, R2-INF-DEC-01). On top of the payload bytes the budget charges one
+(INF-01, R2-INF-DEC-01). The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries). On top of the payload bytes the budget charges one
 `Annotation` struct per annotation, one `ProvEntry` struct per provenance
 entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple
 per table or schema-table field, one `NodeId` per array child, one

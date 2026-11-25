@@ -2142,3 +2142,69 @@ fn r2_inf_enc02_r2_f2_extension_charged_per_extension() {
         1 << 20,
     );
 }
+
+/// The row 1308 counterexample module (CAND-R2-INF-ENC-02-R3-DOC2): an
+/// 8-node root `Array` holding a depth-4 chain (root depth 1) that ends in a
+/// `SecretRef` to a literal-only `Interpolate`, plus four `Null` leaves that
+/// pad the module to exactly 8 nodes without deepening it. Promotion appends
+/// one `Secret` child under the `Interpolate` (one literal part), so the
+/// prepared module holds 9 nodes at depth 5.
+fn promotion_ordering_module() -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let interp = m.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("hunter-2".to_string())],
+    });
+    let secret_ref = m.push(Inode::SecretRef { locator: interp });
+    let chain = m.push(Inode::Unary {
+        op: UnOp::Neg,
+        expr: secret_ref,
+    });
+    let leaves: Vec<_> = (0..4).map(|_| m.push(Inode::Null)).collect();
+    let mut elements = vec![chain];
+    elements.extend(leaves);
+    let root = m.push(Inode::Array { elements });
+    m.set_root(Some(root));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_small_limits_promotion_ordering_depth_before_nodes() {
+    // CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used
+    // to state unconditionally that a module at the node ceiling whose
+    // promotion would exceed it "is therefore refused at encode with
+    // infinity/limit (kind "nodes")". That holds only when no other ceiling
+    // is exceeded: check_combined_depth (src/canonical.rs:761) runs BEFORE
+    // check_prepared_limits (src/canonical.rs:1303), so a module violating
+    // both post-promotion depth and node count reports Error::Depth first.
+    // Both fixtures use the same 8-node module; only the profile differs.
+    // The emitted image of the unrefused shape holds 9 nodes (8 + 1 promoted
+    // Secret), proving the fixture really sits at the ceiling pre-promotion.
+    let bytes = encode_with_limits(&promotion_ordering_module(), Limits::default())
+        .expect("the ordering module fits the default limits");
+    assert_eq!(
+        span_count(&bytes, Section::Nodes),
+        9,
+        "the ordering module must emit 9 nodes (8 + 1 promoted Secret)"
+    );
+    // Shallow: only the node count is exceeded (9 nodes > 8, depth 5 <= 16),
+    // so the refusal is kind "nodes".
+    let shallow = Limits {
+        max_nodes: 8,
+        max_depth: 16,
+        ..Default::default()
+    };
+    expect_limit(
+        encode_with_limits(&promotion_ordering_module(), shallow),
+        "nodes",
+        8,
+    );
+    // Deep: BOTH ceilings are exceeded (9 nodes > 8, depth 5 > 4), so the
+    // post-promotion depth sweep fires first with Error::Depth, not kind
+    // "nodes" -- the row's exact counterexample parameters.
+    let deep = Limits {
+        max_nodes: 8,
+        max_depth: 4,
+        ..Default::default()
+    };
+    expect_depth(encode_with_limits(&promotion_ordering_module(), deep), 4);
+}

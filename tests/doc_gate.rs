@@ -3854,3 +3854,55 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to
+/// state unconditionally that a module at the node ceiling whose promotion
+/// would exceed it "is therefore refused at encode with `infinity/limit`
+/// (kind "nodes")" and that "the validator never sees it". Both clauses
+/// overreached: the post-promotion depth sweep runs before
+/// `check_prepared_limits`, so a module violating both ceilings reports
+/// `Error::Depth` first; and a foreign image at the ceiling IS seen by the
+/// proof, whose re-encode refuses with kind "nodes" (the node analogue of the
+/// Shape-B depth class, tests/dialect_version_tests.rs:845-898). The
+/// cross-reference was also wrong ("(promotion, §2 step 2)"; promotion is
+/// section 6 step 2). Flattened assertions, so the pin is on the words, not
+/// the line breaks. The assertions run on the section-11 slice only (heading
+/// "## 11. Limits" to the next "\n## 12."), so the pin fails if the sentence
+/// leaves section 11 even if the words survive elsewhere in the spec.
+#[test]
+fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 11. Limits")
+        .expect("layout spec has a section 11");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 12.")
+        .expect("a section 12 bounds section 11");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("when no other ceiling is exceeded"),
+        "layout spec section 11 must qualify the node-ceiling refusal with 'when no other ceiling is exceeded' (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+    assert!(
+        flat.contains("the post-promotion depth sweep runs first and may report `infinity/depth`"),
+        "layout spec section 11 must state that the post-promotion depth sweep runs first and may report infinity/depth (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+    assert!(
+        flat.contains("This encoder produces no such image; a foreign image with that count is refused by the validator with `infinity/limit` (kind \"nodes\")"),
+        "layout spec section 11 must scope the validator clause to foreign images (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+    assert!(
+        flat.contains("(promotion, §6 step 2)"),
+        "layout spec section 11 must cite promotion as section 6 step 2 (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+    assert!(
+        !flat.contains("the validator never sees it"),
+        "layout spec section 11 must not carry the unqualified 'the validator never sees it' (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+    assert!(
+        !flat.contains("(promotion, §2 step 2)"),
+        "layout spec section 11 must not cite promotion as section 2 step 2 (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+}

@@ -1119,11 +1119,12 @@ depth ceiling the decoder does: `prepare()` passes
 `Limits::default().max_depth` (4096), so a module deeper than that is
 refused at encode with `infinity/depth` instead of producing an image the
 default decoder refuses (INF-09). Canonicalization may add up to one
-node per interpolated locator part (promotion, §2 step 2); a module at
-the node ceiling whose promotion would exceed it is therefore refused
-at encode with `infinity/limit` (kind "nodes"), by
-`check_prepared_limits` on the prepared counts (R2-INF-ENC-02) --
-no such image is produced, so the validator never sees it.
+node per interpolated locator part (promotion, §6 step 2); a module at
+the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
+(kind "nodes"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other
+ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth`
+instead. This encoder produces no such image; a foreign image with that count is refused by the
+validator with `infinity/limit` (kind "nodes").
 
 The annotation ordering pass has its own fixed per-pass work budget
 (`MAX_KEY_WORK_BYTES`, 80 MiB, refused with `infinity/limit` under the

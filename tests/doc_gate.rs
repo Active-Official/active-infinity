@@ -1464,7 +1464,10 @@ fn layout_spec_states_the_fragment_veto_rule() {
 /// node ceiling and the default output-size ceiling -- the layout spec
 /// must state all three, and section 3.1 must record that the work
 /// budget half now exists while the ordered-coverage rule remains out
-/// of scope.
+/// of scope. This test ALSO pins docs/spec/performance.md:76 (the
+/// `| fragment-scan veto |` row): the scan budget and fragment cap are
+/// fixed constants, the node ceiling, and the output-size ceiling --
+/// a maintainer must not prune this test as layout-only.
 #[test]
 fn layout_spec_states_the_fragment_scan_budget() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");

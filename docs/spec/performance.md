@@ -73,7 +73,7 @@ Budgets, not wall-clock luck, bound the work:
 | slowloris stream | per-frame and total byte ceilings | H2.7 |
 | repeated validation | no per-call state; RSS non-growth test | H4.4 |
 | 32-bit `usize` | full suite under i686 | `scripts/check_32bit.sh` |
-| fragment-scan veto | one shared fragment-scan budget bounds every label/fragment/heap/prose comparison; encode refuses with `infinity/limit` (kind "fragment scan") when it is spent; the fragment list is capped and encode is bounded by the default `Limits::max_nodes` node ceiling and the default `Limits::max_total_bytes` output-size ceiling | `fragment_scan_is_budgeted` |
+| fragment-scan veto | one shared fragment-scan budget bounds every label/fragment/heap/prose comparison; encode refuses with `infinity/limit` (kind "fragment scan") when it is spent; the fragment list is capped and encode is bounded by the default `Limits::max_nodes` node ceiling on the default path (`encode_with_limits` enforces the caller's `Limits::max_nodes` instead) and the default `Limits::max_total_bytes` output-size ceiling (past the caller's `Limits::max_total_bytes` under `encode_with_limits`) | `fragment_scan_is_budgeted` |
 
 No hostile input in the battery reaches host OOM: each fails closed with an
 `infinity/*` code before the allocation or traversal that would be unbounded.

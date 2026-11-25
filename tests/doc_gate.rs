@@ -774,25 +774,49 @@ fn layout_rs_documents_the_three_kahn_passes_and_388_mib_budget() {
 #[test]
 fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Flattened once (CAND-R2-INF-ENC-02-R3-PIN2, row 1315): raw `spec.contains`
+    // is wrap-sensitive (a re-wrapped stale sentence passes the negative) and
+    // negation-blind ("never enforces ..." contains "enforces ..."), so every
+    // assertion below runs on `flat`, not the raw spec.
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        spec.contains("covers the annotation graph only"),
+        flat.contains("This agreement covers the annotation graph only"),
         "layout spec must scope the encoder/decoder agreement to the annotation graph"
     );
     assert!(
-        spec.contains("enforces the caller's `max_annotations`"),
+        flat.contains("`prepare` enforces the caller's `max_annotations` (via `prepare_with_limits` -> `check_prepared_limits`)"),
         "layout spec must state that `prepare` enforces the caller's `max_annotations`"
     );
     assert!(
-        spec.contains("`Limits::max_total_bytes` (via `check_total_bytes`)"),
+        flat.contains("`Limits::max_total_bytes` (via `check_total_bytes`)"),
         "layout spec must state that `exact_image_size` refuses past the caller's `max_total_bytes`"
     );
     assert!(
-        spec.contains("is refused at encode, not encoded"),
+        flat.contains("past the caller's `max_annotations` ceiling is refused at encode, not encoded"),
         "layout spec must state that a module past the caller's `max_annotations` ceiling is refused at encode"
     );
     assert!(
-        !spec.contains("enforces neither `max_annotations` nor `max_total_bytes`"),
+        !flat.contains("enforces neither `max_annotations` nor `max_total_bytes`"),
         "layout spec must not state the stale post-ENC-02 claim that `prepare` enforces neither ceiling"
+    );
+    assert!(
+        !flat.contains("enforces neither `max_annotations` nor"),
+        "layout spec must not state the stale post-ENC-02 claim in any re-wrapped form"
+    );
+    // Symbol checks: the spec names both enforcement fns, so a rename of either
+    // must fail this gate instead of leaving the spec naming a dead symbol.
+    // The trailing `(` matters: `contains("fn check_total_bytes")` also matches
+    // a suffix-extended rename (`fn check_total_bytes_renamed`), which control (c)
+    // proved stays green; the `(` pins the exact fn name.
+    let canonical = fs::read_to_string(repo_path("src/canonical.rs")).expect("canonical.rs exists");
+    assert!(
+        canonical.contains("fn check_prepared_limits("),
+        "src/canonical.rs must still define check_prepared_limits (named by the layout spec)"
+    );
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("encode.rs exists");
+    assert!(
+        encode.contains("fn check_total_bytes("),
+        "src/encode.rs must still define check_total_bytes (named by the layout spec)"
     );
 }
 

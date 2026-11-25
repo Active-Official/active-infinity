@@ -4487,6 +4487,157 @@ fn layout_spec_section_11_slice_excludes_sentence_only_in_section_12() {
     assert_encode_side_refusal_pin(&flat);
 }
 
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F6 (LOW, row 1344):
+/// cross-location pin for the encode-side refusal tail. The row's premise
+/// is dead: the field-doc sentence and the section-11 sentence are NOT
+/// identical, and must not be made identical. The boundedness sentence
+/// differs deliberately (row 1441 made the field doc direction-free --
+/// "this ceiling" and the locally named slot -- while the spec says
+/// "noted below" and "`max_decoded_bytes`", and the field doc's trailing
+/// "never by a multiple of the input size" clause has no spec counterpart),
+/// and the encode sentence's encoder-name lists differ deliberately (the
+/// field doc names all five entry points per row 1340; the spec names the
+/// two canonical ones). A literal-identity pin would fail on the live tree
+/// and unifying the wording would trip the row-1441 pins. What survives
+/// is the substance agreement: the tail from "refuse what..." to the
+/// sentence end is identical in both locations, and it is the tail that
+/// carries the charged-slots parenthetical and the scoped default
+/// `EncodeOpts` clause. The independent pins do NOT cover that agreement
+/// as one sentence in the field doc: they pin three fragments (the
+/// five-name refusal head, the charged-slots clause, the scope tail
+/// clause), so splitting the field-doc sentence in two -- or parking its
+/// scope clause elsewhere in the field doc -- keeps every existing pin
+/// green (step zero: colon-to-period detachment, doc_gate still 71/71).
+/// The spec side is protected against exactly this detachment (row 1326
+/// whole-sentence pin); the field-doc side was not. This pin compares the
+/// live tails with each other, so a reword in either location alone fails
+/// it. The boundedness sentence gets no cross pin: its differences are
+/// deliberate wording, not shared substance, and the carve-out sentence
+/// is already pinned whole in both locations, so an identity assertion
+/// there would be vacuous.
+const ENCODE_REFUSAL_TAIL_MARKER: &str =
+    "refuse what the same-profile decoder refuses on `max_decoded_bytes`";
+
+/// Slice the encode-side refusal tail out of a flattened slice: from the
+/// marker to the first period after it, which ends the sentence. The tail
+/// contains no other period (verified live on main@eed55f8), so the first
+/// period is the sentence end; the marker must occur exactly once, so a
+/// duplicated refusal sentence fails closed instead of slicing
+/// ambiguously. The marker deliberately has no trailing colon: the
+/// detached (period-terminated) refusal still contains it, so the pin
+/// fails at the tail-equality assertion below, not at the slice.
+fn encode_refusal_tail(flat: &str) -> &str {
+    assert_eq!(
+        flat.matches(ENCODE_REFUSAL_TAIL_MARKER).count(),
+        1,
+        "the encode-side refusal marker must occur exactly once in the slice"
+    );
+    let start = flat
+        .find(ENCODE_REFUSAL_TAIL_MARKER)
+        .expect("the encode-side refusal marker occurs in the slice");
+    let rest = &flat[start..];
+    let end = rest
+        .find('.')
+        .expect("the encode-side refusal sentence ends with a period")
+        + 1;
+    &rest[..end]
+}
+
+/// Assert the encode-side refusal tail agrees between the
+/// `Limits::max_decoded_bytes` field doc and layout spec section 11, as
+/// one sentence. The encoder-name lists are excluded by design: the field
+/// doc names all five entry points, the spec names the two canonical ones.
+/// The tails -- the refusal substance, the charged-slots parenthetical
+/// (`check_prepared_decoded_budget`), and the scoped default-`EncodeOpts`
+/// clause -- must be identical.
+fn assert_encode_refusal_tail_agrees(field_flat: &str, spec_flat: &str) {
+    let field_tail = encode_refusal_tail(field_flat);
+    let spec_tail = encode_refusal_tail(spec_flat);
+    assert_eq!(
+        field_tail, spec_tail,
+        "Limits::max_decoded_bytes field doc and layout spec section 11 must state the same encode-side refusal tail as one sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F6; row 1344): the encoder-name lists deliberately differ (five entry points in the field doc, two canonical ones in the spec), but the tail -- the refusal substance, the charged-slots parenthetical, and the scoped default EncodeOpts clause -- must agree"
+    );
+}
+
+#[test]
+fn max_decoded_bytes_field_doc_encode_refusal_tail_matches_spec_section_11() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let field_doc = max_decoded_bytes_field_doc(&layout);
+    let field_flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let spec_flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_encode_refusal_tail_agrees(&field_flat, &spec_flat);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F6 (LOW, row 1344):
+/// meta-test for the cross-location tail pin. The field-doc encode
+/// sentence was pinned only as three independent fragments (the five-name
+/// refusal head, the charged-slots clause, the scope tail clause), so
+/// detaching the scope clause -- closing the refusal with a period and
+/// restating the charged-slots + scope clauses as a separate fragment --
+/// kept every existing pin green (step zero on the old tree: the
+/// colon-to-period detachment left doc_gate 71/71). This test replays
+/// that detachment in memory: the mutated field-doc slice still contains
+/// all three old fragments, and the gate's pin must fail on it. With the
+/// pin removed this test FAILS (no panic); with the pin in place it
+/// passes.
+#[test]
+#[should_panic(expected = "must state the same encode-side refusal tail")]
+fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_clause() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let field_doc = max_decoded_bytes_field_doc(&layout);
+    let flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let spec_flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The live tail, as one sentence, and its detached replacement: the
+    // refusal closed with a period, the charged-slots + scope clauses
+    // restated as a separate fragment at the end of the slice.
+    let live_tail = encode_refusal_tail(&flat);
+    let unscoped = "refuse what the same-profile decoder refuses on `max_decoded_bytes`.";
+    let restated = "the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
+    let detached = flat.replacen(live_tail, unscoped, 1);
+    assert_ne!(
+        detached, flat,
+        "the mutation must replace the normative tail in the field-doc slice"
+    );
+    let mutated_flat = format!("{detached} {restated}");
+    assert!(
+        !mutated_flat.contains(live_tail),
+        "the mutated slice must no longer carry the one-sentence tail"
+    );
+    // The old pins stay green on this mutation: the five-name refusal head,
+    // the charged-slots clause, and the scope tail clause all survive the
+    // detachment -- which is exactly the defect the row records.
+    assert!(
+        mutated_flat.contains(
+            "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "the mutated slice must still contain the refusal head (old pin stays green)"
+    );
+    assert!(
+        mutated_flat
+            .contains("the encode side charges the same decoded budget over the charged slots"),
+        "the mutated slice must still contain the charged-slots clause (old pin stays green)"
+    );
+    assert!(
+        mutated_flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
+        "the mutated slice must still contain the scope tail clause (old pin stays green)"
+    );
+    // The gate's pin must fail: the field-doc tail no longer matches the
+    // section-11 tail as one sentence.
+    assert_encode_refusal_tail_agrees(&mutated_flat, &spec_flat);
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to
 /// state unconditionally that a module at the node ceiling whose promotion
 /// would exceed it "is therefore refused at encode with `infinity/limit`

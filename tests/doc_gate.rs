@@ -1447,6 +1447,23 @@ fn layout_spec_states_the_fragment_scan_budget() {
         !flat.contains("passes `u32::MAX` as the node-count ceiling"),
         "layout spec must not keep the stale u32::MAX node ceiling (CAND-CANON03-NF-R1-F1: prepare passes the default max_nodes now)"
     );
+    // CAND-R2-INF-ENC-02-R3-PERF1-R1-F1 (row 1330): performance.md states
+    // the same total-bytes ceiling direction as layout.md -- the default
+    // path uses the default `Limits::max_total_bytes` ceiling, and only
+    // `encode_with_limits` enforces the caller's ceiling. The row 1310
+    // wording inverted this ("past the caller's ... under
+    // `encode_with_limits`"); the pin below fails that wording back.
+    let perf =
+        fs::read_to_string(repo_path("docs/spec/performance.md")).expect("performance spec exists");
+    let perf_flat = perf.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        perf_flat.contains("the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` enforces the caller's `Limits::max_total_bytes` instead)"),
+        "performance spec must state the default output-size ceiling on the default path and that encode_with_limits enforces the caller's ceiling instead (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
+    );
+    assert!(
+        !perf_flat.contains("past the caller's `Limits::max_total_bytes`"),
+        "performance spec must not keep the inverted total-bytes parenthetical (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
+    );
 }
 
 /// R2-INF-CLI-03 rework 2 (F1): `docs/spec/store.md` records the Windows

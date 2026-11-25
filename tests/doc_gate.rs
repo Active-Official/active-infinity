@@ -3055,6 +3055,12 @@ fn layout_spec_states_the_blob_table_key_rule() {
 /// CAND-R2-INF-DEC-03-R3-F3-R1-L3 reworded the binding entry: the
 /// 64-bit literal "56 bytes per binding" is false on 32-bit, so the pin
 /// is on the architecture-neutral enumeration instead.
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4 (row 1324): the public
+/// `Limits::max_decoded_bytes` field doc was decode-only -- it never stated
+/// that `encode_with_limits`/`encode` refuse on the same ceiling. The field
+/// doc now carries the section-11 sentence; the pin below asserts its two
+/// key phrases on the field-doc slice only (not the whole file), so the gate
+/// fails if the sentence leaves the field doc.
 #[test]
 fn decoded_budget_docs_enumerate_every_charged_slot() {
     let phrases = [
@@ -3092,6 +3098,35 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
             );
         }
     }
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4 (row 1324): the public
+    // `Limits::max_decoded_bytes` field doc was decode-only; it now states
+    // the encode-side refusal, mirroring spec section 11. Slice the field
+    // doc only (its opening sentence to the field declaration) so the pin
+    // fails if the sentence leaves the field doc, even if the words survive
+    // elsewhere in the file.
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let doc_start = layout
+        .find("Cap on the bytes `decode_validated` may materialise as owned data")
+        .expect("max_decoded_bytes field doc exists");
+    let field_at = layout[doc_start..]
+        .find("pub max_decoded_bytes: u64")
+        .expect("max_decoded_bytes field follows its doc");
+    let field_doc = &layout[doc_start..doc_start + field_at];
+    let flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "Limits::max_decoded_bytes field doc must state that encode_with_limits/encode refuse what the same-profile decoder refuses on max_decoded_bytes (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
+    );
+    assert!(
+        flat.contains("the encode side charges the same decoded budget over the charged slots"),
+        "Limits::max_decoded_bytes field doc must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
+    );
     // The `check_decoded_budget` doc: the qualified claim, the residual,
     // and the negative pin on the stale unqualified claim.
     let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");

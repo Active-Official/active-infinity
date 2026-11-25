@@ -3913,6 +3913,24 @@ fn prepared_decoded_budget_mirror_is_closed() {
     );
 }
 
+/// Slice section 11 (heading "## 11. Limits" to the next "\n## 12.") out of
+/// a spec string. The start marker is newline-anchored
+/// (`spec.find("\n## 11. Limits")`, skipping the newline), so a quoted
+/// heading, an inline-code mention, or a TOC-like line earlier in the spec
+/// cannot move the slice start (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1,
+/// row 1325).
+fn section_11(spec: &str) -> &str {
+    let start = spec
+        .find("\n## 11. Limits")
+        .map(|i| i + 1)
+        .expect("layout spec has a section 11");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 12.")
+        .expect("a section 12 bounds section 11");
+    &section[..end]
+}
+
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4 (LOW, row 1320): the normative
 /// spec was not updated for the closed mirror (row 1307): layout.md
 /// section 11 documents the decoder charges but never stated that
@@ -3934,14 +3952,7 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     // ("## 12."). A whole-file assertion would stay green if the sentence
     // were deleted from section 11 but survived elsewhere in the spec
     // (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1, row 1321).
-    let start = spec
-        .find("## 11. Limits")
-        .expect("layout spec has a section 11");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 12.")
-        .expect("a section 12 bounds section 11");
-    let section = &section[..end];
+    let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(
@@ -3966,6 +3977,40 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         .count(),
         1,
         "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1 (LOW, row 1325):
+/// meta-test for the section-11 slice anchor. The reviewer proved the old
+/// unanchored `spec.find("## 11. Limits")` by mutation: a fake `## 11. Limits`
+/// heading in section 10 with the claim parked there, section 11 emptied,
+/// and the gate stayed green. This test replays that mutation in memory: the
+/// fake heading is a mid-line mention in section 10 (one of the unanchored
+/// forms the row names), the claim is parked under it, and the real section 11
+/// is empty -- so the slice must be the real, empty section 11 and the claim
+/// must be absent. With the old unanchored find this test FAILS (the slice
+/// starts at the fake heading and contains the claim).
+#[test]
+fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
+    let mutated = "# Layout\n\n## 10. Encoding\n\nSee ## 11. Limits for the budget: \
+        `encode_with_limits`/`encode` refuse what the same-profile decoder refuses on \
+        `max_decoded_bytes` charges the same decoded budget over the charged slots.\n\n\
+        ## 11. Limits\n\nThis section intentionally left empty.\n\n## 12. Next\n";
+    let section = section_11(mutated);
+    assert!(
+        section.starts_with("## 11. Limits"),
+        "the slice must start at the real section-11 heading"
+    );
+    assert!(
+        section.contains("This section intentionally left empty."),
+        "the slice must be the real section 11"
+    );
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains(
+            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "the section-11 slice must not contain the claim parked under the fake heading in section 10"
     );
 }
 

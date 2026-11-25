@@ -3982,7 +3982,7 @@ fn assert_encode_side_refusal_pin(flat: &str) {
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    // Slice section 11 only: from its heading to the next section-2 heading
+    // Slice section 11 only: from its heading to the next section-12 heading
     // ("## 12."). A whole-file assertion would stay green if the sentence
     // were deleted from section 11 but survived elsewhere in the spec
     // (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1, row 1321).

@@ -2250,3 +2250,110 @@ fn r2_dec03_prov1402_provenance_capacity_within_decoded_budget() {
         charge
     );
 }
+
+#[test]
+fn r2_inf_dec03_row1345_node_arena_outside_decoded_budget() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R1-F1 (LOW, row 1345;
+    // row-1323 formal review rounds 1-2, F1/F4): the row-1323 caveat --
+    // the decoded-bytes budget bounds the materialised output "plus the
+    // node arena (`max_nodes` entries)" -- was only word-pinned in
+    // tests/doc_gate.rs. Nothing failed if `check_decoded_budget` started
+    // charging the arena, or if the allocation order in
+    // `decode_validated` regressed (budget check before the arena
+    // allocation). These three legs pin the behaviour at runtime:
+    //
+    // 1. A one-node `Null` root charges 0 decoded bytes, so it must decode
+    //    `Ok` under a 1-byte budget -- even though the arena holds one
+    //    `Inode`, which is larger than 1 byte (asserted, not assumed):
+    //    charging the arena would refuse it with "decoded bytes".
+    // 2. The round-1 shape: a 1,024-node zero-payload `Ref`/`Int` chain
+    //    (one `Int`, 1,023 `Ref`s -- wire kinds 2 and 11, both in the
+    //    charge-0 arm of `check_decoded_budget`) must decode `Ok` under
+    //    `max_decoded_bytes: 1, max_nodes: 1024` -- the arena alone is
+    //    1,024 `Inode`s, so any arena charge refuses it. The count sits
+    //    exactly on the ceiling, so the leg also pins that `max_nodes` is
+    //    inclusive. Depth 1,024 is inside the default 4,096 ceiling.
+    // 3. A module over `max_nodes` must refuse with `infinity/limit`
+    //    kind `"nodes"` before any allocation: `Validated::new` refuses
+    //    the node count in `validate_counts`, ahead of `decode_validated`.
+    assert!(
+        std::mem::size_of::<Inode>() > 1,
+        "the pin needs an arena entry larger than the 1-byte budget: size_of::<Inode>() = {}",
+        std::mem::size_of::<Inode>()
+    );
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode one-node Null module");
+    let decoded = decode_with(&image, with_budget(1))
+        .expect("a charge-0 Null root must decode under a 1-byte budget");
+    assert_eq!(
+        decoded.node_count(),
+        1,
+        "the decoded Null module must hold exactly 1 node"
+    );
+    let mut chain = InfinityModule::new();
+    let mut prev = chain.push(Inode::Int(0));
+    for _ in 1..1024 {
+        prev = chain.push(Inode::Ref(prev));
+    }
+    chain.set_root(Some(prev));
+    assert_eq!(
+        chain.node_count(),
+        1024,
+        "the chain fixture must hold exactly 1,024 nodes"
+    );
+    let chain_image = encode(&chain).expect("encode 1,024-node Ref/Int chain");
+    let decoded_chain = decode_with(
+        &chain_image,
+        DecodeOpts {
+            limits: Limits {
+                max_decoded_bytes: 1,
+                max_nodes: 1024,
+                ..Limits::default()
+            },
+            verify_hash: true,
+            verify_canonical: false,
+        },
+    )
+    .expect("a 1,024-node zero-payload chain must decode under a 1-byte budget at max_nodes 1024");
+    assert_eq!(
+        decoded_chain.node_count(),
+        1024,
+        "the decoded chain must hold exactly 1,024 nodes"
+    );
+    let mut small = InfinityModule::new();
+    let mut prev = small.push(Inode::Int(0));
+    for _ in 1..3 {
+        prev = small.push(Inode::Ref(prev));
+    }
+    small.set_root(Some(prev));
+    let small_image = encode(&small).expect("encode 3-node Ref/Int module");
+    let err = assert_refuses(
+        decode_with(
+            &small_image,
+            DecodeOpts {
+                limits: Limits {
+                    max_nodes: 2,
+                    ..Limits::default()
+                },
+                verify_hash: true,
+                verify_canonical: false,
+            },
+        ),
+        "a 3-node module under max_nodes 2 must refuse",
+    );
+    assert_limit(&err);
+    match err {
+        active_infinity::Error::Limit { kind, limit } => {
+            assert_eq!(kind, "nodes", "the refusal kind must be nodes, got {kind}");
+            assert_eq!(
+                limit, 2,
+                "the refusal limit must be max_nodes 2, got {limit}"
+            );
+        }
+        other => {
+            panic!("a 3-node module under max_nodes 2 must refuse with nodes/2, got {other:?}")
+        }
+    }
+}

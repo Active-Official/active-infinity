@@ -5075,3 +5075,42 @@ fn layout_rs_limits_summary_line_is_exactly_true_post_1307() {
         "src/canonical.rs must state the closed-mirror sentence that makes the Limits summary line exactly true (CAND-R2-INF-ENC-02-R3-DOC6)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R2-F2 (row 1346, LOW):
+/// the canonical-proof decode-leg sentence in docs/spec/layout.md section 11
+/// (:1117-1120) said the proof's "decode leg is bounded by
+/// `max_decoded_bytes`", omitting the node arena: `validate_canonical`
+/// (src/validate.rs:3531) reaches `decode_validated` through `Validated::new`
+/// (src/validate.rs:171), which allocates the arena
+/// (`Vec::with_capacity(count as usize)`, src/decode.rs:93-96). Both source
+/// docs already say "plus the node arena" (src/layout.rs:489-491,
+/// src/decode.rs:195-197), so the spec understated the proof's decode-leg
+/// memory and was internally inconsistent with them. The corrected wording
+/// is pinned here, exactly once over the section-11 slice (flattened, so the
+/// pin is on the words, not the line breaks), with a negative pin on the
+/// stale arena-less wording. The sentence was previously UNPINNED: on
+/// main@029fee9 no doc_gate hit exists for "decode+encode", "not in this
+/// budget", "proof's decode", or "re-encodes the module" -- the :827/:3179
+/// hits are the row-1316 comment and the row-1341 validate/view pins for the
+/// :1101 sentence, a different paragraph -- so this is a NEW test fn, not a
+/// pin in a "same test" that does not exist. Do NOT touch
+/// src/decode.rs:195-197: that rustdoc is the row-1453 MEDIUM's territory;
+/// it is cited here, never edited.
+#[test]
+fn layout_spec_states_the_proof_decode_leg_is_bounded_by_max_decoded_bytes_plus_the_node_arena() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "its decode leg is bounded by `max_decoded_bytes` plus the node arena"
+        )
+        .count(),
+        1,
+        "layout spec section 11 must bound the canonical proof's decode leg by `max_decoded_bytes` plus the node arena exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R2-F2; row 1346)"
+    );
+    assert!(
+        !flat.contains("its decode leg is bounded by `max_decoded_bytes` and its encode leg"),
+        "layout spec section 11 must not state the stale arena-less decode-leg bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R2-F2; row 1346)"
+    );
+}

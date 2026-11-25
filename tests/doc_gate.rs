@@ -3275,6 +3275,54 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F5 (LOW, row 1343):
+/// the `Limits::max_decoded_bytes` field doc (src/layout.rs:496) and spec
+/// section 11 (docs/spec/layout.md:1095) name the private
+/// `check_prepared_decoded_budget` (src/canonical.rs:1554) in plain code.
+/// A rename left stale docs in both places while the phrase pins stayed
+/// green: the row-1324 pins assert the refusal wording, not the fn name.
+/// The pin below ties the docs to the code: it asserts the fn name appears
+/// as a definition in src/canonical.rs AND in the field-doc slice AND in
+/// the section-11 slice, so a rename breaks the gate. The definition check
+/// uses the trailing `(` (row-1315 precedent): `contains("fn
+/// check_prepared_decoded_budget")` would also match a suffix-extended
+/// rename. Slices, not whole files (rows 1329/1339 precedent): the
+/// field-doc slice via `max_decoded_bytes_field_doc`, the spec slice via
+/// `section_11`, so the pin fails if the name leaves either location even
+/// when the words survive elsewhere in the file. Flattened (markers
+/// stripped, whitespace-joined) so the pin is on the words, not the line
+/// breaks -- robust to F2's in-flight row-1341 reword of the same sentence.
+#[test]
+fn field_doc_and_spec_name_the_decoded_budget_fn() {
+    // The code definition: exact fn name, trailing `(`.
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    assert!(
+        canonical.contains("fn check_prepared_decoded_budget("),
+        "src/canonical.rs must still define check_prepared_decoded_budget (named by the field doc and the layout spec)"
+    );
+    // The field-doc slice (src/layout.rs).
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let field_doc = max_decoded_bytes_field_doc(&layout);
+    let flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("check_prepared_decoded_budget"),
+        "Limits::max_decoded_bytes field doc must name check_prepared_decoded_budget (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F5; row 1343)"
+    );
+    // Spec section 11 (docs/spec/layout.md).
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("check_prepared_decoded_budget"),
+        "layout spec section 11 must name check_prepared_decoded_budget (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F5; row 1343)"
+    );
+}
+
 /// CAND-R2-INF-DEC-03-R3-F1-R1-L5: the metadata-only accessors run the
 /// shared decoded-bytes pre-pass, so they refuse on the TOTAL charge even
 /// for record classes they never materialise (review of the 1027 fix,

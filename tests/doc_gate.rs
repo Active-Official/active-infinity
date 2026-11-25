@@ -3944,16 +3944,39 @@ fn prepared_decoded_budget_mirror_is_closed() {
 /// (`spec.find("\n## 11. Limits")`, skipping the newline), so a quoted
 /// heading, an inline-code mention, or a TOC-like line earlier in the spec
 /// cannot move the slice start (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1,
-/// row 1325).
+/// row 1325). The end marker is fence-aware
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4, row 1336): a
+/// "## 12." line inside a fenced code block in section 11 does not end the
+/// slice -- only the first "## 12." at a line start outside a fence does.
 fn section_11(spec: &str) -> &str {
     let start = spec
         .find("\n## 11. Limits")
         .map(|i| i + 1)
         .expect("layout spec has a section 11");
     let section = &spec[start..];
-    let end = section
-        .find("\n## 12.")
-        .expect("a section 12 bounds section 11");
+    // The end search skips "## 12." lines inside fenced code blocks
+    // (row 1336): a fenced example earlier in section 11 would otherwise
+    // end the slice early. Track ``` fence opens/closes while scanning
+    // line starts; the first "## 12." at a line start OUTSIDE a fence ends
+    // the slice. The `.expect` keeps the row-1397/1401 no-section-12
+    // behavior (fail-closed); the start search is untouched (row 1325).
+    let mut in_fence = false;
+    let mut offset: usize = 0;
+    let mut end: Option<usize> = None;
+    for line in section.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        if body.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && body.starts_with("## 12.") {
+            // `end` is the index of the '\n' preceding this line, matching
+            // the old `find("\n## 12.")` result; the slice starts with the
+            // "## 11. Limits" heading, so this line is never first.
+            end = Some(offset.saturating_sub(1));
+            break;
+        }
+        offset += line.len();
+    }
+    let end = end.expect("a section 12 bounds section 11");
     &section[..end]
 }
 
@@ -4222,6 +4245,40 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
             "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
         ),
         "the section-11 slice must not contain the claim parked under the fake heading in section 10"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4 (LOW, row 1336):
+/// meta-test for the section-11 slice END boundary. The end search
+/// (`section.find("\n## 12.")`) is newline-anchored (row 1325) but does
+/// not skip fenced code blocks: a fenced "## 12." line inside section 11
+/// ends the slice early, so the carve-out sentence and the encode-claim
+/// sentence past the fence fall out of the slice and the gate pins them on
+/// a truncated slice (or fails for a spec-edit reason, not a claim
+/// reason). This test replays that shape in memory: a fenced code block
+/// inside section 11 contains a literal "## 12." line, the carve-out
+/// sentence and the refusal sentence follow the fence, and the real
+/// "## 12." heading comes after them. With the old end search this test
+/// FAILS (the slice ends at the fenced line and contains neither
+/// sentence); with the fence-skipping search it passes. The no-section-12
+/// case is NOT covered here -- rows 1397/1401 own it.
+#[test]
+fn layout_spec_section_11_slice_skips_fenced_section_12_heading() {
+    let spec = format!(
+        "# Layout\n\n## 11. Limits\n\n```\n## 12. Fake inside fence\n```\n\nOne slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). {ENCODE_SIDE_REFUSAL_SENTENCE}\n\n## 12. Next\n\nUnrelated.\n"
+    );
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains(
+            "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open)."
+        ),
+        "the section-11 slice must include the carve-out sentence past the fenced 12-heading line (row 1336)"
+    );
+    assert_encode_side_refusal_pin(&flat);
+    assert!(
+        !section.contains("Unrelated."),
+        "the section-11 slice must end at the real section-12 heading (row 1336)"
     );
 }
 

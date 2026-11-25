@@ -3210,9 +3210,9 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         .join(" ");
     assert!(
         flat.contains(
-            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+            "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
         ),
-        "Limits::max_decoded_bytes field doc must state that encode_with_limits/encode refuse what the same-profile decoder refuses on max_decoded_bytes (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
+        "Limits::max_decoded_bytes field doc must state that encode_with_limits/encode/encode_into_with_limits/encode_into_with/encode_into refuse what the same-profile decoder refuses on max_decoded_bytes (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4; row 1340 extends the row 1324 pin to the encode_into* entry points)"
     );
     assert!(
         flat.contains("the encode side charges the same decoded budget over the charged slots"),

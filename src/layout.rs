@@ -490,7 +490,7 @@ pub struct Limits {
     /// this ceiling plus the node arena (`max_nodes` entries), never by a
     /// multiple of the input size. `validate()` (no materialisation) and the
     /// zero-copy `view` path are unaffected.
-    /// `encode_with_limits`/`encode` refuse what the same-profile decoder
+    /// `encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder
     /// refuses on `max_decoded_bytes`: the encode side charges the same
     /// decoded budget over the charged slots (`check_prepared_decoded_budget`,
     /// CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns

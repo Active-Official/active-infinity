@@ -1120,11 +1120,17 @@ ceiling applies to **every** root (module root, bindings, annotation subjects) โ
 a second shallow root cannot hide a deep chain. Defaults accept
 real modules (millions of nodes) and refuse bombs; `Limits::strict()` is the
 profile for adversarial surfaces. There is no unlimited mode: `0` in a ceiling
-is rejected with `infinity/invalid-argument`. Encoding enforces the same
-depth ceiling the decoder does: `prepare()` passes
-`Limits::default().max_depth` (4096), so a module deeper than that is
-refused at encode with `infinity/depth` instead of producing an image the
-default decoder refuses (INF-09). Canonicalization may add up to one
+is rejected with `infinity/invalid-argument`. On the default path,
+encoding enforces the same depth ceiling the decoder does: `prepare()`
+passes `Limits::default().max_depth` (4096), so a module deeper than
+that is refused at encode with `infinity/depth` instead of producing
+an image the default decoder refuses (INF-09). Under
+`encode_with_limits`, `prepare_with_limits` passes the caller's
+`max_depth` instead, so the ceiling is the caller's: a module deeper
+than the caller's ceiling is refused at encode with `infinity/depth`,
+and a module within the caller's ceiling but deeper than 4096 still
+encodes even though the default decoder refuses it. Canonicalization
+may add up to one
 node per interpolated locator part (promotion, ยง6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
 (kind "nodes"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other

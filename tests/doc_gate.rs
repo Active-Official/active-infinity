@@ -3982,6 +3982,13 @@ fn assert_encode_side_refusal_pin(flat: &str) {
     );
 }
 
+/// The carve-out/encode-claim adjacency fragment in layout.md section 11
+/// (rows 1335/1414): the carve-out sentence immediately followed by the
+/// encode-claim start, flattened (whitespace-joined, so the pin is on the
+/// words, not the line breaks). Hoisted to a const so the exactly-once pin
+/// below and the row-1416 meta-test share one fragment instead of two copies.
+const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse";
+
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4 (LOW, row 1320): the normative
 /// spec was not updated for the closed mirror (row 1307): layout.md
 /// section 11 documents the decoder charges but never stated that
@@ -4091,11 +4098,22 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         1,
         "layout spec section 11 must keep the node-arena separation clause immediately after the cap sentence, so \"this charge\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
     );
+    assert_eq!(
+        flat.matches(CARVE_OUT_ADJACENCY).count(),
+        1,
+        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at 'One slot is not yet charged:' so a negation flip fails the pin (row 1333); the fragment must occur exactly once, so a duplicate copy elsewhere in section 11 fails the pin (row 1335)"
+    );
+    // Row 1414 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F1-R1-F1,
+    // LOW): the count above defeats the flip alone and the duplicate alone,
+    // but not the combination -- flipping the visible sentence to "One slot
+    // is now charged:" and inserting one unflipped copy elsewhere leaves
+    // exactly one fragment occurrence, so the count pin stays green while
+    // section 11 visibly claims a charge both implementations omit. The
+    // negative pin below is the load-bearing piece against that combination
+    // (step zero A2 + control (ii) prove it: F==1, target test green).
     assert!(
-        flat.contains(
-            "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
-        ),
-        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at 'One slot is not yet charged:' so a negation flip fails the pin (row 1333)"
+        !flat.contains("One slot is now charged"),
+        "layout spec section 11 must not claim the constraint-enum-item `String` slot is now charged: the slot is uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), so a negation flip hidden behind a duplicate copy of the carve-out fragment fails the pin (row 1414)"
     );
     // Row 1334 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2, LOW):
     // the flattened pin above cannot see a blank line between the two

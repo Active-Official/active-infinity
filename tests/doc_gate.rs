@@ -3942,6 +3942,35 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC3 (LOW, row 1311): the two caller-limits sentences
+/// in docs/spec/layout.md section 6 (:770-779 step 5 and :829-838 prose) named
+/// only `encode_with_limits`; the canonical-proof re-encode also uses the
+/// caller's limits (`encode_into_with_opts_limits` with `validated.limits`,
+/// src/validate.rs:178-194). The proof-naming sentence is pinned here, exactly
+/// twice over the section-6 slice, so it cannot silently regress; the row-1309
+/// node-ceiling parenthetical pin is untouched (its expected string unchanged).
+#[test]
+fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 6. Canonical form")
+        .expect("layout spec has a section 6");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 7.")
+        .expect("a section 7 bounds section 6");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "The canonical proof's re-encode uses the caller's limits too: it calls `encode_into_with_opts_limits` with `validated.limits` (src/validate.rs:178-194), so an image admitted under raised ceilings is not refused by its own proof."
+        )
+        .count(),
+        2,
+        "layout spec section 6 must name the proof's caller-limits re-encode exactly twice, once per occurrence (CAND-R2-INF-ENC-02-R3-DOC3)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
 /// node-ceiling sentence in docs/spec/layout.md section 11 (:1121-1127)
 /// attributes the refusal to `check_prepared_limits` on the prepared

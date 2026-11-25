@@ -3787,6 +3787,12 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         flat.contains("charges the same decoded budget over the charged slots"),
         "layout spec section 11 must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4)"
     );
+    assert!(
+        flat.contains(
+            "the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
+        ),
+        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2)"
+    );
     assert_eq!(
         flat.matches(
             "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"

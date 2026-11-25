@@ -488,8 +488,10 @@ pub struct Limits {
     /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).
     /// The check runs before any cloning, so decoded output is bounded by
     /// this ceiling plus the node arena (`max_nodes` entries), never by a
-    /// multiple of the input size. `validate()` (no materialisation) and the
-    /// zero-copy `view` path are unaffected.
+    /// multiple of the input size. `validate_with(verify_canonical:false)`
+    /// (no materialisation) and the zero-copy view accessors are unaffected;
+    /// default `validate()` and `InfinityView::new` run the canonical proof,
+    /// whose decode leg is bounded by `max_decoded_bytes`.
     /// `encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder
     /// refuses on `max_decoded_bytes`: the encode side charges the same
     /// decoded budget over the charged slots (`check_prepared_decoded_budget`,

@@ -7,8 +7,10 @@
 //! times, and a type-enum member is charged once per `SchemaField` that
 //! names the type. (The `String` slot of each constraint enum item is not
 //! yet charged: CAND-R2-INF-DEC-03-R3-F1-R1-F1, open.)
-//! `validate()` (no materialisation) is unaffected: every image refused
-//! here still validates.
+//! `validate_with(verify_canonical:false)` (no materialisation) is
+//! unaffected: every image refused here still validates under the lenient
+//! check, while default `validate()` refuses an over-budget bomb with
+//! `Limit` -- its canonical proof decodes, bounded by `max_decoded_bytes`.
 //!
 //! The discriminating tests use a tight budget between the naive
 //! per-string charge and the true materialised size, so they fail if the
@@ -16,8 +18,8 @@
 
 use active_infinity::{
     decode, decode_with, encode, encode_with_limits, validate, validate_with, DecodeOpts,
-    InfinityModule, Inode, InterpPart, Limits, NodeId, ProvEntry, ProvValue, Provenance,
-    SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
+    InfinityModule, InfinityView, Inode, InterpPart, Limits, NodeId, ProvEntry, ProvValue,
+    Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -115,6 +117,20 @@ fn inf01_shared_string_refused_at_default_budget() {
     .expect("the bomb image is structurally valid");
     assert_limit(&validate(&image).expect_err("default validate must refuse"));
     assert_limit(&decode(&image).expect_err("default decode must refuse"));
+}
+
+#[test]
+fn inf01_view_new_refuses_bomb_at_default_budget() {
+    // Row 1341 round 2 (review round 1 finding 1, MEDIUM):
+    // `InfinityView::new` runs the canonical proof (`Validated::new` with
+    // the default `DecodeOpts`, view.rs:83-90), so the bomb is refused at
+    // construction with `Limit` -- the zero-copy accessors never get a
+    // chance to run.
+    let image = shared_string_image(5000);
+    assert_limit(
+        &InfinityView::new(&image, Limits::default())
+            .expect_err("InfinityView::new must refuse the bomb"),
+    );
 }
 
 #[test]

@@ -3192,14 +3192,29 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // doc only (its opening sentence to the field declaration) so the pin
     // fails if the sentence leaves the field doc, even if the words survive
     // elsewhere in the file.
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F1 (row 1339): the
+    // slice's left boundary used to be a whole-file `.find` of the doc's
+    // opening phrase, so a duplicate of that phrase above the field would
+    // widen the slice and keep the pin green. Anchor the slice on the
+    // field declaration instead: walk back its contiguous `///` doc lines.
     let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
-    let doc_start = layout
-        .find("Cap on the bytes `decode_validated` may materialise as owned data")
-        .expect("max_decoded_bytes field doc exists");
-    let field_at = layout[doc_start..]
+    let field_at = layout
         .find("pub max_decoded_bytes: u64")
-        .expect("max_decoded_bytes field follows its doc");
-    let field_doc = &layout[doc_start..doc_start + field_at];
+        .expect("max_decoded_bytes field exists");
+    let field_line_start = layout[..field_at].rfind('\n').map_or(0, |i| i + 1);
+    let mut doc_start = field_line_start;
+    while doc_start > 0 {
+        let prev_line_start = layout[..doc_start - 1].rfind('\n').map_or(0, |i| i + 1);
+        if layout[prev_line_start..doc_start]
+            .trim_start()
+            .starts_with("///")
+        {
+            doc_start = prev_line_start;
+        } else {
+            break;
+        }
+    }
+    let field_doc = &layout[doc_start..field_line_start];
     let flat = field_doc
         .replace("///", " ")
         .split_whitespace()

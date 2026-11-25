@@ -768,6 +768,39 @@ fn r2_inf_enc02_annotations_small_limit() {
 }
 
 #[test]
+fn r2_inf_enc02_duplicate_annotations_deduped_before_max_annotations() {
+    // CAND-R2-INF-ENC-02-R3-DOC4 (LOW, row 1312): the enforced
+    // `max_annotations` quantity is the canonical (deduped) annotation
+    // table, not the module's input list: `prepare_with_limits` dedupes
+    // annotations (`sorted_annotations`, src/canonical.rs:702/:738/:1287)
+    // before `check_prepared_limits` checks `prepared.annotations.len()`
+    // (src/canonical.rs:1416-1420). 5,000 identical annotations under
+    // `Limits::strict()` (max_annotations 4096, src/layout.rs:572)
+    // therefore encode `Ok` with a 1-entry emitted table; a decoded
+    // image can never carry duplicates, so this pins a local-caller-cost
+    // property only.
+    let mut m = InfinityModule::new();
+    let node = m.push(Inode::Null);
+    m.set_root(Some(node));
+    for _ in 0..5000 {
+        m.annotate(node, AnnotationKind::Intent("same intent".to_string()));
+    }
+    assert_eq!(
+        m.annotations().len(),
+        5000,
+        "CAND-R2-INF-ENC-02-R3-DOC4: input list holds 5000 annotations"
+    );
+    let bytes = encode_with_limits(&m, Limits::strict()).expect(
+        "CAND-R2-INF-ENC-02-R3-DOC4: 5000 identical annotations fit a max_annotations of 4096 because the canonical table holds 1",
+    );
+    assert_eq!(
+        span_count(&bytes, Section::Annotations),
+        1,
+        "CAND-R2-INF-ENC-02-R3-DOC4: emitted annotation table holds the 1 deduped entry"
+    );
+}
+
+#[test]
 fn r2_inf_enc02_units_small_limit() {
     let mut m = InfinityModule::new();
     let mut quantities = Vec::with_capacity(5);

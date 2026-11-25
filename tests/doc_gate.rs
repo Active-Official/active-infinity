@@ -3971,6 +3971,41 @@ fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC4 (LOW, row 1312): the `max_annotations`
+/// sentence in docs/spec/layout.md section 6 (:877-878) said "a module
+/// past the caller's `max_annotations` ceiling is refused at encode",
+/// but the enforced quantity is the canonical (deduped) annotation
+/// table, not the module's input list: `prepare_with_limits` dedupes
+/// annotations (`sorted_annotations`, src/canonical.rs:702/:738/:1287)
+/// before `check_prepared_limits` checks `prepared.annotations.len()`
+/// (src/canonical.rs:1416-1420). The "canonical annotation table"
+/// wording is pinned here, exactly once over the section-6 slice, so it
+/// cannot silently regress. The existing pin on this paragraph is
+/// untouched: its two substrings survive the reword byte-identical.
+/// (The 128-edge-cap and total-bytes wordings in the same paragraph are
+/// other rows' territory and are not pinned here.)
+#[test]
+fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 6. Canonical form")
+        .expect("layout spec has a section 6");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 7.")
+        .expect("a section 7 bounds section 6");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "a module whose *canonical* annotation table is past the caller's `max_annotations` ceiling is refused at encode, not encoded"
+        )
+        .count(),
+        1,
+        "layout spec section 6 must state that the max_annotations ceiling applies to the canonical annotation table (CAND-R2-INF-ENC-02-R3-DOC4)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
 /// node-ceiling sentence in docs/spec/layout.md section 11 (:1121-1127)
 /// attributes the refusal to `check_prepared_limits` on the prepared

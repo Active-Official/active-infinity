@@ -874,7 +874,7 @@ does not raise it. This agreement covers the annotation graph only:
 `Limits::max_total_bytes` (via `check_total_bytes`) before the image
 is allocated -- on the default path the caller's profile is
 `Limits::default()`, and under `encode_with_limits` it is the limits
-the caller passed -- so a module past the caller's `max_annotations`
+the caller passed -- so a module whose *canonical* annotation table is past the caller's `max_annotations`
 ceiling is refused at encode, not encoded: the 128-edge cap is fixed
 regardless of profile, while every other ceiling is enforced under
 the profile each side was given -- so an image this encoder produces

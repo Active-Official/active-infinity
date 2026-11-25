@@ -3931,6 +3931,31 @@ fn section_11(spec: &str) -> &str {
     &section[..end]
 }
 
+/// The whole normative encode-side refusal sentence in layout.md section 11,
+/// flattened (whitespace-joined, so the pin is on the words, not the line
+/// breaks). The scope clause is part of the sentence itself: detaching it --
+/// deleting it from the sentence and restating it anywhere else in section 11
+/// -- used to keep the gate green, because the refusal fragment and the scope
+/// clause were pinned by two independent `contains` checks (row 1326,
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2).
+const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns decodes under `decode_with` with the same `limits`.";
+
+/// Pin the whole encode-side refusal sentence as one flattened fragment, and
+/// exactly once. Shared by the gate test below and the detachment meta-test,
+/// so the meta-test replays the gate's actual pin rather than a copy:
+/// reverting this pin to the old independent checks makes the meta-test fail.
+fn assert_encode_side_refusal_pin(flat: &str) {
+    assert!(
+        flat.contains(ENCODE_SIDE_REFUSAL_SENTENCE),
+        "layout spec section 11 must state the encode-side refusal as one sentence, with the scope clause tied to the refusal (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+    );
+    assert_eq!(
+        flat.matches(ENCODE_SIDE_REFUSAL_SENTENCE).count(),
+        1,
+        "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4 (LOW, row 1320): the normative
 /// spec was not updated for the closed mirror (row 1307): layout.md
 /// section 11 documents the decoder charges but never stated that
@@ -3945,6 +3970,15 @@ fn section_11(spec: &str) -> &str {
 /// (heading "## 11. Limits" to the next "\n## 12."), so the pin fails if
 /// the sentence leaves section 11 even if the words survive elsewhere in
 /// the spec (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1, row 1321).
+/// Row 1326 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2, LOW):
+/// the scope clause used to be pinned by its own independent `contains`
+/// check, so deleting it from the sentence and restating it anywhere else
+/// in section 11 kept the gate green while section 11 carried an unscoped
+/// (overclaiming) refusal sentence. The pin is now the whole sentence as
+/// one flattened fragment, exactly once (see
+/// `assert_encode_side_refusal_pin`); the carve-out adjacency assertion
+/// below is untouched -- it guards a different property (the carve-out's
+/// position, not the scope clause).
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -3954,30 +3988,76 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     // (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1, row 1321).
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        flat.contains(
-            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
-        ),
-        "layout spec section 11 must state that encode_with_limits/encode refuse what the same-profile decoder refuses on max_decoded_bytes (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4)"
-    );
-    assert!(
-        flat.contains("charges the same decoded budget over the charged slots"),
-        "layout spec section 11 must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4)"
-    );
+    assert_encode_side_refusal_pin(&flat);
     assert!(
         flat.contains(
             "the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
         ),
         "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2)"
     );
-    assert_eq!(
-        flat.matches(
-            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
-        )
-        .count(),
-        1,
-        "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1)"
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2 (LOW, row 1326):
+/// meta-test for the whole-sentence refusal pin. The row-1321 reviewer
+/// proved the old pin blind by detachment: delete the scope clause from
+/// the normative sentence and restate it anywhere else in section 11, and
+/// both old independent `contains` checks stay green. This test replays
+/// that mutation in memory, on the real spec read from disk: the section-11
+/// slice is flattened, the sentence is replaced by its unscoped form
+/// (refusal fragment only, closed with a period), and the scope clause is
+/// restated as its own sentence at the end of section 11. The mutated
+/// section is rebuilt into a synthetic spec and re-sliced with the same
+/// `section_11` helper the gate uses. The test asserts the mutation is
+/// exactly the detachment case -- the refusal fragment and the scope clause
+/// are both still present, so the old pin would stay green -- and then runs
+/// the gate's actual pin on the mutated slice, expecting it to panic: the
+/// whole-sentence fragment is absent. With the old pin restored this test
+/// FAILS (no panic); with the pin in place it passes.
+#[test]
+#[should_panic(expected = "must state the encode-side refusal as one sentence")]
+fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unscoped =
+        "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`.";
+    let restated = "The encode side charges the same decoded budget over the charged slots.";
+    let mutated_flat = flat.replacen(ENCODE_SIDE_REFUSAL_SENTENCE, unscoped, 1);
+    assert_ne!(
+        mutated_flat, flat,
+        "the mutation must replace the normative sentence in the section-11 slice"
     );
+    assert!(
+        mutated_flat.contains(unscoped),
+        "the mutated slice must carry the unscoped refusal sentence"
+    );
+    let mutated_flat = format!("{mutated_flat} {restated}");
+    assert!(
+        mutated_flat.contains(restated),
+        "the mutated slice must restate the scope clause in section 11"
+    );
+    // Rebuild a synthetic spec carrying the mutated section 11, and slice
+    // it with the same helper the gate uses.
+    let mutated_spec = format!("# Layout\n\n## 11. Limits\n\n{mutated_flat}\n\n## 12. Next\n");
+    let mutated_section = section_11(&mutated_spec);
+    let mutated = mutated_section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The old pin stays green on this mutation: both old fragments survive
+    // the detachment, which is exactly the defect the row records.
+    assert!(
+        mutated.contains(
+            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "the mutated slice must still contain the refusal fragment (old pin stays green)"
+    );
+    assert!(
+        mutated.contains("charges the same decoded budget over the charged slots"),
+        "the mutated slice must still contain the scope clause (old pin stays green)"
+    );
+    // The gate's pin must fail: the whole-sentence fragment is absent.
+    assert_encode_side_refusal_pin(&mutated);
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1 (LOW, row 1325):

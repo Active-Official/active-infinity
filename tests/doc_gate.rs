@@ -4094,6 +4094,45 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F3 (LOW, row 1327):
+/// meta-test for the section-11 slicing itself. The row-1321 reviewer
+/// (finding F3) proved the slicing unpinned: replacing the end boundary
+/// with `unwrap_or(section.len())` (or dropping the slice) leaves the
+/// gate's three assertions passing, so a future edit that breaks the
+/// slice bounds is invisible to the suite. This test feeds synthetic
+/// specs to the `section_11` helper directly: the normative sentence
+/// only in section 12 must NOT reach the slice (case 1), and the same
+/// sentence in section 11 MUST (case 2, via the gate's actual pin).
+/// With the end boundary broken this test FAILS (the section-12-only
+/// sentence leaks into the slice); with the slicing intact it passes.
+/// The extraction half of the row's minimal fix was already done by row
+/// 1325 (the `section_11` helper); this test is the missing half. It
+/// does NOT add the row-1397 end-boundary assertion to the 1325
+/// meta-test -- that is a different, smaller assertion in a different
+/// test, filed separately.
+#[test]
+fn layout_spec_section_11_slice_excludes_sentence_only_in_section_12() {
+    // Case 1: the normative sentence lives ONLY in section 12. The
+    // section-11 slice must not contain it.
+    let only_in_12 = format!(
+        "# Layout\n\n## 11. Limits\n\nThis section intentionally left empty.\n\n## 12. Next\n\n{ENCODE_SIDE_REFUSAL_SENTENCE}\n"
+    );
+    let section = section_11(&only_in_12);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains(ENCODE_SIDE_REFUSAL_SENTENCE),
+        "the section-11 slice must not contain the refusal sentence when it appears only in section 12 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F3)"
+    );
+    // Case 2: the same sentence in section 11. The slice must contain
+    // it, and the gate's actual pin must pass on it.
+    let in_11 = format!(
+        "# Layout\n\n## 11. Limits\n\n{ENCODE_SIDE_REFUSAL_SENTENCE}\n\n## 12. Next\n\nUnrelated.\n"
+    );
+    let section = section_11(&in_11);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_encode_side_refusal_pin(&flat);
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to
 /// state unconditionally that a module at the node ceiling whose promotion
 /// would exceed it "is therefore refused at encode with `infinity/limit`

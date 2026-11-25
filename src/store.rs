@@ -9,9 +9,10 @@
 //! The store directory is trusted to hold objects, not to authenticate its
 //! readers: it is created `0700` and objects are written `0600` on Unix, but a
 //! local user who can already see the directory can read every image, secrets
-//! included. A failed lookup is also an existence oracle, so a service in front
-//! of a store must map every `infinity/store` failure to one response instead of
-//! forwarding [`std::fmt::Display`].
+//! included. A failed get has one message; contains, len, and the success bit
+//! remain existence signals. A service in front of a store must map every
+//! `infinity/store` failure to one response instead of forwarding
+//! [`std::fmt::Display`].
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -49,8 +50,10 @@ pub struct Store {
     /// to read or write above its own ceiling.
     limits: Limits,
     /// Device/inode captured when the store was opened (Unix only; see
-    /// [`root_identity`]). Every write re-checks it: a root swapped for a
-    /// symlink or another directory after validation must not receive objects.
+    /// [`root_identity`]). Every write re-checks it: once before the scratch
+    /// file is created, once after it is created and before any byte is
+    /// written, and once before the commit -- a root swapped for a symlink
+    /// or another directory after validation must not receive objects.
     /// On non-Unix the root pin ([`Store::pin`]) does the same job.
     root_id: Option<(u64, u64)>,
     /// Blake3 digest of the root pin token (non-Unix only). Windows has no
@@ -72,6 +75,13 @@ impl Store {
     ///
     /// A root that is a symbolic link or not a directory is refused: following
     /// a link would let whoever controls the link choose where objects land.
+    /// On Windows this includes junctions: the standard library reports a
+    /// junction (a mount-point reparse point) as a symbolic link, so a
+    /// junction root is refused the same way (CAND-R2-INF-CLI03-R3-F3-R1-A4).
+    /// A root `open` creates is checked again after creation with the same
+    /// checks, so a link or a writable directory planted while it was being
+    /// created is refused the same way, and a root that cannot be inspected
+    /// after creation is an error rather than an empty identity.
     /// The directory is created owner-only on Unix. On non-Unix the store
     /// also pins its root with a token file (`.active-store-pin`) created at
     /// open: every write re-checks it, so a directory swapped in at the same
@@ -102,25 +112,26 @@ impl Store {
         limits.check()?;
         let root = root.into();
         let identity = match fs::symlink_metadata(&root) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(Error::Store("store root is a symbolic link"));
-                }
-                if !meta.is_dir() {
-                    return Err(Error::Store("store root is not a directory"));
-                }
-                if is_group_or_world_writable(&meta) {
-                    // Anyone who can write the directory can plant or replace
-                    // objects; a shared store is not a store.
-                    return Err(Error::Store("store root is group- or world-writable"));
-                }
-                root_identity(&meta)
-            }
+            Ok(meta) => validate_root_metadata(&meta)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 create_store_dir(&root)?;
-                fs::symlink_metadata(&root)
-                    .ok()
-                    .and_then(|meta| root_identity(&meta))
+                // The root was just created: re-run the same validation on
+                // what is actually there now. A link, a non-directory, or
+                // a group- or world-writable directory planted between the
+                // first check and the creation is refused the same way, a
+                // metadata failure after creation is an error instead of
+                // an empty identity, and on Unix a root whose identity
+                // cannot be established is refused: an empty `root_id`
+                // leaves `ensure_root` unable to detect a later directory
+                // swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
+                // The re-validation is the mode-bit check only: it cannot
+                // see an inheritable non-POSIX ACL copied from the parent
+                // onto the created root (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5),
+                // so an ACL-broadened created root is accepted; the spec
+                // states the residual (docs/spec/store.md).
+                let meta = fs::symlink_metadata(&root)
+                    .map_err(|_| Error::Store("cannot inspect store directory"))?;
+                validate_root_metadata(&meta)?
             }
             Err(_) => return Err(Error::Store("cannot inspect store directory")),
         };
@@ -176,7 +187,6 @@ impl Store {
     /// re-encodes differently would otherwise get a second key for one logical
     /// module, and a signature over it would bind bytes nobody can reproduce.
     pub fn put(&self, image: &[u8]) -> Result<[u8; 32]> {
-        let limit = self.object_limit();
         let meta = validate_canonical(image, self.limits)?;
         let hash = meta.content_hash;
         let path = self.path_for(&hash);
@@ -185,12 +195,19 @@ impl Store {
                 if !existing.is_file() {
                     return Err(Error::Store("object path is not a regular file"));
                 }
-                // Read through the same bound as `get`: a planted oversized
-                // file must not be pulled into memory to compare it.
+                // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3: compare lengths
+                // from metadata first. A planted occupant exactly at the
+                // ceiling used to be read in full (1 GiB allocated and
+                // read per put) before the comparison; a length mismatch
+                // now refuses without reading, and an equal length reads
+                // under the image's own length, never the store ceiling.
                 // An occupant's size or content is store state, not the
                 // caller's input: report one store code so a caller cannot
                 // distinguish absent, oversized and mismatched objects.
-                let stored = read_bounded(&path, limit)
+                if existing.len() != image.len() as u64 {
+                    return Err(Error::Store("object exists with different bytes"));
+                }
+                let stored = read_bounded(&path, image.len() as u64)
                     .map_err(|_| Error::Store("object exists with different bytes"))?;
                 if stored == image {
                     return Ok(hash);
@@ -200,7 +217,7 @@ impl Store {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(_) => return Err(Error::Store("cannot inspect object")),
         }
-        self.store_bytes(&path, image, limit)?;
+        self.store_bytes(&path, image)?;
         Ok(hash)
     }
 
@@ -249,7 +266,10 @@ impl Store {
     /// Whether the store contains a regular object file for this hash.
     ///
     /// This is a snapshot: a `contains` answer does not reserve the object, so
-    /// a later `get` can still fail. It never reports a symbolic link or a
+    /// a later `get` can still fail. It answers from the name alone and does
+    /// not read or validate the bytes, so a planted file that is not a valid
+    /// image still answers `true`; only `get` proves the bytes are the
+    /// canonical image for this hash. It never reports a symbolic link or a
     /// directory as an object.
     pub fn contains(&self, hash: &[u8; 32]) -> bool {
         fs::symlink_metadata(self.path_for(hash)).is_ok_and(|meta| meta.is_file())
@@ -270,11 +290,7 @@ impl Store {
         signed.verify()?;
         let hash = self.put(&signed.image)?;
         let path = self.path_for_signature(&hash);
-        self.store_bytes(
-            &path,
-            &signed.to_bytes(),
-            self.object_limit().saturating_add(SIGNATURE_OVERHEAD),
-        )?;
+        self.store_bytes(&path, &signed.to_bytes())?;
         Ok(hash)
     }
 
@@ -419,20 +435,36 @@ impl Store {
 
     /// Write `bytes` to a fresh scratch file and commit it at `dest` without
     /// replacing an existing object.
-    fn store_bytes(&self, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    fn store_bytes(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
         self.ensure_root()?;
         let name = dest
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(Error::Store("invalid object name"))?;
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeScratch);
         let (mut file, temp) = self.scratch_file(name)?;
+        // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the root was checked once,
+        // before the scratch file was created. A root swapped in between
+        // -- an attacker with write access to the parent -- would receive
+        // the bytes, so re-check it now, before any byte is written. On
+        // failure drop the handle, remove the temp, and refuse the write.
+        // The temp holds no bytes yet, so nothing is lost if its path no
+        // longer resolves (a rename moved its directory away).
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::AfterScratch);
+        if let Err(error) = self.ensure_root() {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
-        drop(file);
         if written.is_err() {
+            drop(file);
             let _ = fs::remove_file(&temp);
             return Err(Error::Store("cannot write object"));
         }
-        self.commit(&temp, dest, bytes, limit)
+        self.commit(file, &temp, dest, bytes)
     }
 
     /// Create a new scratch file under the store root.
@@ -459,13 +491,37 @@ impl Store {
     /// Give the scratch file its final name without clobbering an existing
     /// object.
     ///
+    /// The scratch file arrives still open: the pre-commit re-check runs
+    /// first (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6), and the handle is
+    /// dropped before the link/rename below.
+    ///
     /// A hard link is the atomic no-replace primitive that both Unix and
     /// Windows provide. Filesystems without hard links fall back to a rename
-    /// guarded by an existence check (`commit_fallback`): the scratch file
-    /// already holds the complete, synced bytes, so one atomic rename
-    /// publishes it and a reader never observes a partial object at the
-    /// final name.
-    fn commit(&self, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    /// guarded by an existence check (`commit_fallback`) for object paths
+    /// only -- envelope paths fail closed there (see `commit_fallback`).
+    /// The scratch file already holds the complete, synced bytes, so one
+    /// atomic rename publishes it and a reader never observes a partial
+    /// object at the final name.
+    fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
+        // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
+        // synced, but the root may have been swapped since the
+        // post-scratch re-check. Re-check it before publishing: on
+        // failure truncate the scratch file through its still-open
+        // handle (its path may no longer resolve -- a rename moved its
+        // directory away), drop the handle, remove the temp, and refuse
+        // the commit. The window between this check and the link itself
+        // remains (see docs/spec/store.md): the check and the publish
+        // are two calls, not one atomic step. The handle is dropped
+        // before the link/rename below, exactly as before.
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeCommit);
+        if let Err(error) = self.ensure_root() {
+            let _ = file.set_len(0);
+            drop(file);
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        drop(file);
         match fs::hard_link(temp, dest) {
             Ok(()) => {
                 let _ = fs::remove_file(temp);
@@ -473,13 +529,13 @@ impl Store {
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
             Err(_) if dest.exists() => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
-            Err(_) => self.commit_fallback(temp, dest, bytes, limit),
+            Err(_) => self.commit_fallback(temp, dest, bytes),
         }
     }
 
@@ -488,25 +544,54 @@ impl Store {
     /// The scratch file already holds the complete, synced bytes
     /// (`store_bytes` wrote and synced them before calling `commit`), so
     /// this only renames it into place — no second write, and no window in
-    /// which a reader can observe a partial object at the final name. The
-    /// existence check keeps the no-replace rule for the normal case. The
-    /// residual window (an object planted between the check and the rename)
-    /// is replaced by the rename on Unix; that can only substitute bytes
-    /// this store verified for this hash — the image, or a verified envelope
-    /// over it — and a reader validates whatever it finds, so the
-    /// replacement converges the store instead of corrupting it. On Windows
-    /// the rename itself refuses an existing destination, so there the
-    /// window does not exist.
-    fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
+    /// which a reader can observe a partial object at the final name.
+    ///
+    /// The rename fallback is restricted to content-addressed object paths
+    /// (`<64 hex>.ainf`): the bytes at such a name are identical by hash,
+    /// so a replacement in the residual window converges the store
+    /// instead of corrupting it, and a reader validates whatever it
+    /// finds. Envelope paths (`<64 hex>.sig`) are NOT content-addressed
+    /// -- two envelopes over one image differ -- so a replacement there
+    /// would silently substitute one valid envelope for another,
+    /// violating the one-envelope rule (docs/spec/store.md). No atomic
+    /// no-replace rename exists in stable std (see below), so an
+    /// envelope commit on a filesystem without hard links fails closed
+    /// with `infinity/store` instead of renaming. On a filesystem with
+    /// hard links this arm is never reached and `put_signed` is
+    /// unaffected.
+    ///
+    /// The existence check keeps the no-replace rule for the normal case.
+    /// The residual window (an object planted between the check and the
+    /// rename) is replaced by the rename on Unix AND on Windows:
+    /// `std::fs::rename` is `MoveFileExW` with
+    /// `MOVEFILE_REPLACE_EXISTING` on Windows (std
+    /// `sys/fs/windows.rs:1305-1306`, rustc 1.100.0; the
+    /// `ERROR_ACCESS_DENIED` fallback uses `SetFileInformationByHandle`
+    /// with `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`), so the old comment
+    /// claiming the Windows rename refuses an existing destination was
+    /// wrong (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+    fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         if dest.exists() {
             let _ = fs::remove_file(temp);
-            return self.compare_existing(dest, bytes, limit);
+            return self.compare_existing(dest, bytes);
+        }
+        #[cfg(test)]
+        invoke_store_test_hook(StoreTestHookPoint::BeforeFallbackRename);
+        if is_envelope_path(dest) {
+            // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4: no atomic
+            // no-replace publish exists for envelopes on a filesystem
+            // without hard links (see the doc comment above), so fail
+            // closed rather than let the rename below replace a raced
+            // envelope. The scratch file is removed, exactly as on
+            // every other refusal in this function.
+            let _ = fs::remove_file(temp);
+            return Err(Error::Store("cannot commit object"));
         }
         match fs::rename(temp, dest) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
-                self.compare_existing(dest, bytes, limit)
+                self.compare_existing(dest, bytes)
             }
             Err(_) => {
                 let _ = fs::remove_file(temp);
@@ -516,8 +601,21 @@ impl Store {
     }
 
     /// A raced or pre-existing object is accepted only when it is byte-identical.
-    fn compare_existing(&self, dest: &Path, bytes: &[u8], limit: u64) -> Result<()> {
-        let existing = read_bounded(dest, limit)
+    ///
+    /// Lengths are compared from metadata first
+    /// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3): a planted occupant exactly at
+    /// the ceiling used to be read in full before the comparison; a mismatch
+    /// now refuses without reading, and an equal length reads under
+    /// `bytes.len()`, never the store ceiling. `bytes` was validated
+    /// against this handle's limits by its caller, so its length is the
+    /// exact bound -- no ceiling parameter is needed.
+    fn compare_existing(&self, dest: &Path, bytes: &[u8]) -> Result<()> {
+        let meta = fs::symlink_metadata(dest)
+            .map_err(|_| Error::Store("object exists with different bytes"))?;
+        if meta.len() != bytes.len() as u64 {
+            return Err(Error::Store("object exists with different bytes"));
+        }
+        let existing = read_bounded(dest, bytes.len() as u64)
             .map_err(|_| Error::Store("object exists with different bytes"))?;
         if existing == bytes {
             Ok(())
@@ -563,6 +661,33 @@ impl Store {
             }
         }
     }
+}
+
+/// The checks every store root must pass, whether it already existed or
+/// was just created: not a symbolic link, a directory, and not writable
+/// by anyone but its owner. Returns the root's stable identity; on Unix
+/// that identity must always be present — a created root whose identity
+/// cannot be established is refused rather than opened with an empty
+/// `root_id`, which would leave `ensure_root` unable to detect a later
+/// directory swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
+fn validate_root_metadata(meta: &fs::Metadata) -> Result<Option<(u64, u64)>> {
+    if meta.file_type().is_symlink() {
+        return Err(Error::Store("store root is a symbolic link"));
+    }
+    if !meta.is_dir() {
+        return Err(Error::Store("store root is not a directory"));
+    }
+    if is_group_or_world_writable(meta) {
+        // Anyone who can write the directory can plant or replace
+        // objects; a shared store is not a store.
+        return Err(Error::Store("store root is group- or world-writable"));
+    }
+    let identity = root_identity(meta);
+    #[cfg(unix)]
+    if identity.is_none() {
+        return Err(Error::Store("cannot identify store directory"));
+    }
+    Ok(identity)
 }
 
 /// A stable identity for the store directory, when the platform exposes one.
@@ -733,6 +858,28 @@ fn scratch_seed() -> u64 {
         ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+// Test-only count of content reads through `read_bounded`
+// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3).
+//
+// `#[cfg(test)]`: compiled out of every shipped build. Thread-local so
+// parallel lib tests on other threads cannot pollute a test's
+// before/after delta: `put` reads synchronously on the calling thread,
+// so a delta of 0 across a `put` proves that `put` read nothing.
+// Incremented immediately before `read_to_end`, i.e. after the metadata
+// size check -- a refusal from metadata does not count as a read, and a
+// control that reads (an identical occupant) increments it by exactly
+// one.
+#[cfg(test)]
+thread_local! {
+    static READ_BOUNDED_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read count on this thread (see `READ_BOUNDED_READS`).
+#[cfg(test)]
+fn read_bounded_reads() -> u64 {
+    READ_BOUNDED_READS.with(|count| count.get())
+}
+
 /// Read a regular file no larger than `limit`, refusing links and directories.
 ///
 /// The size is checked from metadata before any allocation, and the read is
@@ -772,6 +919,8 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         .unwrap_or(usize::MAX)
         .min(1 << 20);
     let mut bytes = Vec::with_capacity(reserve);
+    #[cfg(test)]
+    READ_BOUNDED_READS.with(|count| count.set(count.get() + 1));
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Store("cannot read object"))?;
@@ -849,6 +998,20 @@ fn is_scratch_name(name: &str) -> bool {
     }
 }
 
+/// An envelope path (`<64 hex>.sig`): the name `store_bytes` is called
+/// with for a detached signature envelope (`path_for_signature`). An
+/// envelope is not content-addressed, so the rename fallback must never
+/// publish over one (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4). The suffix
+/// rule is deliberately conservative: any `.sig` name fails closed,
+/// never only a well-formed one; `store_bytes` is only ever called
+/// with a `<64 hex>.sig` envelope or a `<64 hex>.ainf` object, so the
+/// conservative rule costs nothing in production.
+fn is_envelope_path(dest: &Path) -> bool {
+    dest.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".sig"))
+}
+
 /// The inner name of a scratch file: an object name (`<64 hex>.ainf`) or an
 /// envelope name (`<64 hex>.sig`).
 fn is_scratch_inner(inner: &str) -> bool {
@@ -888,9 +1051,67 @@ fn store_read_fault(_error: Error) -> Error {
     Error::Store("object is absent or unreadable")
 }
 
+/// Test-only hook points in the write path
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6).
+///
+/// The hook is `#[cfg(test)]`: it is compiled out of every shipped build
+/// and exists only in the unit-test binary, so it cannot affect production
+/// behaviour. The deterministic swap tests arm it to swap the store root
+/// at one point of a write and prove the re-checks refuse the write
+/// before any byte lands in the swapped directory (see
+/// `store_bytes_root_swap_tests` below).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreTestHookPoint {
+    /// After the first `ensure_root`, before the scratch file is created.
+    BeforeScratch,
+    /// After the scratch file is created, before the second `ensure_root`.
+    AfterScratch,
+    /// At the top of `commit`, before the pre-commit `ensure_root`.
+    BeforeCommit,
+    /// In `commit_fallback`, after the `dest.exists()` check and
+    /// before the envelope fail-closed return / the rename
+    /// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+    BeforeFallbackRename,
+}
+
+/// A test hook: called with the hook point when armed. Factored into
+/// a `type` alias so the static below stays a simple type (clippy
+/// `type_complexity`).
+#[cfg(test)]
+type StoreTestHook = Box<dyn Fn(StoreTestHookPoint) + Send + Sync>;
+
+/// The armed test hook, if any. One hook only: the hook tests hold
+/// the serial lock below for their whole arming, so two of them never
+/// arm it at once, and every hook test clears it before its write
+/// returns (a hook left armed by a panicking test is overwritten by
+/// the next hook test before its write runs).
+#[cfg(test)]
+static STORE_TEST_HOOK: std::sync::Mutex<Option<StoreTestHook>> = std::sync::Mutex::new(None);
+
+/// Serialises the hook tests: the hook is process-global, so two hook
+/// tests must never arm it at once. Each hook test holds this lock for
+/// its whole body.
+#[cfg(test)]
+static STORE_TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run the armed test hook at `point`, if one is armed. A poisoned lock
+/// (a hook closure that panicked) is recovered: the panic already failed
+/// the test that armed it, and the hook must not wedge later tests.
+#[cfg(test)]
+fn invoke_store_test_hook(point: StoreTestHookPoint) {
+    let guard = STORE_TEST_HOOK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hook) = guard.as_ref() {
+        hook(point);
+    }
+}
+
 #[cfg(test)]
 mod commit_fallback_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn store() -> (tempfile::TempDir, Store) {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -907,11 +1128,19 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_publishes_the_complete_scratch_file() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = b"complete object bytes";
         let temp = scratch(&directory, bytes);
         let dest = directory.path().join("object.ainf");
         store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect("fallback commit");
         assert!(!temp.exists(), "scratch file is moved, not copied");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
@@ -920,12 +1149,20 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_refuses_to_replace_a_different_object() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dest = directory.path().join("object.ainf");
         std::fs::write(&dest, b"planted different bytes").expect("plant occupant");
         let bytes = b"new object bytes";
         let temp = scratch(&directory, bytes);
         let error = store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect_err("a different occupant must be refused");
         assert_eq!(error.code(), "infinity/store");
         assert_eq!(
@@ -938,13 +1175,715 @@ mod commit_fallback_tests {
     #[test]
     fn fallback_accepts_an_identical_existing_object() {
         let (directory, store) = store();
+        // The `BeforeFallbackRename` hook tests arm a
+        // process-global hook: hold the serial lock for this
+        // whole body so this test's `commit_fallback` call
+        // cannot fire a hook armed by a concurrent new test
+        // (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bytes = b"already stored bytes";
         let dest = directory.path().join("object.ainf");
         std::fs::write(&dest, bytes).expect("plant occupant");
         let temp = scratch(&directory, bytes);
         store
-            .commit_fallback(&temp, &dest, bytes, 1024)
+            .commit_fallback(&temp, &dest, bytes)
             .expect("an identical occupant is a deduplicated no-op");
         assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+    }
+
+    /// Run one `commit_fallback` with the `BeforeFallbackRename`
+    /// hook armed: when it fires it plants `plant` at `dest` (if
+    /// `Some`) and counts the firing. Returns the commit result
+    /// and the firing count. The serial lock is held for the whole
+    /// arming: the hook is process-global, so two hook tests must
+    /// never arm it at once (see `run_swapped_write`). The hook is
+    /// cleared before returning, even when the commit errors.
+    fn run_fallback_with_plant(
+        store: &Store,
+        temp: &Path,
+        dest: &Path,
+        bytes: &[u8],
+        plant: Option<&[u8]>,
+    ) -> (Result<()>, usize) {
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let firings = Arc::new(AtomicUsize::new(0));
+        let dest_owned = dest.to_path_buf();
+        let plant_owned = plant.map(|b| b.to_vec());
+        let firings_hook = Arc::clone(&firings);
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeFallbackRename {
+                firings_hook.fetch_add(1, Ordering::SeqCst);
+                if let Some(planted) = &plant_owned {
+                    std::fs::write(&dest_owned, planted).expect("plant dest in the window");
+                }
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let result = store.commit_fallback(temp, dest, bytes);
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        (result, firings.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn fallback_fails_closed_for_an_envelope_planted_in_the_window() {
+        // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4: the reviewer asked
+        // for exactly this test -- a hook that creates dest
+        // between the existence check and the rename, asserting
+        // the destination is not replaced. On unfixed bytes the
+        // rename replaces the planted envelope (on Windows too:
+        // `fs::rename` is `MoveFileExW` with
+        // `MOVEFILE_REPLACE_EXISTING`); on fixed bytes the
+        // envelope path fails closed before any rename.
+        let (directory, store) = store();
+        let bytes = b"new envelope bytes";
+        let planted = b"planted envelope bytes";
+        let dest = directory.path().join("object.sig");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(planted));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        assert_eq!(
+            std::fs::read(&dest).expect("read dest"),
+            planted,
+            "the raced envelope must not be replaced"
+        );
+        let error = result.expect_err("a raced envelope must fail closed");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(!temp.exists(), "the scratch file is removed");
+    }
+
+    #[test]
+    fn fallback_fails_closed_for_an_envelope_even_when_uncontested() {
+        // The fail-closed arm is not conditional on a race being
+        // observed: on a filesystem without hard links no atomic
+        // no-replace publish exists for envelopes at all, so even
+        // an uncontested envelope commit fails closed with
+        // `infinity/store` and publishes nothing. On a filesystem
+        // with hard links this path is never reached and
+        // `put_signed` is unaffected.
+        let (directory, store) = store();
+        let bytes = b"envelope bytes";
+        let dest = directory.path().join("object.sig");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, None);
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        assert!(
+            !dest.exists(),
+            "an uncontested envelope must not be published by the rename fallback"
+        );
+        let error = result.expect_err("an uncontested envelope must fail closed");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(!temp.exists(), "the scratch file is removed");
+    }
+
+    #[test]
+    fn fallback_still_publishes_an_object_planted_identical_in_the_window() {
+        // The rename fallback stays for content-addressed object
+        // paths: the bytes at the name are identical by hash, so
+        // a replacement in the window converges instead of
+        // corrupting.
+        let (directory, store) = store();
+        let bytes = b"already stored bytes";
+        let dest = directory.path().join("object.ainf");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(bytes));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        result.expect("an identical occupant in the window is a no-op");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+        assert!(!temp.exists(), "the scratch file is moved, not copied");
+    }
+
+    #[test]
+    fn fallback_replaces_a_differently_planted_object() {
+        // The object path keeps the old rename behaviour: a
+        // different occupant planted in the window is replaced.
+        // In production the bytes are the validated canonical
+        // image for that hash, so the replacement converges the
+        // store to the image (a reader validates whatever it
+        // finds); only the envelope path, whose bytes are not
+        // content-addressed, fails closed.
+        let (directory, store) = store();
+        let bytes = b"new object bytes";
+        let planted = b"planted different bytes";
+        let dest = directory.path().join("object.ainf");
+        let temp = scratch(&directory, bytes);
+        let (result, firings) = run_fallback_with_plant(&store, &temp, &dest, bytes, Some(planted));
+        assert_eq!(firings, 1, "the hook fired exactly once, in the window");
+        result.expect("the object path still publishes through the rename");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+        assert!(!temp.exists(), "the scratch file is moved, not copied");
+    }
+}
+
+#[cfg(test)]
+mod validate_root_metadata_tests {
+    use super::*;
+
+    fn metadata(path: &Path) -> fs::Metadata {
+        fs::symlink_metadata(path).expect("metadata")
+    }
+
+    #[test]
+    fn accepts_a_plain_directory_and_reports_its_identity() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::create_dir(&root).expect("create");
+        let identity =
+            validate_root_metadata(&metadata(&root)).expect("a plain directory is accepted");
+        // On Unix the identity must always be present: a root opened
+        // without one would leave `ensure_root` blind to a later swap.
+        #[cfg(unix)]
+        assert!(identity.is_some(), "a Unix root must carry an identity");
+        #[cfg(not(unix))]
+        assert!(identity.is_none(), "no stable identity exists off Unix");
+    }
+
+    #[test]
+    fn refuses_a_non_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::write(&root, b"not a directory").expect("file fixture");
+        let error =
+            validate_root_metadata(&metadata(&root)).expect_err("a non-directory is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is not a directory"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("target");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let error = validate_root_metadata(&metadata(&link)).expect_err("a symlink is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is a symbolic link"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_group_or_world_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::create_dir(&root).expect("create");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("chmod");
+        let error = validate_root_metadata(&metadata(&root))
+            .expect_err("a group- or world-writable directory is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is group- or world-writable"),
+            "{error}"
+        );
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
+        validate_root_metadata(&metadata(&root)).expect("a 0755 directory is accepted");
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A4: a Windows junction (a mount-point
+    /// reparse point) at the store root is refused. The standard library
+    /// reports a junction as a symbolic link on Windows
+    /// (`FileType::is_symlink` is a reparse-point-bit check there), so the
+    /// existing symlink branch refuses it; this test pins that behaviour
+    /// so a future `std` change that narrows `is_symlink` to the symlink
+    /// tag cannot silently open a junction root. `mklink /J` needs no
+    /// privilege, unlike a symlink.
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_junction() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("target");
+        let link = directory.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let error = validate_root_metadata(&metadata(&link)).expect_err("a junction is refused");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is a symbolic link"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod store_bytes_root_swap_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A store at `directory/store`, owning the tempdir the swap tests
+    /// use. The paths are derived from the tempdir, so the fixture
+    /// owns the only handle on it: `attacker` is the directory swapped
+    /// into place, `moved` is where the real root is renamed aside to.
+    struct SwapFixture {
+        directory: tempfile::TempDir,
+        store: Store,
+    }
+
+    impl SwapFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let attacker = directory.path().join("attacker");
+            fs::create_dir(&attacker).expect("attacker dir");
+            let root = directory.path().join("store");
+            let store = Store::open(&root).expect("store");
+            Self { directory, store }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.directory.path().join("store")
+        }
+
+        fn moved(&self) -> PathBuf {
+            self.directory.path().join("moved")
+        }
+
+        fn attacker(&self) -> PathBuf {
+            self.directory.path().join("attacker")
+        }
+
+        fn dest(&self) -> PathBuf {
+            self.root().join(format!("{}.ainf", hex32(&[0x11; 32])))
+        }
+
+        /// The byte-bearing scratch files under `dir`, if any: a write
+        /// refused by a re-check must leave none behind. A zero-byte
+        /// scratch name may remain (its directory was renamed away, so
+        /// the path-based removal cannot reach it) -- what matters is
+        /// that it holds no bytes.
+        fn byte_bearing_scratch(dir: &Path) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    if !is_scratch_name(name) {
+                        return None;
+                    }
+                    let path = entry.path();
+                    let len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                    if len > 0 {
+                        Some(path)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+
+        /// The object files under `dir`, if any: a refused write must
+        /// publish none.
+        fn objects(dir: &Path) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    if is_object_name(std::ffi::OsStr::new(name)) {
+                        Some(entry.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Rename the real root aside and move the attacker directory into
+    /// its place. Runs only where no file is open inside the root: at
+    /// BeforeScratch on every platform, and at AfterScratch /
+    /// BeforeCommit on Unix only. On Windows a rename fails while the
+    /// scratch file is open (probe: scratch/cli03l7f6/rename-probe.rs,
+    /// os error 5), so those two points break the root pin on Windows
+    /// instead (see `break_root_pin`).
+    fn swap_root(root: &Path, moved: &Path, attacker: &Path) {
+        fs::rename(root, moved).expect("move the root aside");
+        fs::rename(attacker, root).expect("move the attacker dir into place");
+    }
+
+    /// Break the Windows root pin: the pin file is the only identity
+    /// Windows checks, so removing it makes `ensure_root` refuse the
+    /// root exactly as a swapped directory would (`read_pin` returns
+    /// `None`, not the pinned digest). The directory itself is never
+    /// moved, so this arm works while the scratch file is open.
+    #[cfg(windows)]
+    fn break_root_pin(root: &Path) {
+        fs::remove_file(pin_path(root)).expect("remove the pin file");
+    }
+
+    /// Arm the hook at `point` with the swap for that point, run one
+    /// `store_bytes` write, and return the error, the number of times
+    /// the BeforeCommit hook fired, and the fixture for the assertions.
+    /// The serial lock is held for the whole arming: the hook is
+    /// process-global, so two hook tests must never arm it at once.
+    /// The commit-firings count is the arming that proves the write did
+    /// (or did not) reach commit: the BeforeCommit hook fires only
+    /// after a successful write, so a swap refused by the post-scratch
+    /// re-check must show zero firings.
+    fn run_swapped_write(point: StoreTestHookPoint) -> (Error, usize, SwapFixture) {
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = SwapFixture::new();
+        let commit_firings = Arc::new(AtomicUsize::new(0));
+        let root = fixture.root();
+        let moved = fixture.moved();
+        let attacker = fixture.attacker();
+        let firings = Arc::clone(&commit_firings);
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeCommit {
+                firings.fetch_add(1, Ordering::SeqCst);
+            }
+            if fired == point {
+                match point {
+                    StoreTestHookPoint::BeforeScratch => {
+                        swap_root(&root, &moved, &attacker);
+                    }
+                    StoreTestHookPoint::AfterScratch | StoreTestHookPoint::BeforeCommit => {
+                        #[cfg(unix)]
+                        swap_root(&root, &moved, &attacker);
+                        #[cfg(windows)]
+                        break_root_pin(&root);
+                    }
+                    StoreTestHookPoint::BeforeFallbackRename => {
+                        unreachable!("run_swapped_write never arms BeforeFallbackRename");
+                    }
+                }
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let error = fixture
+            .store
+            .store_bytes(&fixture.dest(), b"swap-test object bytes")
+            .expect_err("a swapped root must be refused");
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        (error, commit_firings.load(Ordering::SeqCst), fixture)
+    }
+
+    /// A refused write: the error is `infinity/store` naming the root
+    /// change, the write reached commit exactly `want_firings` times,
+    /// and no object or byte-bearing scratch file lands in either
+    /// directory.
+    fn assert_refused(
+        error: &Error,
+        commit_firings: usize,
+        want_firings: usize,
+        fixture: &SwapFixture,
+    ) {
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root changed since it was opened"),
+            "{error}"
+        );
+        assert_eq!(
+            commit_firings, want_firings,
+            "the write must reach commit exactly {want_firings} time(s)"
+        );
+        assert!(
+            SwapFixture::objects(&fixture.root()).is_empty(),
+            "no object may be published into the swapped-in directory"
+        );
+        assert!(
+            SwapFixture::objects(&fixture.moved()).is_empty(),
+            "no object may be published into the moved-aside root"
+        );
+        assert!(
+            SwapFixture::byte_bearing_scratch(&fixture.root()).is_empty(),
+            "no byte-bearing scratch file may remain in the swapped-in directory"
+        );
+        assert!(
+            SwapFixture::byte_bearing_scratch(&fixture.moved()).is_empty(),
+            "no byte-bearing scratch file may remain in the moved-aside root"
+        );
+    }
+
+    #[test]
+    fn a_swap_between_the_first_check_and_the_scratch_create_is_refused_before_any_write() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::BeforeScratch);
+        // The swap lands before the scratch file is created, so the
+        // temp is created in the attacker directory -- and the
+        // post-scratch re-check must refuse the write before any byte
+        // is written, so commit is never reached (zero firings).
+        assert_refused(&error, commit_firings, 0, &fixture);
+    }
+
+    #[test]
+    fn a_swap_after_the_scratch_create_is_refused_before_any_write() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::AfterScratch);
+        // The temp is created in the real root and the swap lands
+        // before any byte is written, so the post-scratch re-check
+        // must refuse the write before the write, and commit is never
+        // reached (zero firings). The temp itself holds no bytes yet.
+        assert_refused(&error, commit_firings, 0, &fixture);
+    }
+
+    #[test]
+    fn a_swap_before_commit_is_refused_and_leaves_no_byte_bearing_scratch() {
+        let (error, commit_firings, fixture) = run_swapped_write(StoreTestHookPoint::BeforeCommit);
+        // The bytes were written and synced before the swap, so the
+        // write reached commit (one firing) -- and the pre-commit
+        // re-check must refuse to publish them. The scratch file is
+        // truncated through its still-open handle, so no byte-bearing
+        // scratch file remains in either directory.
+        assert_refused(&error, commit_firings, 1, &fixture);
+    }
+}
+
+#[cfg(test)]
+mod ceiling_occupant_tests {
+    use super::*;
+
+    /// A minimal valid canonical image, mirroring `tests/store_tests.rs`.
+    fn image() -> Vec<u8> {
+        let mut module = InfinityModule::new();
+        let name = module.push(crate::Inode::Str("stored".into()));
+        let secret = module.push(crate::Inode::Secret(crate::SecretBytes::from(
+            "store-canary",
+        )));
+        let root = module.push(crate::Inode::Table {
+            fields: vec![("name".into(), name), ("secret".into(), secret)],
+        });
+        module.set_root(Some(root));
+        encode_with_limits(&module, Limits::default()).expect("encode")
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(directory.path()).expect("store");
+        (directory, store)
+    }
+
+    /// Plant a file of exactly `len` bytes at `path` that consumes (almost)
+    /// no disk. On Windows the NTFS sparse flag must be set first: probes in
+    /// scratch proved `set_len`, seek+write, and the creation-time sparse
+    /// attribute each allocate the full 1 GiB without it, while `fsutil
+    /// sparse setflag` + `set_len` leaves zero allocated ranges
+    /// (sparse-probe-r4.raw.log). `fsutil` is a guaranteed-present Windows
+    /// system tool; the test fails closed if it is missing or refuses.
+    /// Elsewhere `set_len` (ftruncate) is natively sparse. Shelling out
+    /// from a test has precedent here (`tests/marathon_store_tests.rs`
+    /// runs cargo the same way).
+    #[cfg(windows)]
+    fn plant_sparse(path: &Path, len: u64) {
+        use std::process::Command;
+        std::fs::File::create(path).expect("create plant");
+        let status = Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(path.as_os_str())
+            .status()
+            .expect("run fsutil");
+        assert!(status.success(), "fsutil sparse setflag must succeed");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("reopen plant");
+        file.set_len(len).expect("set_len plant");
+        assert_eq!(
+            std::fs::metadata(path).expect("plant metadata").len(),
+            len,
+            "planted file has the ceiling length"
+        );
+    }
+
+    #[cfg(not(windows))]
+    fn plant_sparse(path: &Path, len: u64) {
+        let file = std::fs::File::create(path).expect("create plant");
+        file.set_len(len).expect("set_len plant");
+        assert_eq!(
+            std::fs::metadata(path).expect("plant metadata").len(),
+            len,
+            "planted file has the ceiling length"
+        );
+    }
+
+    /// The refusal every occupant test asserts: one store code, so a caller
+    /// cannot distinguish absent, oversized and mismatched objects.
+    fn assert_refused(error: &Error) {
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            error
+                .to_string()
+                .contains("object exists with different bytes"),
+            "error: {error}"
+        );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F3 (row 1285): a planted occupant
+    /// exactly at the ceiling (the default 1 GiB) must be refused from
+    /// metadata, without reading it. The counter delta across the `put`
+    /// is 0: no `read_bounded` read happened on this thread.
+    #[test]
+    fn put_refuses_a_ceiling_sized_occupant_without_reading_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        plant_sparse(&path, store.object_limit());
+        assert_eq!(
+            std::fs::metadata(&path).expect("plant metadata").len(),
+            1 << 30,
+            "the occupant is exactly at the 1 GiB ceiling"
+        );
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a ceiling occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "put read the occupant instead of refusing it from metadata"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("plant metadata").len(),
+            1 << 30,
+            "the occupant is untouched"
+        );
+    }
+
+    /// Control for the counter (row 1285): the identical-occupant `put`
+    /// DOES read, exactly once. If this test ever reports 0, the counter
+    /// is broken -- a 0 in the refusal tests would then prove nothing.
+    /// It also pins the normal path: a second `put` of identical bytes is
+    /// still the deduplicated no-op.
+    #[test]
+    fn put_reads_an_identical_occupant_once() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = store.put(&image).expect("first put");
+        let before = read_bounded_reads();
+        assert_eq!(store.put(&image).expect("dedupe"), hash);
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the counter must see the one occupant read"
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    /// Any length mismatch refuses without reading, not only a
+    /// ceiling-sized one: a small different-bytes occupant costs no read.
+    #[test]
+    fn put_refuses_a_different_small_occupant_without_reading_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        let occupant = vec![7u8; image.len() + 1];
+        std::fs::write(&path, &occupant).expect("plant occupant");
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a different occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "put read the occupant instead of refusing it from metadata"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read occupant"),
+            occupant,
+            "the occupant is untouched"
+        );
+    }
+
+    /// Equal length still reads and compares: a same-length different
+    /// occupant is refused, but only after the one read that proves the
+    /// bytes differ. This pins the normal path's behaviour for the
+    /// equal-length case the fix keeps.
+    #[test]
+    fn put_reads_an_equal_length_different_occupant_and_refuses_it() {
+        let (_directory, store) = store();
+        let image = image();
+        let hash = crate::content_hash(&image).expect("content hash");
+        let path = store.path_for(&hash);
+        let mut occupant = image.clone();
+        let last = occupant.len() - 1;
+        occupant[last] ^= 0x01;
+        std::fs::write(&path, &occupant).expect("plant occupant");
+        let before = read_bounded_reads();
+        let error = store
+            .put(&image)
+            .expect_err("a different occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the equal-length path must read once to compare"
+        );
+    }
+
+    /// `compare_existing` (the commit-race path) refuses a ceiling-sized
+    /// occupant from metadata without reading it, and accepts an identical
+    /// occupant after exactly one read.
+    #[test]
+    fn compare_existing_refuses_a_ceiling_sized_occupant_without_reading_it() {
+        let (directory, store) = store();
+        let image = image();
+        let dest = directory.path().join("object.ainf");
+        plant_sparse(&dest, store.object_limit());
+        let before = read_bounded_reads();
+        let error = store
+            .compare_existing(&dest, &image)
+            .expect_err("a ceiling occupant must be refused");
+        assert_refused(&error);
+        assert_eq!(
+            read_bounded_reads() - before,
+            0,
+            "compare_existing read the occupant instead of refusing it from metadata"
+        );
+        std::fs::write(&dest, &image).expect("plant identical occupant");
+        let before = read_bounded_reads();
+        store
+            .compare_existing(&dest, &image)
+            .expect("an identical occupant is accepted");
+        assert_eq!(
+            read_bounded_reads() - before,
+            1,
+            "the counter must see the one occupant read"
+        );
     }
 }

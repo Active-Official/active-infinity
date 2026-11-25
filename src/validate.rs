@@ -618,7 +618,12 @@ impl<'a> Validated<'a> {
         Ok(&self.buf[start..end])
     }
 
-    /// Read a hash table entry.
+    /// Read a hash table entry. The entry offset is computed with
+    /// checked arithmetic and the whole 32-byte read is bounds-checked
+    /// against the hashes section end: a table range fault is an offset
+    /// fault (`Error::Offset`, section `hashes`), never a panic or a
+    /// wrap -- the same shape `extension_entry` and `binding_entry`
+    /// already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F3).
     pub fn hash_entry(&self, index: u32) -> Result<[u8; 32]> {
         let count = self.header.span(Section::Hashes).count;
         if index >= count {
@@ -630,11 +635,33 @@ impl<'a> Validated<'a> {
                 offset: u64::from(index),
             });
         }
-        let offset = self.header.span(Section::Hashes).offset as usize + index as usize * 32;
+        let base = self.header.span(Section::Hashes).offset as usize;
+        // Checked arithmetic throughout: `index * 32` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let offset = base
+            .checked_add((index as usize).checked_mul(32).ok_or(Error::Offset {
+                section: "hashes",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "hashes",
+                offset: u64::from(index),
+            })?;
         let end = offset.checked_add(32).ok_or(Error::Offset {
             section: "hashes",
             offset: offset as u64,
         })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Hashes as usize] as usize {
+            return Err(Error::Offset {
+                section: "hashes",
+                offset: offset as u64,
+            });
+        }
         // `validate_layout` proved the table is inside the buffer, so this
         // `get` is defence in depth (INF-L03): a validator gap must report
         // `Error::Offset`, never panic -- the same shape `node()` already uses.
@@ -647,15 +674,51 @@ impl<'a> Validated<'a> {
     }
 
     /// Read one extension directory entry: (tag, payload offset, payload len).
+    /// The entry offset is computed with checked arithmetic and the whole
+    /// 16-byte read is bounds-checked against the extensions section end:
+    /// a table range fault is an offset fault (`Error::Offset`, section
+    /// `extensions`), never a panic or a wrap -- the same shape `hash_entry`
+    /// and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
     pub fn extension_entry(&self, index: u32) -> Result<(u64, u32, u32)> {
         let count = self.header.span(Section::Extensions).count;
         if index >= count {
-            return Err(Error::Extension {
-                tag: index as u64,
-                reason: "index out of range",
+            // An extension-directory range fault is an offset fault, not an
+            // extension fault: the index is not a tag, and a caller routing
+            // on the tag must not be handed a directory index disguised as
+            // one -- the same shape `hash_entry` already uses.
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
             });
         }
-        let offset = self.header.span(Section::Extensions).offset as usize + index as usize * 16;
+        let base = self.header.span(Section::Extensions).offset as usize;
+        // Checked arithmetic throughout: `index * 16` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let offset = base
+            .checked_add((index as usize).checked_mul(16).ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(16).ok_or(Error::Offset {
+            section: "extensions",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Extensions as usize] as usize {
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: offset as u64,
+            });
+        }
         Ok((
             read_u64(self.buf, offset)?,
             read_u32(self.buf, offset + 8)?,
@@ -912,7 +975,13 @@ impl<'a> Validated<'a> {
         }
     }
 
-    /// Name bindings in canonical order (sorted by name).
+    /// Name bindings in canonical order (sorted by name). The entry
+    /// offset is computed with checked arithmetic and the whole 8-byte
+    /// read is bounds-checked against the bindings section end: a table
+    /// range fault is an offset fault (`Error::Offset`, section
+    /// `bindings`), never a panic or a wrap -- the same shape
+    /// `hash_entry`, `extension_entry` and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
     pub fn bindings(&self) -> Result<Vec<(&'a str, NodeId)>> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {
@@ -924,7 +993,32 @@ impl<'a> Validated<'a> {
         let base = self.header.span(Section::Bindings).offset as usize;
         let mut out = Vec::with_capacity(count.saturating_sub(1) as usize);
         for index in 1..count {
-            let offset = base + index as usize * 8;
+            // Checked arithmetic throughout: `index * 8` in `usize`
+            // wraps on a 32-bit target for a near-`u32::MAX` count and would
+            // panic in a debug build, so a broken `Validated` invariant must
+            // report, never wrap or panic.
+            let offset = base
+                .checked_add((index as usize).checked_mul(8).ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?)
+                .ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?;
+            let end = offset.checked_add(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            })?;
+            // `validate_layout` proved the table is inside the buffer, so this
+            // is defence in depth: a validator gap must report `Error::Offset`,
+            // never read past the section end.
+            if end > self.ends[Section::Bindings as usize] as usize {
+                return Err(Error::Offset {
+                    section: "bindings",
+                    offset: offset as u64,
+                });
+            }
             let name = read_u32(self.buf, offset)?;
             let node = read_u32(self.buf, offset + 4)?;
             if node >= self.node_count() {
@@ -958,13 +1052,15 @@ impl<'a> Validated<'a> {
     /// and has no index here), without materialising the table. This is
     /// the non-allocating accessor the decoded-bytes budget pre-pass
     /// uses (CAND-R2-INF-DEC-03-R3-F3): the old pre-pass loop called
-    /// `bindings`, which allocates one `(&str, NodeId)` (24 bytes)
-    /// per binding before charging a byte, contradicting the pre-pass
+    /// `bindings`, which allocates one `(&str, NodeId)` per binding
+    /// before charging a byte, contradicting the pre-pass
     /// doc claim that it "allocates nothing but the per-type member
     /// table". The record layout mirrors `bindings` exactly (8 bytes
     /// per entry, name id then node id, row 0 is the root), including
     /// its node-range check, so the two can never disagree about which
-    /// record an index names.
+    /// record an index names. An out-of-range index is an offset fault
+    /// (`Error::Offset`, section `bindings`), never a node fault: the
+    /// index is not a node id.
     pub(crate) fn binding_entry(&self, index: u32) -> Result<(u32, NodeId)> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {
@@ -974,13 +1070,47 @@ impl<'a> Validated<'a> {
             });
         }
         if index >= count - 1 {
-            return Err(Error::Node {
-                id: index,
-                reason: "binding index out of range",
+            // A binding-table range fault is an offset fault, not a node
+            // fault: the index is not a node id, and a caller routing on
+            // the code must not be handed a binding index disguised as
+            // one -- the same shape `hash_entry` and `extension_entry`
+            // already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
             });
         }
         let base = self.header.span(Section::Bindings).offset as usize;
-        let offset = base + (index as usize + 1) * 8;
+        // Checked arithmetic throughout: `(index + 1) * 8` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let row = (index as usize).checked_add(1).ok_or(Error::Offset {
+            section: "bindings",
+            offset: u64::from(index),
+        })?;
+        let offset = base
+            .checked_add(row.checked_mul(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(8).ok_or(Error::Offset {
+            section: "bindings",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            });
+        }
         let name = read_u32(self.buf, offset)?;
         let node = read_u32(self.buf, offset + 4)?;
         if node >= self.node_count() {
@@ -998,10 +1128,32 @@ impl<'a> Validated<'a> {
             });
         }
         let base = self.header.span(Section::Bindings).offset as usize;
-        if read_u32(self.buf, base + 4)? != 0 {
+        // Checked arithmetic throughout: `base + 4` in `usize` wraps on a
+        // 32-bit target for a near-`usize::MAX` section offset and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic -- the same shape `bindings` and
+        // `binding_entry` already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2).
+        let node = base.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: base as u64,
+        })?;
+        let end = node.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: node as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: node as u64,
+            });
+        }
+        if read_u32(self.buf, node)? != 0 {
             return Err(Error::ReservedNonZero {
                 section: "bindings",
-                offset: (base + 4) as u64,
+                offset: node as u64,
             });
         }
         if count > self.limits.max_bindings {
@@ -2451,7 +2603,7 @@ impl<'a> Validated<'a> {
                 .saturating_add(key.len() as u64)
                 .saturating_add(value_len)
                 // R2-INF-DEC-03 rework 2 (F2): each entry also materialises
-                // one `ProvEntry` struct (64 bytes) on push, so a flood of
+                // one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, on push, so a flood of
                 // zero-text entries (`Int`/`Flag`/`Hash`) projects its
                 // structs too, not just its keys.
                 .saturating_add(size_of::<ProvEntry>() as u64);
@@ -2505,10 +2657,16 @@ impl<'a> Validated<'a> {
         let mut previous_tag: Option<u64> = None;
         let mut previous_end = dir_end;
         for index in 0..count {
-            let offset = start as usize + index as usize * EXT_DIR_SIZE;
-            let tag = read_u64(self.buf, offset)?;
-            let payload_offset = read_u32(self.buf, offset + 8)? as u64;
-            let payload_len = read_u32(self.buf, offset + 12)? as u64;
+            // Read through `extension_entry()`: its checked arithmetic and
+            // section-end bound replace this loop's unchecked `start +
+            // index * 16` offset and `offset + 8` / `offset + 12` reads
+            // (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1). The
+            // whole-directory `dir_end` check above still bounds the
+            // directory as a whole; this routing is the per-entry
+            // defence in depth.
+            let (tag, payload_offset, payload_len) = self.extension_entry(index)?;
+            let payload_offset = payload_offset as u64;
+            let payload_len = payload_len as u64;
             if let Some(previous) = previous_tag {
                 if previous >= tag {
                     return Err(Error::Extension {
@@ -3078,7 +3236,7 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// * `nodes * 4` — `check_reachability`: the traversal stack;
 /// * `(1 + bindings + 2 * annotations) * 4` — `check_reachability`: the
 ///   roots (root word, bindings, annotation subjects, constraint exprs);
-/// * `bindings * 24` — `bindings()`: one `(&str, NodeId)` per binding;
+/// * `bindings * size_of::<(&str, NodeId)>()` — `bindings()`: one `(&str, NodeId)` per binding;
 /// * `nodes * 4 * 2` — `check_acyclic`: incoming counts plus the queue;
 /// * `nodes * 4 * 3` — `check_depth`: incoming counts, depths, queue;
 /// * `nodes * 24 + annotations * 12` — the three annotation-expression
@@ -3087,8 +3245,8 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 ///   `check_annotation_depth` (offsets + targets + incoming + depths +
 ///   queue: 16n + 4a). The targets count is bounded by the annotation
 ///   count, so the annotation count is the conservative term;
-/// * `(prov_bytes / 16) * 64` — `check_provenance`: the entries `Vec`
-///   (one entry per 16 provenance bytes, ~64 bytes per `ProvEntry`);
+/// * `(prov_bytes / 16) * size_of::<ProvEntry>()` — `check_provenance`: the entries `Vec`
+///   (one entry per 16 provenance bytes, charged at `size_of::<ProvEntry>()` per entry);
 /// * `64 KiB` — fixed allowance for the hash state, `Meta`, and the small
 ///   per-check locals (all O(1)).
 ///
@@ -3378,4 +3536,70 @@ pub fn provenance_hash_of(prov: Option<&Provenance>) -> Option<[u8; 32]> {
 /// Report whether a value is a hash provenance entry (helper for projections).
 pub fn is_hash_entry(entry: &crate::ir::ProvEntry) -> bool {
     matches!(entry.value, ProvValue::Hash(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::encode;
+    use crate::ir::{InfinityModule, Inode};
+    use crate::layout::DecodeOpts;
+
+    /// `binding_entry` at the last index reads back the last binding, and
+    /// at `u32::MAX` reports an offset fault, never a node fault and never
+    /// a panic (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+    #[test]
+    fn binding_entry_last_and_u32_max() {
+        // Bindings are a module-level list, not table fields: build the
+        // module with `from_parts`, mirroring `bindings_flood_image` in
+        // tests/decode_budget_tests.rs (one Null node; both bindings name it).
+        let module = InfinityModule::from_parts(
+            vec![Inode::Null],
+            Some(NodeId(0)),
+            vec![
+                ("gateway".to_string(), NodeId(0)),
+                ("port".to_string(), NodeId(0)),
+            ],
+            Vec::new(),
+            None,
+        );
+        let bytes = encode(&module).expect("encode");
+        let validated = Validated::new(&bytes, DecodeOpts::default()).expect("valid");
+        let count = validated.binding_count().expect("binding count");
+        assert_eq!(count, 2, "two bindings");
+        // The last entry reads back, cross-checked against `bindings()`:
+        // the name id resolves to "port" and the node id matches.
+        let (name_id, node) = validated.binding_entry(count - 1).expect("last entry");
+        assert_eq!(validated.string(name_id).expect("name string"), "port");
+        assert_eq!(
+            node,
+            validated
+                .bindings()
+                .expect("bindings")
+                .last()
+                .expect("last binding")
+                .1
+        );
+        // `u32::MAX` is out of range on any image: the fault is an offset
+        // fault naming the bindings section, not a node fault.
+        let error = validated
+            .binding_entry(u32::MAX)
+            .expect_err("u32::MAX is out of range");
+        assert_eq!(error.code(), "infinity/offset", "{error}");
+        assert!(matches!(
+            error,
+            Error::Offset {
+                section: "bindings",
+                ..
+            }
+        ));
+        assert!(
+            format!("{error}").contains("bindings"),
+            "the fault names the bindings section: {error}"
+        );
+        assert!(
+            format!("{error}").contains("at 4294967295"),
+            "the fault carries the out-of-range index: {error}"
+        );
+    }
 }

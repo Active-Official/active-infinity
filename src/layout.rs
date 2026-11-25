@@ -10,6 +10,8 @@
 #![allow(missing_docs)]
 
 use crate::error::{Error, Result};
+use crate::ir::{NodeId, ProvEntry};
+use std::mem::size_of;
 
 /// Magic at offset 0: `A I N F`.
 pub const MAGIC: [u8; 4] = *b"AINF";
@@ -469,11 +471,21 @@ pub struct Limits {
     /// (INF-01): every string, blob payload, secret, extension payload,
     /// provenance string, annotation string, binding name, table field name
     /// and type-enum member the decoder clones, charged per use, plus one
-    /// `Annotation` struct per annotation and one `ProvEntry` struct per
-    /// provenance entry (R2-INF-DEC-03 rework 2, F1: a record with no string
-    /// payload still allocates a full struct on push) — a string
-    /// referenced by N nodes is charged N times, and a type-enum member is
-    /// charged once per `SchemaField` that names the type (R2-INF-DEC-01).
+    /// `Annotation` struct per annotation, one `ProvEntry` struct per
+    /// provenance entry (R2-INF-DEC-03 rework 2, F1), one `(u64, Vec<u8>)`
+    /// tuple per extension (CAND-R2-INF-DEC-03-R3-F1), one `(String, NodeId)`
+    /// tuple per table or schema-table field (CAND-R2-INF-DEC-03-R3-F2), one
+    /// `NodeId` per array child (CAND-R2-INF-DEC-03-R3-F2-CHILDREN), one
+    /// `InterpPart` per Interpolate part (CAND-R2-INF-DEC-03-R3-F2-PARTS), one
+    /// `String` slot per type-enum member per referencing `SchemaField`
+    /// (CAND-R2-INF-DEC-03-R3-F2-R1-F1), and one `(&str, NodeId)` tuple plus one
+    /// `(String, NodeId)` tuple per binding (charged at their `size_of`,
+    /// CAND-R2-INF-DEC-03-R3-F3): a record with no string payload still
+    /// allocates a full struct or tuple on push — a string referenced by N
+    /// nodes is charged N times, and a type-enum member is charged once per
+    /// `SchemaField` that names the type (R2-INF-DEC-01). One slot is not
+    /// yet charged: the `String` slot of each constraint enum item
+    /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).
     /// The check runs before any cloning, so decoded output is bounded by
     /// this ceiling plus the node arena (`max_nodes` entries), never by a
     /// multiple of the input size. `validate()` (no materialisation) and the
@@ -708,7 +720,7 @@ pub(crate) fn working_bytes_bound(counts: WorkingBytesCounts) -> u64 {
             .saturating_add(annotations.saturating_mul(2))
             .saturating_mul(4),
     );
-    bound = bound.saturating_add(bindings.saturating_mul(24));
+    bound = bound.saturating_add(bindings.saturating_mul(size_of::<(&str, NodeId)>() as u64));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
     bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
     bound = bound.saturating_add(
@@ -716,7 +728,7 @@ pub(crate) fn working_bytes_bound(counts: WorkingBytesCounts) -> u64 {
             .saturating_mul(24)
             .saturating_add(annotations.saturating_mul(12)),
     );
-    bound = bound.saturating_add(prov_bytes / 16 * 64);
+    bound = bound.saturating_add(prov_bytes / 16 * size_of::<ProvEntry>() as u64);
     bound = bound.saturating_add(64 << 10);
     bound
 }

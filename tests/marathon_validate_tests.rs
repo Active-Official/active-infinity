@@ -703,6 +703,238 @@ fn a_hash_index_out_of_range_is_an_offset_fault() {
     assert_eq!(error.code(), "infinity/offset", "{error}");
 }
 
+/// An extension-directory range fault is an offset fault, not an extension
+/// fault: the out-of-range index used to be reported in the `tag` field of
+/// `Error::Extension`, so a caller routing on the tag read a directory
+/// index as an extension tag (CAND-R2-INF-DEC-03-R3-F1-R1-A1).
+#[test]
+fn an_extension_index_out_of_range_is_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    // The in-range entries still read back, so the refusal below is the
+    // range check, not a broken directory.
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `bindings()` reads back every entry on a multi-binding image, last
+/// entry included: the loop used unchecked `base + index * 8` arithmetic
+/// with no bounds check against the bindings section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
+#[test]
+fn bindings_reads_back_the_last_entry_on_a_multi_binding_image() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
+/// `check_bindings()` reads the root entry's reserved word at the
+/// bindings section base: the read used unchecked `base + 4` with no
+/// checked arithmetic and no bounds check against the bindings section
+/// end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2). The bindings section is
+/// written last, so on this image it ends exactly at the buffer end,
+/// and validation still succeeds through `Validated::new`.
+#[test]
+fn check_bindings_validates_an_image_whose_bindings_section_ends_at_the_buffer_end() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    // `Validated::new` runs `check_bindings` internally: the root-entry
+    // read at `base + 4` executes here, on a section that ends exactly
+    // at the buffer end.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Bindings);
+    assert_eq!(
+        span.offset as usize + span.count as usize * 8,
+        bytes.len(),
+        "the bindings section ends exactly at the buffer end"
+    );
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
+/// `hash_entry()` reads back the last hash on a provenance image and
+/// refuses `count` as an offset fault: the entry offset used unchecked
+/// `base + index * 32` arithmetic with no bounds check against the
+/// hashes section end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F3).
+#[test]
+fn hash_entry_reads_back_the_last_hash_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    // Two distinct provenance hashes: the table sorts them, so entry 0
+    // is the 0xAB hash and the last entry (count - 1) is the 0xCD hash.
+    module.set_provenance(Some(active_infinity::Provenance {
+        producer: Some("marathon".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: vec![
+            active_infinity::ProvEntry {
+                key: "first-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xAB; 32]),
+            },
+            active_infinity::ProvEntry {
+                key: "second-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xCD; 32]),
+            },
+        ],
+    }));
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Hashes).count;
+    assert_eq!(count, 2, "two provenance hashes");
+    assert_eq!(validated.hash_entry(0).expect("entry 0"), [0xAB; 32]);
+    // The last entry reads back: the full 32 bytes, not a neighbouring entry.
+    assert_eq!(
+        validated.hash_entry(count - 1).expect("last entry"),
+        [0xCD; 32]
+    );
+    let error = validated.hash_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("hashes"),
+        "the fault names the hashes section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `extension_entry()` reads back the last extension entry on a
+/// two-extension image and refuses `count` as an offset fault: the entry
+/// offset used unchecked `base + index * 16` arithmetic with no bounds
+/// check against the extensions section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
+#[test]
+fn extension_entry_reads_back_the_last_entry_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    // The last entry reads back: tag, payload offset and payload length.
+    let (tag, payload_offset, payload_len) =
+        validated.extension_entry(count - 1).expect("last entry");
+    assert_eq!(tag, 7);
+    assert_eq!(payload_len, 5, "payload is b\"seven\"");
+    assert_eq!(
+        validated
+            .extension_payload(payload_offset, payload_len)
+            .expect("last payload"),
+        b"seven"
+    );
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `check_extensions()` validates a multi-extension image and refuses
+/// unsorted tags: the per-entry read used unchecked `start as usize +
+/// index as usize * EXT_DIR_SIZE` arithmetic with `offset + 8` /
+/// `offset + 12` reads instead of routing through `extension_entry()`
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1).
+#[test]
+fn check_extensions_validates_a_multi_extension_image_and_refuses_unsorted_tags() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    // `check_extensions` is private, so it is exercised through
+    // `Validated::new`, which runs it on every extension-bearing image.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Extensions);
+    assert_eq!(span.count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    // Corrupt the second entry's tag (7 -> 2) so the tags are no longer
+    // sorted: only `check_extensions` reads the tag, and it must refuse
+    // the image before the hash check runs.
+    let mut unsorted = bytes.clone();
+    unsorted[span.offset as usize + 16] = 2;
+    let error = active_infinity::Validated::new(&unsorted, active_infinity::DecodeOpts::default())
+        .expect_err("unsorted extension tags are refused");
+    assert_eq!(error.code(), "infinity/extension", "{error:?}");
+    assert!(
+        format!("{error}").contains("extension tags not sorted"),
+        "the fault names the tag-order check: {error}"
+    );
+    assert!(
+        format!("{error}").contains("extension 2"),
+        "the fault carries the offending tag: {error}"
+    );
+}
+
 /// A secret entry a node does not name is covert bytes: `decode` never reports
 /// it, yet it is inside the image and its hash. Aliasing one entry from two
 /// nodes while another sits unreferenced used to pass `validate` (cross-cutting

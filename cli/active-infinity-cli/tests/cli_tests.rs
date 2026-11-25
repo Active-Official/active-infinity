@@ -18,12 +18,30 @@ fn cli() -> Command {
     // the seam for every child: every `write_output(..., None)` command
     // (encode, proof issue, dict train, dict apply) would fail with the
     // seam error, and the "unarmed control" in the armed-success test
-    // would not be unarmed. Strip the variable here, so every child
-    // starts unarmed; `run_env` still arms a child by setting the
-    // variable after this removal (`Command::env` wins over the earlier
-    // `env_remove` -- pinned by
-    // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`).
-    command.env_remove("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT");
+    // would not be unarmed.
+    // CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2: the strip was not hermetic
+    // -- a second ambient input leaked through. `signing_seed`
+    // (cli/active-infinity-cli/src/lib.rs:1763) reads
+    // `ACTIVE_INFINITY_SIGN_SEED` unconditionally for every `store put`
+    // (call at lib.rs:348): a parent exporting an empty seed made
+    // every plain put fail with exit 2, and a valid parent seed
+    // silently signed every plain put. The fix clears the whole child
+    // environment instead of removing one variable at a time: the CLI
+    // needs no ambient environment at all -- its only environment
+    // reads are the two `ACTIVE_INFINITY_*` variables (the seam at
+    // lib.rs:1320 and the seed at lib.rs:1826), program lookup uses
+    // the absolute `CARGO_BIN_EXE_*` path rather than the child `PATH`,
+    // and the only subprocess spawn (`cmd` for `mklink`) and the only
+    // `temp_dir` call live in the lib's `#[cfg(test)]` module, not in
+    // the shipped binary -- so nothing the child legitimately needs
+    // is lost. `run_env` still arms a child by setting a variable
+    // after this clear (`Command::env` adds to the cleared
+    // environment -- pinned by
+    // `unarmed_commands_succeed_when_the_parent_shell_arms_the_seam`
+    // (`tests/parent_shell_seam.rs`) and by
+    // `a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put`
+    // (`tests/parent_sign_seed.rs`).
+    command.env_clear();
     command
 }
 
@@ -136,32 +154,6 @@ fn run_env(args: &[&str], vars: &[(&str, &str)]) -> Output {
         command.env(key, value);
     }
     command.output().expect("spawn cli")
-}
-
-/// Restores `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in the test
-/// process when dropped (CAND-R2-INF-CLI03-R3-F1-R1-L4): the hermeticity
-/// test sets the variable process-wide, and the previous value -- if
-/// any -- must come back, so a developer shell that already had it set
-/// (the scenario under test) is not disturbed for the rest of the run.
-struct ParentSeamVar(Option<String>);
-
-impl ParentSeamVar {
-    fn set(value: &str) -> Self {
-        let previous = std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT").ok();
-        std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
-        Self(previous)
-    }
-}
-
-impl Drop for ParentSeamVar {
-    fn drop(&mut self) {
-        match self.0.take() {
-            Some(value) => {
-                std::env::set_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", value);
-            }
-            None => std::env::remove_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
-        }
-    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -871,8 +863,9 @@ fn store_get_refuses_case_variant_output_into_the_store_root() {
 /// and the armed negative control next door pins the mismatch refusal.)
 /// The release-profile case is
 /// `store_get_seam_refuses_a_mismatched_root_in_release_builds` below
-/// (CAND-R2-INF-CLI03-R3-F1-R1-L3): it exists only in release test
-/// binaries, and the mismatch arm is the one that detects a vacuous pin
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L3; row 1265 removed its
+/// `#[cfg(not(debug_assertions))]`, so it now runs in both profiles),
+/// and the mismatch arm is the one that detects a vacuous pin
 /// -- this success test passes whether the seam is consulted or not.
 ///
 /// What this test does NOT pin, stated honestly: the re-check's refusal
@@ -1016,14 +1009,26 @@ fn store_get_refuses_when_the_seam_expects_a_different_root() {
     );
 }
 
-/// CAND-R2-INF-CLI03-R3-F1-R1-L3: the release-profile case for the
-/// store-root seam. This test exists only in release test binaries
-/// (`#[cfg(not(debug_assertions))]`): under `cargo test` (debug) it
-/// does not compile in, and the same scenario is covered there by
-/// `store_get_refuses_when_the_seam_expects_a_different_root`.
+/// CAND-R2-INF-CLI03-R3-F1-R1-L3-R1-F3 (row 1265): the release-profile
+/// case for the store-root seam. It used to exist only in release test
+/// binaries (`#[cfg(not(debug_assertions))]`): under `cargo test`
+/// (debug) it did not compile in, so a bare exact-name run in debug
+/// exited 0 with "0 passed" while running nothing, and the release leg
+/// was enforced only by convention -- `scripts/check_ci_jobs.py`
+/// checked the `cli-gate` aggregate, not the steps. The cfg is deleted
+/// (row 1265, reviewer option (a)): the test now runs in both profiles,
+/// and the script requires a `cargo test --release --locked` step in
+/// both `cli` and `cli-windows` (contract item 8). The same scenario is
+/// also covered by `store_get_refuses_when_the_seam_expects_a_different_root`,
+/// which carries the same mismatch arm plus the `"."` arm and fails on a
+/// vacuous seam in release (probe: checks-log legs P1c/P1d of this row);
+/// this test is kept as the dedicated named release pin -- not deleted --
+/// so the `ci.yml` release-leg comments that name it stay accurate.
+/// The name still describes the scenario it pins (the release-builds
+/// seam behaviour), even though the test now also runs in debug.
 ///
-/// Why a release-only test, and why the mismatch arm is the detecting
-/// one: the seam used to be consulted only in debug builds
+/// Why keep a dedicated release pin, and why the mismatch arm is the
+/// detecting one: the seam used to be consulted only in debug builds
 /// (`cfg!(debug_assertions)` at the call site in `write_output`), so a
 /// release binary ignored the variable entirely. The armed-success test
 /// cannot detect that -- a `store get` succeeds whether the seam is
@@ -1038,8 +1043,9 @@ fn store_get_refuses_when_the_seam_expects_a_different_root() {
 /// here: after the fix the check is profile-independent, so one
 /// mismatch arm proves the release path is consulted. The CI CLI jobs
 /// run the suite under `--release` too, so this test is gated, not
-/// just runnable.
-#[cfg(not(debug_assertions))]
+/// just runnable; `scripts/check_ci_jobs.py` (contract item 8) requires
+/// the `--release` step in both `cli` and `cli-windows`, so the leg
+/// cannot silently drop out of the workflow.
 #[test]
 fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
     let dir = sandbox("store-get-output-release-seam");
@@ -1098,115 +1104,6 @@ fn store_get_seam_refuses_a_mismatched_root_in_release_builds() {
     // The control: the same get with the seam armed with the real store
     // root succeeds, which proves the seam refuses a mismatch, not
     // every armed call.
-    let armed = run_env(
-        &get_args,
-        &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
-    );
-    assert!(armed.status.success(), "{}", stderr(&armed));
-    assert_eq!(fs::read(&restored).expect("restored"), bytes);
-}
-
-/// CAND-R2-INF-CLI03-R3-F1-R1-L4: the test environment is hermetic.
-///
-/// `cli()` strips `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` from every
-/// child it spawns, so a developer or CI shell that has the variable set
-/// cannot break unarmed commands: with the variable set in the parent
-/// (test) process's environment, an unarmed `encode` -- which reaches
-/// `write_output` with no forbidden root -- still succeeds. The armed
-/// child is the other half of the control: the same `encode` armed
-/// through `run_env` still refuses, which proves the strip does not
-/// prevent arming (`run_env` sets the variable after `cli()` removes
-/// it, and `Command::env` wins over the earlier `env_remove`). The
-/// store-get arm is the positive control from finding 1: the same `get`
-/// armed with the real store root succeeds even though the parent shell
-/// names an unrelated directory, so arming overrides both the inherited
-/// value and the strip on the production path. Without the strip this
-/// test fails at the first assertion: the unarmed `encode` is refused
-/// with the seam error (probe: checks-log legs P1a/P1b).
-///
-/// The variable is set process-wide for the duration of this test, so
-/// it is restored by a guard on drop (its previous value, if any --
-/// including the case where the developer shell already had it set, which
-/// is the scenario under test). That is safe while other tests run in
-/// parallel in the same process: every child in this suite is spawned
-/// through `cli()`, which strips the variable, and no test in this file
-/// calls `write_output` in-process (the seam lives in the CLI binary,
-/// not in the linked `active_infinity` library).
-#[test]
-fn unarmed_commands_succeed_when_the_parent_shell_arms_the_seam() {
-    let dir = sandbox("parent-shell-seam");
-    let source = dir.join("app.active");
-    write(
-        &source,
-        b"[app]\nname = \"service\"\nhost = \"node.internal\"\nport = 8000\nratio = 5%\n",
-    );
-    let unrelated = dir.join("unrelated");
-    let _restore = ParentSeamVar::set(unrelated.to_str().expect("unrelated path"));
-
-    // Arm 1: the unarmed `encode` (to stdout, so `write_output` is
-    // reached with no forbidden root) succeeds even though the parent
-    // shell has the seam armed. Without the strip in `cli()` this fails
-    // at this assertion with the seam error.
-    let encoded = run(&["encode", source.to_str().expect("source path")]);
-    assert!(encoded.status.success(), "{}", stderr(&encoded));
-    assert!(
-        !stdout(&encoded).is_empty(),
-        "encode must write the image to stdout"
-    );
-
-    // Arm 2: the same `encode` armed through `run_env` still refuses --
-    // the strip does not prevent arming. The refusal must name the
-    // seam, not `store get`: this is an encode, and the error is generic
-    // since L4.
-    let refused = run_env(
-        &["encode", source.to_str().expect("source path")],
-        &[(
-            "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
-            unrelated.to_str().expect("unrelated path"),
-        )],
-    );
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(
-        stderr(&refused).contains("without the store root"),
-        "{}",
-        stderr(&refused)
-    );
-    assert!(
-        !stderr(&refused).contains("store get"),
-        "the seam error must not blame store get for an encode: {}",
-        stderr(&refused)
-    );
-
-    // Arm 3 (the positive control from finding 1): a `store get` armed
-    // with the real store root succeeds even though the parent shell
-    // names an unrelated directory -- arming overrides both the
-    // inherited value and the strip. `store put` needs no arming: it
-    // never reaches `write_output`, so it runs unarmed here.
-    let image_path = dir.join("image.ainf");
-    let bytes = image(89);
-    write(&image_path, &bytes);
-    let store = dir.join("Store");
-    let store_arg = store.to_str().expect("store path");
-    let put = run(&[
-        "store",
-        "put",
-        image_path.to_str().expect("image path"),
-        "--root",
-        store_arg,
-    ]);
-    assert!(put.status.success(), "{}", stderr(&put));
-    let hash = stdout(&put).trim().to_string();
-
-    let restored = dir.join("restored.ainf");
-    let get_args: [&str; 7] = [
-        "store",
-        "get",
-        &hash,
-        "--root",
-        store_arg,
-        "--output",
-        restored.to_str().expect("restored path"),
-    ];
     let armed = run_env(
         &get_args,
         &[("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", store_arg)],
@@ -1829,7 +1726,7 @@ fn a_conformance_case_cannot_escape_the_manifest_directory() {
 
 #[test]
 fn the_man_page_matches_the_command_surface() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let man = fs::read_to_string(root.join("docs/man/active-infinity-cli.1")).expect("man page");
     for command in [
         "encode",
@@ -4129,6 +4026,29 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
     !normalized.contains("`rwx`\n/// passes it)")
 }
 
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned on the CLI side too -- the pre-L7 comment's "(the test is
+/// `cfg(unix)`)" attribution passed every gate. The two pins below read
+/// the comment with `///` continuation lines joined, because the live
+/// comment wraps "blind" / "to ACLs" across two lines and the pre-L7
+/// comment wrapped "(the test is" / "`cfg(unix)`" the same way: a
+/// literal `lib.contains("(the test is `cfg(unix)`)")` is vacuous on
+/// the pre-L7 text (it matches neither half), and a literal
+/// `lib.contains("blind to ACLs")` is false on the live text. The
+/// negative needle is the core "(the test is `cfg(unix)`" (no closing
+/// paren): the pre-L7 comment carries a comma after the backtick
+/// ("(the test is `cfg(unix)`, so macOS runs the same mode-bit test)"),
+/// so even the joined text never contains the reviewer's paren-closed
+/// needle. The join is exactly the L5 CRLF normalization plus the
+/// `/// ` join -- no broader rewrite -- so the check reads the same
+/// text on every checkout. Any `///`-line-break reflow of the comment
+/// still joins to the same text, so only a genuine rewording (not a
+/// reflow) can evade the negative pin; that is the documented limit.
+fn cli_comment_states_the_acl_blindness(lib: &str) -> bool {
+    let joined = lib.replace("\r\n", "\n").replace("\n/// ", " ");
+    !joined.contains("(the test is `cfg(unix)`") && joined.contains("blind to ACLs")
+}
+
 /// CAND-R2-INF-CLI03-R3-F3: the `lib.rs` comment said the POSIX-ACL
 /// example backwards (a `0755` root with a POSIX ACL granting another user
 /// `rwx` is refused on Linux: the grant forces the mask to `rwx`, `stat`
@@ -4146,6 +4066,36 @@ fn cli_comment_has_no_inverted_posix_acl_example(lib: &str) -> bool {
 /// crate panicked at `.expect("cli lib.rs exists")`. This crate ships its
 /// own sources, so the pin reads `src/lib.rs` relative to this crate's
 /// own manifest.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the macOS grant needle
+/// changed -- `everyone allow write` is a non-directory permission, so
+/// it is inert on a directory and no longer counts as the broadening
+/// example. The pin now requires the directory permissions
+/// (`list,search,add_file,add_subdirectory,delete_child`) and forbids
+/// the inert grant.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check attribution
+/// changed -- the comment used to credit the re-check with closing the
+/// post-creation swap on Linux ("closes the window on Linux"); the
+/// re-check catches only pre-creation swaps, and the Linux closure was
+/// then credited to the root's mode-bit refusal. The pin then required
+/// both wordings and forbade the false closure claim.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the Linux-closure
+/// attribution changed again -- the comment used to credit the root's
+/// mode-bit refusal alone with closing the post-creation swap on Linux;
+/// a planted temp name is refused by the pre-rename identity check
+/// regardless of the root's mode, so the remaining Unix residual is
+/// only the check-then-rename race. The pin now requires the narrowed
+/// wording and still forbids the false closure claims.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned on the CLI side too -- the pre-L7 comment's "(the test is
+/// `cfg(unix)`)" attribution passed every gate. The pin now requires
+/// the "blind to ACLs" wording and forbids the `cfg(unix)` attribution,
+/// read on the `///`-joined text (see `cli_comment_states_the_acl_blindness`):
+/// the live comment wraps "blind" / "to ACLs" across two lines and the
+/// pre-L7 comment wrapped "(the test is" / "`cfg(unix)`" the same way,
+/// so a literal contains is vacuous on the pre-L7 text and false on the
+/// live text. The negative needle is the core "(the test is `cfg(unix)`"
+/// (no closing paren), because the pre-L7 comment carries a comma, not
+/// a paren, after the backtick.)
 #[test]
 fn cli_comment_states_the_non_posix_acl_residual() {
     let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -4159,16 +4109,51 @@ fn cli_comment_states_the_non_posix_acl_residual() {
         "cli comment must name non-POSIX ACLs as the mode-bit blind spot"
     );
     assert!(
-        lib.contains("chmod +a \"everyone allow write\""),
-        "cli comment must name the macOS ACL grant that leaves 0755"
+        lib.contains(
+            "chmod +a \"everyone allow list,search,add_file,add_subdirectory,delete_child\"",
+        ),
+        "cli comment must name the macOS directory-permission ACL grant that leaves 0755"
+    );
+    assert!(
+        !lib.contains("everyone allow write"),
+        "cli comment must not keep the inert macOS 'everyone allow write' grant"
     );
     assert!(
         !lib.contains("That closes the window on Unix"),
         "cli comment must not keep the false 'closes the window on Unix' claim"
     );
     assert!(
+        lib.contains("catches only a swap that happened before"),
+        "cli comment must state that the re-check catches only pre-creation swaps"
+    );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the narrowed residual --
+    // the root's mode-bit refusal is one layer, not the sole block: a
+    // planted temp name is refused by the pre-rename identity check
+    // regardless of the root's mode, and the remaining Unix residual is
+    // only the check-then-rename race.
+    assert!(
+        lib.contains("root's mode-bit refusal"),
+        "cli comment must still name the root's mode-bit refusal as one layer of the Linux post-creation defence, not the sole block (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        lib.contains("regardless of the root's mode"),
+        "cli comment must state that a planted temp name is refused by the identity check regardless of the root's mode (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        lib.contains("only the check-then-rename race"),
+        "cli comment must state that the remaining Unix residual is only the check-then-rename race (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        !lib.contains("The re-check closes the window on Linux"),
+        "cli comment must not keep the false 're-check closes the window on Linux' claim"
+    );
+    assert!(
         cli_comment_has_no_inverted_posix_acl_example(&lib),
         "cli comment must not keep the inverted POSIX-ACL example"
+    );
+    assert!(
+        cli_comment_states_the_acl_blindness(&lib),
+        "cli comment must blame macOS acceptance on ACL blindness, not on cfg(unix)"
     );
 }
 
@@ -4201,4 +4186,210 @@ fn inverted_posix_acl_example_is_refused_on_crlf_text() {
         cli_comment_has_no_inverted_posix_acl_example(&corrected_crlf),
         "negative gate must accept the corrected POSIX-ACL wording in CRLF text"
     );
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the ACL-blindness pin above
+/// must refuse the pre-L7 wording and a rewording that drops it, and
+/// accept the live wording, in LF and CRLF text. The pre-L7 fragment
+/// is the verbatim pre-L7 comment (`git show 3b5dfa5~1:cli/.../src/lib.rs`);
+/// the literal reviewer's-form (paren-closed) pin is asserted vacuous on
+/// it twice over -- the phrase wraps across lines, and the pre-L7
+/// phrasing carries a comma, not a paren, after the backtick -- which
+/// is why the pin reads the joined text with the core needle.
+#[test]
+fn cli_comment_acl_blindness_pin_catches_the_pre_l7_wording() {
+    let pre_l7 = "/// destination. On macOS `Store::open` accepts such a root (the test is\n/// `cfg(unix)`, so macOS runs the same mode-bit test), and the";
+    // The literal form is vacuous on the wrapped pre-L7 text: neither
+    // half matches the contiguous needle -- and the phrasing carries a
+    // comma, so even the joined text lacks the paren-closed needle.
+    assert!(
+        !pre_l7.contains("(the test is `cfg(unix)`)"),
+        "probe setup: the literal pin must be vacuous on the wrapped pre-L7 fragment"
+    );
+    assert!(
+        !cli_comment_states_the_acl_blindness(pre_l7),
+        "ACL-blindness pin must refuse the pre-L7 wording"
+    );
+    let pre_l7_crlf = pre_l7.replace('\n', "\r\n");
+    assert!(
+        !cli_comment_states_the_acl_blindness(&pre_l7_crlf),
+        "ACL-blindness pin must refuse the pre-L7 wording in CRLF text"
+    );
+    // A rewording that drops "blind to ACLs" while keeping the rest.
+    let dropped = "/// mode-bit test refuses a mode-writable root, but on macOS it cannot\n/// see ACLs, so an ACL-broadened `0755` root is accepted, and the";
+    assert!(
+        !cli_comment_states_the_acl_blindness(dropped),
+        "ACL-blindness pin must refuse a rewording that drops 'blind to ACLs'"
+    );
+    // The live wording passes.
+    let live = "/// mode-bit test refuses a mode-writable root, but on macOS it is blind\n/// to ACLs, so an ACL-broadened `0755` root is accepted, and the";
+    assert!(
+        cli_comment_states_the_acl_blindness(live),
+        "ACL-blindness pin must accept the live wording"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the H2.33 audit in
+/// `tests/redteam_battery.rs` (`h2_33_cfg_audit`) used to scan only the
+/// core crate's `src/`, so the CLI crate's environment-variable reads
+/// were invisible to it -- the shipped CLI had env-var-controlled
+/// behaviour (the `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` test seam)
+/// the audit could not see. This test is the mirror of that audit for
+/// the CLI crate's own sources: it enforces the same two rules here --
+/// no `debug_assert!` / `cfg!(debug_assertions)` outside `//` comments,
+/// and no runtime environment-variable read outside the allowlist below.
+/// It lives here (not only in the red-team battery) because the core
+/// package excludes `cli/**`: on a packaged crate the battery silently
+/// skips the absent CLI directory, while this crate ships its own
+/// sources, so this test always runs here. The allowlist is duplicated
+/// from `h2_33_cfg_audit`; update both copies together.
+const H2_33_ALLOWED_ENV_VARS: [&str; 2] = [
+    "ACTIVE_INFINITY_SIGN_SEED",
+    "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+];
+
+/// The mirror of `h2_33_cfg_audit` for one source line: the debug
+/// patterns match only outside `//` comments (the `lib.rs` doc comments
+/// narrate the seam's debug-only history in prose), and an env read
+/// whose name is not a string literal fails closed.
+fn h2_33_cli_line_is_clean(file: &std::path::Path, line: &str) -> Result<(), String> {
+    let code = line.split_once("//").map_or(line, |(code, _)| code);
+    if code.contains("debug_assert!") || code.contains("cfg!(debug_assertions)") {
+        return Err(format!(
+            "{} contains a debug-only assertion or branch",
+            file.display()
+        ));
+    }
+    for marker in ["env::var(\"", "env::var_os(\""] {
+        let mut rest = code;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let Some(end) = after.find('"') else {
+                return Err(format!(
+                    "{} has an environment-variable read whose name is not a string literal",
+                    file.display()
+                ));
+            };
+            let name = &after[..end];
+            if !H2_33_ALLOWED_ENV_VARS.contains(&name) {
+                return Err(format!(
+                    "{} reads environment variable `{}` outside the H2.33 allowlist",
+                    file.display(),
+                    name
+                ));
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_sources_pass_the_h2_33_audit() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    let mut stack = vec![src];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("cli src exists").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "no CLI source files found");
+    for file in files {
+        let text = fs::read_to_string(&file).expect("cli source reads");
+        for line in text.lines() {
+            h2_33_cli_line_is_clean(&file, line).unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F3: process-environment mutation is
+/// confined to the two single-test targets
+/// (`tests/parent_shell_seam.rs`, `tests/parent_sign_seed.rs`). The guards
+/// there mutate the process environment, which is not thread-safe (see the
+/// target headers for the mechanism); the shared `cli_tests` binary runs its
+/// ~70 tests concurrently, so no mutation may live here. This pin scans
+/// every `.rs` file under this crate's `tests/` for the mutation calls and
+/// requires the hit set to be exactly the two single-test targets; it also
+/// requires each target to hold exactly one test, the expected test, and the
+/// confinement + edition-2024 notes. A doc-gate pin in the root crate cannot
+/// do this: the root package excludes `cli/**`, so a root test reading these
+/// files would panic on a packaged crate (the L6 move precedent).
+/// The needles are assembled from parts, never written as one literal: this
+/// test's own source is one of the scanned files, and a literal needle here
+/// would trip the scan it runs.
+fn process_env_mutation_needles() -> [String; 2] {
+    [
+        ["std::env::set_", "var("].concat(),
+        ["std::env::remove_", "var("].concat(),
+    ]
+}
+
+#[test]
+fn process_env_mutation_is_confined_to_the_single_test_targets() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let needles = process_env_mutation_needles();
+    let mut hits: Vec<String> = Vec::new();
+    let mut stack = vec![tests.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("cli tests dir exists").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let text = fs::read_to_string(&path).expect("cli test source reads");
+                if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                    hits.push(
+                        path.strip_prefix(&tests)
+                            .expect("scanned file is under tests")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+    }
+    hits.sort();
+    assert_eq!(
+        hits,
+        vec![
+            "parent_shell_seam.rs".to_string(),
+            "parent_sign_seed.rs".to_string(),
+        ],
+        "process-env mutation must live only in the two single-test targets, found in: {hits:?}"
+    );
+    for (file, test_fn) in [
+        (
+            "parent_shell_seam.rs",
+            "unarmed_commands_succeed_when_the_parent_shell_arms_the_seam",
+        ),
+        (
+            "parent_sign_seed.rs",
+            "a_parent_sign_seed_does_not_sign_or_break_a_plain_store_put",
+        ),
+    ] {
+        let text = fs::read_to_string(tests.join(file)).expect("single-test target exists");
+        assert_eq!(
+            text.matches("#[test]").count(),
+            1,
+            "{file} must hold exactly one test"
+        );
+        assert!(
+            text.contains(&format!("fn {test_fn}")),
+            "{file} must hold {test_fn}"
+        );
+        assert!(
+            text.contains("process-env mutation is confined"),
+            "{file} must carry the confinement note"
+        );
+        assert!(
+            text.contains("edition 2024"),
+            "{file} must carry the edition-2024 note"
+        );
+    }
 }

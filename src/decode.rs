@@ -143,10 +143,13 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// Refuse an image whose decoded form would exceed
 /// `Limits::max_decoded_bytes` (INF-01, R2-INF-DEC-01).
 ///
-/// Every byte `decode_validated` is about to clone as owned data is charged
-/// here, per use, before any cloning happens: a string referenced by N nodes
-/// is charged N times, a blob payload once per `Blob` node that carries it,
-/// a named unit once per `Quantity` node, a type-enum member once per
+/// Every payload byte `decode_validated` is about to clone as owned data is
+/// charged here, per use, before any cloning happens, and every record struct
+/// or tuple slot listed below is charged on top of its payload — with one
+/// exception: the `String` slot of each constraint enum item is not yet
+/// charged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). A string referenced by N
+/// nodes is charged N times, a blob payload once per `Blob` node that carries
+/// it, a named unit once per `Quantity` node, a type-enum member once per
 /// `SchemaField` that names the type (the type table is an indirection the
 /// per-string count cannot see — the member string is directly referenced
 /// exactly once, by the interned type entry, while decode clones it once
@@ -155,18 +158,32 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// payload bytes, each annotation charges `size_of::<Annotation>()`, each
 /// provenance entry charges `size_of::<ProvEntry>()`, each extension
 /// charges `size_of::<(u64, Vec<u8>)>()`, each table/schema-table field
-/// charges `size_of::<(String, NodeId)>()`, and each binding charges
-/// `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`: a
+/// charges `size_of::<(String, NodeId)>()`, each array child charges
+/// `size_of::<NodeId>()`, each type-enum member charges
+/// `size_of::<String>()` per referencing `SchemaField`, each binding
+/// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`,
+/// and each Interpolate part charges `size_of::<InterpPart>()` on top of its
+/// literal text: a
 /// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
-/// empty extension payload, an empty field name) still allocates a full
+/// empty extension payload, an empty field name, an empty enum member)
+/// still allocates a full
 /// struct on push, and charging only payload bytes let 50,000 zero-payload
-/// annotations (2,000,000 bytes of structs) pass a 1 MiB budget
+/// annotations (2,000,000 bytes of structs on 64-bit) pass a 1 MiB budget
 /// (R2-INF-DEC-03 rework 2, F1) -- and 65,536 zero-payload extensions
-/// (2,097,152 bytes of tuples) the same until CAND-R2-INF-DEC-03-R3-F1,
-/// and 262,144 four-field tables (33,554,432 bytes of field Vecs under a
+/// (2,097,152 bytes of tuples on 64-bit) the same until CAND-R2-INF-DEC-03-R3-F1,
+/// and 262,144 four-field tables (33,554,432 bytes of field Vecs on 64-bit under a
 /// 1,048,576-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F2,
-/// and 209,715 five-char bindings (11,744,040 bytes of tuples under a
-/// 1,048,575-byte name charge) the same until CAND-R2-INF-DEC-03-R3-F3.
+/// and 209,715 five-char bindings (11,744,040 bytes of tuples on 64-bit
+/// under a 1,048,575-byte name charge) the same until
+/// CAND-R2-INF-DEC-03-R3-F3,
+/// and one 65,536-empty-member enum named by one SchemaField (1,572,864
+/// bytes of member `String`s on 64-bit under a 0-byte member-text charge) the same
+/// until CAND-R2-INF-DEC-03-R3-F2-R1-F1, and one Array root holding
+/// 2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a
+/// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN,
+/// and one Interpolate node with 65,536 `Expr` parts (1,572,864 bytes of
+/// parts Vec on 64-bit under a 0-byte charge) the same until
+/// CAND-R2-INF-DEC-03-R3-F2-PARTS.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
@@ -178,6 +195,13 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// runs. An image that passes has decoded output bounded by the ceiling
 /// plus the node arena (`max_nodes` entries); `validate()` and the
 /// zero-copy `view` path do not call this and are unaffected.
+///
+/// The metadata-only accessors (`decode_provenance_with` and
+/// `decode_annotations_with`) run this same pre-pass, so they refuse on
+/// the total charge even for record classes they never materialise
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-L5).
+/// Binding tuples are charged here too (CAND-R2-INF-DEC-03-R3-F3-R1-L4),
+/// so a binding flood refuses through those accessors as well.
 fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     let budget = validated.limits_snapshot().max_decoded_bytes;
     let mut total: u64 = 0;
@@ -196,9 +220,12 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     };
     // Materialised bytes of each type entry's enum members, computed once
     // per type (not once per referencing node): only code 8 (`Enum`) clones
-    // strings, and only its `AUX_TYPE_ENUM_ITEM` aux records do. The sum is
-    // saturated, not budget-checked, here: it is only a per-type figure, and
-    // the budget trips when a `SchemaField` actually charges it below.
+    // strings, and only its `AUX_TYPE_ENUM_ITEM` aux records do. Each member
+    // costs one `String` slot, charged at `size_of::<String>()`, plus its text, per referencing
+    // `SchemaField` -- the slot is charged here so the per-type figure
+    // matches what `decode_type` clones per node. The sum is saturated, not
+    // budget-checked, here: it is only a per-type figure, and the budget
+    // trips when a `SchemaField` actually charges it below.
     let type_count = validated.span(crate::layout::Section::Types).count;
     let mut type_cost: Vec<u64> = Vec::with_capacity(type_count as usize);
     for index in 0..type_count {
@@ -209,7 +236,16 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
             for offset in start..end {
                 let (tag, value) = validated.aux(offset)?;
                 if tag == crate::layout::AUX_TYPE_ENUM_ITEM {
-                    cost = cost.saturating_add(validated.string(value)?.len() as u64);
+                    // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL): every member
+                    // materialises one `String`, charged at `size_of::<String>()`, per
+                    // referencing `SchemaField`, even when it is empty, so the
+                    // slot cost is charged per member on top of the member
+                    // text. Charging only the text let one 65,536-empty-member
+                    // enum pass a 1 MiB budget while materialising 1,572,864
+                    // bytes of member Strings on 64-bit per referencing field.
+                    cost = cost.saturating_add(
+                        size_of::<String>() as u64 + validated.string(value)?.len() as u64,
+                    );
                 }
             }
         }
@@ -225,18 +261,35 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 &mut total,
                 validated.unit_name_len(node_u32(rec.a, index)?)?,
             )?,
+            7 => {
+                let start = node_u32(rec.a, index)?;
+                let end = node_range_end(start, node_u32(rec.b, index)?, index)?;
+                // CAND-R2-INF-DEC-03-R3-F2-CHILDREN (HIGH): every child
+                // materialises one `NodeId` (4 bytes measured) in the
+                // elements Vec even when the child node itself costs 0 (a
+                // Null child charges nothing), so the slot cost is charged
+                // per child. Charging nothing let one Array root holding
+                // 2,097,152 copies of one Null pass a 1 MiB budget while
+                // materialising 8,388,608 bytes of elements Vec.
+                // `capacity_hint` is exact (the min of the child count and
+                // the children-table size), so the per-child charge is the
+                // materialised size, not a lower bound.
+                for _offset in start..end {
+                    charge(&mut total, size_of::<NodeId>() as u64)?;
+                }
+            }
             8 | 20 => {
                 let start = node_u32(rec.a, index)?;
                 let end = node_range_end(start, node_u32(rec.b, index)?, index)?;
                 for offset in start..end {
                     let (name, _node) = validated.field(offset)?;
                     // CAND-R2-INF-DEC-03-R3-F2 (HIGH): every field materialises
-                    // one `(String, NodeId)` tuple (32 bytes measured) even when
+                    // one `(String, NodeId)` tuple, charged at `size_of::<(String, NodeId)>()`, even when
                     // its name is empty, so the tuple cost is charged per field
                     // on top of the name length. Charging only the name lengths
                     // let 262,144 four-field tables (1,048,576 bytes of names,
                     // exactly the 1 MiB budget) pass while materialising
-                    // 33,554,432 bytes of field Vecs.
+                    // 33,554,432 bytes of field Vecs on 64-bit.
                     charge(&mut total, size_of::<(String, NodeId)>() as u64)?;
                     charge(&mut total, validated.string(name)?.len() as u64)?;
                 }
@@ -251,6 +304,24 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                 let end = node_range_end(start, node_u32(rec.b, index)?, index)?;
                 for offset in start..end {
                     let (tag, value) = validated.part(offset)?;
+                    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH): every part
+                    // materialises one `InterpPart`, charged at `size_of::<InterpPart>()`, in
+                    // the parts Vec even when the part itself costs 0 (an
+                    // `Expr` part charges nothing else; an empty `Literal`
+                    // part charges no payload), so the slot cost is charged
+                    // per part on top of the literal text. Charging only the
+                    // text let one Interpolate node with 65,536 `Expr` parts
+                    // pass a 1 MiB budget while materialising 1,572,864
+                    // bytes of parts Vec on 64-bit. The slot charge is NOT a double
+                    // count for `Literal` parts: the text charge covers the
+                    // String's heap payload (its length) while the slot
+                    // charge covers the `InterpPart` enum itself in
+                    // the Vec -- disjoint memory, the same split the field
+                    // arm makes between the `(String, NodeId)` tuple and the
+                    // name length. `capacity_hint` is exact (the min of the
+                    // part count and the parts-table size), so the per-part
+                    // charge is the materialised size, not a lower bound.
+                    charge(&mut total, size_of::<InterpPart>() as u64)?;
                     if tag == crate::layout::PART_LITERAL {
                         charge(&mut total, validated.string(value)?.len() as u64)?;
                     }
@@ -310,23 +381,27 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     for index in 0..validated.span(crate::layout::Section::Annotations).count {
         let (_node, kind, a, _b) = validated.annotation(index)?;
         // R2-INF-DEC-03 rework 2 (F1, HIGH): every annotation materialises
-        // one `Annotation` struct (40 bytes measured) even when its kind
+        // one `Annotation` struct, charged at `size_of::<Annotation>()`, even when its kind
         // carries no string (`AiImmutable`), so the struct cost is charged
         // per annotation on top of the payload string. Charging only the
         // string let 50,000 zero-payload annotations (2,000,000 bytes of
-        // structs) pass a 1 MiB budget.
+        // structs on 64-bit) pass a 1 MiB budget.
         charge(&mut total, size_of::<Annotation>() as u64)?;
         if kind == ANN_KIND_INTENT || kind == ANN_KIND_CONSTRAINT {
             charge(&mut total, validated.string(a)?.len() as u64)?;
         }
     }
     // CAND-R2-INF-DEC-03-R3-F3 (MEDIUM): every binding materialises two
-    // tuples -- one `(&str, NodeId)` (24 bytes) from `Validated::bindings()`
-    // and one `(String, NodeId)` (32 bytes) from `decode_validated` -- on
-    // top of the name length, so 56 bytes per binding are charged here.
-    // Charging only the name lengths let 209,715 five-char names
-    // (1,048,575 bytes of names, just under a 1 MiB budget) pass while
-    // materialising 11,744,040 bytes of tuples. The loop reads one record
+    // tuples -- one `(&str, NodeId)` from `Validated::bindings()` (the
+    // transient `Vec<(&str, NodeId)>` `decode_validated` maps into owned
+    // `String`s) and one `(String, NodeId)` from `decode_validated` -- on
+    // top of the name length, so `size_of::<(&str, NodeId)>()` plus
+    // `size_of::<(String, NodeId)>()` per binding are charged here. The
+    // charge uses `size_of`, never a literal: the tuple sizes are
+    // architecture-dependent, so no byte count is stated here. Charging
+    // only the name lengths let 209,715 five-char names (1,048,575 bytes
+    // of names, just under a 1 MiB budget) pass while materialising
+    // 11,744,040 bytes of tuples on 64-bit. The loop reads one record
     // at a time through `binding_entry` instead of `Validated::bindings()`,
     // so the pre-pass itself allocates nothing here -- the old loop
     // allocated the whole `Vec<(&str, NodeId)>` before charging a byte.
@@ -338,11 +413,11 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     }
     charge(&mut total, validated.provenance_string_bytes()?)?;
     // R2-INF-DEC-03 rework 2 (F1, HIGH, provenance analogue): every entry
-    // materialises one `ProvEntry` struct (64 bytes measured) even when its
+    // materialises one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, even when its
     // value carries no string (`Int`/`Flag`/`Hash`), so the struct cost is
     // charged per entry on top of the key and `Text` lengths. Charging only
     // the strings let 65,536 zero-text `Flag` entries (4,194,304 bytes of
-    // structs, 393,216 bytes of keys) pass a 1 MiB budget.
+    // structs on 64-bit, 393,216 bytes of keys) pass a 1 MiB budget.
     charge(
         &mut total,
         (validated.provenance_entry_count()?)
@@ -355,10 +430,10 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
     for index in 0..validated.span(crate::layout::Section::Extensions).count {
         let (_tag, _offset, len) = validated.extension_entry(index)?;
         // CAND-R2-INF-DEC-03-R3-F1 (HIGH): every extension materialises
-        // one `(u64, Vec<u8>)` tuple (32 bytes measured) even when its
+        // one `(u64, Vec<u8>)` tuple, charged at `size_of::<(u64, Vec<u8>)>()`, even when its
         // payload is empty, so the tuple cost is charged per extension on
         // top of the payload bytes. Charging only the lengths let 65,536
-        // zero-payload extensions (2,097,152 bytes of tuples) pass a
+        // zero-payload extensions (2,097,152 bytes of tuples on 64-bit) pass a
         // 1 MiB budget.
         charge(&mut total, size_of::<(u64, Vec<u8>)>() as u64)?;
         charge(&mut total, len as u64)?;
@@ -699,7 +774,15 @@ fn decode_type(validated: &Validated<'_>, index: u32) -> Result<TypeSpec> {
             closed: flags & 1 != 0,
         },
         8 => {
-            let mut items = Vec::new();
+            // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL): reserve exactly the
+            // member count, so the allocation matches the per-member slot
+            // charge in `type_cost` (`check_decoded_budget`) one-for-one.
+            // `len` is the type entry's aux-record count, and every aux
+            // record of an enum is an `AUX_TYPE_ENUM_ITEM` (any other tag
+            // errors below), so capacity == member count exactly. `len` is
+            // bounded by the aux table (`check_types` refuses an out-of-range
+            // aux range), so the reservation cannot exceed `max_aux` entries.
+            let mut items = Vec::with_capacity(len as usize);
             let end = type_range_end(start, len, index)?;
             for offset in start..end {
                 let (tag, value) = validated.aux(offset)?;
@@ -742,6 +825,18 @@ pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
 /// The decoded-bytes budget is enforced here too, before any cloning
 /// (R2-INF-DEC-03 rework 1).
+///
+/// Shared-pre-pass semantics (CAND-R2-INF-DEC-03-R3-F1-R1-L5): the budget
+/// is enforced on the TOTAL decoded charge, not only on the record class
+/// this accessor materialises. This accessor runs the shared
+/// `check_decoded_budget` pre-pass, so an image whose extension tuples (or
+/// any other class) push the total over the budget is refused here even
+/// though this accessor never materialises those records. This is
+/// fail-closed by design: the budget is defined on the total decoded form,
+/// and one shared pre-pass enforces it for every caller.
+/// Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4):
+/// an image whose binding table pushes the total over the budget is refused
+/// here even though this accessor never materialises a binding tuple.
 pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.
@@ -774,6 +869,18 @@ pub fn decode_annotations(bytes: &[u8]) -> Result<Vec<Annotation>> {
 /// limits instead of silently falling back to the defaults (R2-INF-DEC-03).
 /// The decoded-bytes budget is enforced here too, before any cloning
 /// (R2-INF-DEC-03 rework 1).
+///
+/// Shared-pre-pass semantics (CAND-R2-INF-DEC-03-R3-F1-R1-L5): the budget
+/// is enforced on the TOTAL decoded charge, not only on the record class
+/// this accessor materialises. This accessor runs the shared
+/// `check_decoded_budget` pre-pass, so an image whose extension tuples (or
+/// any other class) push the total over the budget is refused here even
+/// though this accessor never materialises those records. This is
+/// fail-closed by design: the budget is defined on the total decoded form,
+/// and one shared pre-pass enforces it for every caller.
+/// Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4):
+/// an image whose binding table pushes the total over the budget is refused
+/// here even though this accessor never materialises a binding tuple.
 pub fn decode_annotations_with(bytes: &[u8], opts: DecodeOpts) -> Result<Vec<Annotation>> {
     let validated = Validated::new(bytes, opts)?;
     // R2-INF-DEC-03 rework 1 (F1, HIGH): charge the decoded-bytes budget

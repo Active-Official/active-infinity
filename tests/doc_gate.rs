@@ -254,6 +254,29 @@ fn hardening_documents_exist_and_state_their_rules() {
     assert!(compatibility.contains("Deprecation window"));
 }
 
+/// CAND-R2-INF-CLI04-R3-F2-R1-A4: the `ci-contract` gate -- the
+/// in-tree guard that `cli` and `cli-windows` stay named in the
+/// `cli-gate` aggregate (scripts/check_ci_jobs.py, contract items
+/// 1-7) -- must be registered in the hardening matrix, in both
+/// places: the `[gates]` table of invariant-map.toml and the
+/// generated gates table of STATUS.md. The 983 review found the gate
+/// unregistered in both; this pin fails if either registration is
+/// dropped again.
+#[test]
+fn ci_contract_gate_is_registered_in_the_hardening_matrix() {
+    let map =
+        fs::read_to_string(repo_path("docs/hardening/invariant-map.toml")).expect("invariant map");
+    assert!(
+        map.contains("ci-contract = \"python3 scripts/check_ci_jobs.py\""),
+        "invariant-map.toml must register the ci-contract gate with the exact CI command"
+    );
+    let status = fs::read_to_string(repo_path("docs/hardening/STATUS.md")).expect("status");
+    assert!(
+        status.contains("| `ci-contract` | `python3 scripts/check_ci_jobs.py` |"),
+        "STATUS.md must list the ci-contract gate in the generated gates table"
+    );
+}
+
 #[test]
 fn security_spec_lists_every_invariant() {
     let spec = fs::read_to_string(repo_path("docs/spec/security.md")).expect("security spec");
@@ -527,6 +550,9 @@ fn status_publishes_residual_risks_and_the_sign_off_block() {
         // New finding CAND-CANON03-RW3-F2: the skeleton false-positive
         // surface is a documented residual risk in STATUS, not a silent one.
         "A short skeleton vetoes unrelated labels",
+        // CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the deny-only
+        // store-root test seam is a documented residual risk in STATUS.
+        "The shipped CLI reads one test-seam variable in release builds",
     ] {
         assert!(status.contains(phrase), "STATUS must contain {phrase}");
     }
@@ -570,6 +596,15 @@ fn authenticity_layers_are_documented_and_linked() {
     let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
     assert!(store.contains("integrity only"));
     assert!(store.contains("authenticity path"));
+    // CAND-R2-INF-CLI03-R3-F4-R1-L3: the store rustdoc must not repeat the
+    // stale claim the 973 fix removed from the spec. A failed get has one
+    // message; only contains, len, and the success bit remain existence
+    // signals. Pin the exact stale phrase, nothing broader: a wider pin
+    // would reject accurate prose, the failure mode the L8 lexical pins showed.
+    assert!(
+        !store.contains("A failed lookup is also an existence oracle"),
+        "the store docs must not call a failed lookup an existence oracle"
+    );
 }
 
 /// A proof and a signature are separate files with separate jobs; the layout
@@ -1430,7 +1465,12 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// non-POSIX ACLs (macOS, NFSv4/SMB) or a writable destination parent, so
 /// the residual is broader than Windows. This gate pins the corrected
 /// wording on the spec side: the spec states the broader residual and
-/// scopes the closure to Linux. The macOS execution pin lives in
+/// attributes the Linux post-creation defence to two layers, not to
+/// the re-check (which catches only pre-creation swaps) and not to the
+/// root's mode-bit refusal alone: a planted temp name is refused by
+/// the pre-rename identity check regardless of the root's mode, and
+/// the Unix residual is only the check-then-rename race. The macOS
+/// execution pin lives in
 /// `tests/marathon_store_tests.rs`
 /// (`a_group_or_world_writable_root_is_refused`, macOS arm).
 /// (CAND-R2-INF-CLI03-R3-F3-R1-L6: the CLI-comment half of this pin used
@@ -1455,6 +1495,53 @@ fn store_spec_documents_the_windows_writable_root_gap() {
 /// positively. The probe test
 /// `store_spec_acl_residual_probe_catches_reworded_claims` reintroduces
 /// both false claims reworded and confirms the gate fails on them.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F1: the spec's macOS example
+/// used to grant the inert `everyone allow write`; the gate now pins
+/// the directory permissions via the `add_file` needle below.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the "closes on Linux" pin
+/// below used to credit the re-check with the post-creation closure.
+/// The re-check runs once, after the temp file is created and before
+/// the write/rename, so it cannot see a swap after creation; the Linux
+/// defence is two layers -- the root's mode-bit refusal and the
+/// pre-rename identity check -- and the Unix residual is only the
+/// check-then-rename race. The pin is now positive assertions on both
+/// layers plus the narrowed residual, and a negative assertion
+/// rejecting the re-check attribution.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the pin below used to
+/// credit the root's mode-bit refusal alone with the post-creation
+/// closure ("what closes the post-creation swap on Linux is the
+/// root's mode-bit refusal"). That "only" is overstated on Unix:
+/// cli/active-infinity-cli/src/lib.rs:1610 calls temp_file_still_ours
+/// immediately before the rename at :1619, so a planted temp name is
+/// refused regardless of root mode. The sentence now says the Unix
+/// residual is the check-then-rename race, and the gate pins the
+/// narrowed wording verbatim plus the two mechanism needles.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 distinction itself was
+/// unpinned -- the old "(the test is `cfg(unix)`)" sentence passed every
+/// gate, so a revert stayed green. The gate now forbids the `cfg(unix)`
+/// attribution and requires the "blind to ACLs" wording the L7 reword
+/// introduced. The negative needle is the core "(the test is `cfg(unix)`"
+/// (no closing paren): the pre-L7 CLI comment carries a comma after the
+/// backtick, not a paren, so the reviewer's paren-closed needle is
+/// vacuous on the real pre-L7 CLI text even after joining (see the CLI
+/// pin). Known limit: the negative pin is a literal contains, so
+/// a reflow that splits the sentence across two lines would pass it
+/// vacuously; the probe below reintroduces the sentence verbatim, and
+/// the positive pin is the backstop for a full revert to the pre-L7
+/// wording, which drops "blind to ACLs" with it.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5: the create-path half -- the
+/// spec's `0700` sentence was mode-bit only, with no sentence saying
+/// an inheritable non-POSIX ACL can broaden a root `Store::open`
+/// creates. The gate now requires the create-path residual wording
+/// below, so dropping that sentence fails the gate.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5: the L9 scope -- the
+/// shared-root residual sentence names Windows, macOS, Linux mounts,
+/// NFSv4, and SMB, but the only NFSv4 pin was the bare
+/// `spec.contains("NFSv4")`, already satisfied by the blind-spots
+/// list, so reverting the sentence to the pre-L9 "on Windows and on
+/// macOS" stayed green. The gate now requires all five terms in the
+/// one shared-root-residual clause below, and the probe reverts the
+/// sentence and drops each term group to prove the pin fires.)
 #[test]
 fn store_spec_states_the_non_posix_acl_residual() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
@@ -1464,27 +1551,73 @@ fn store_spec_states_the_non_posix_acl_residual() {
 /// The assertions of `store_spec_states_the_non_posix_acl_residual`,
 /// extracted verbatim so the L8 probe test below can run the exact gate
 /// logic against mutated spec text and confirm it fails on a reworded
-/// false claim (see `store_spec_acl_residual_probe_catches_reworded_claims`).
+/// false claim (see `store_spec_acl_residual_probe_catches_reworded_claims`),
+/// and on a reverted L9 scope (see the L9-R1-F5 probe cases there).
 fn assert_store_spec_acl_residual(spec: &str) {
     assert!(
         spec.contains("mode-bit test only"),
         "store spec must state that the writable-root check is a mode-bit test only"
     );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the narrowed residual --
+    // the root's mode-bit refusal is a layer, not the sole block: a
+    // planted temp name is refused by the pre-rename identity check
+    // regardless of the root's mode, and the Unix residual is only the
+    // check-then-rename race. The three pins below are the backstop for
+    // a rewrite that drops any part of the narrowed claim (the verbatim
+    // pin after them is the backstop for a rewrite of the sentence).
     assert!(
-        spec.contains("closes on Linux"),
-        "store spec must scope the re-check's closure to Linux, not Unix"
+        spec.contains("root's mode-bit refusal"),
+        "store spec must still name the root's mode-bit refusal as one layer of the Linux post-creation defence, not the sole block (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        spec.contains("check-then-rename"),
+        "store spec must state that the Unix residual is the check-then-rename race (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
+    );
+    assert!(
+        spec.contains("temp_file_still_ours"),
+        "store spec must name the pre-rename identity check that refuses a planted temp regardless of the root's mode (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1)"
     );
     assert!(
         !spec_carries_the_unix_closure_claim(spec),
         "store spec must not keep the false 'closes on Unix' claim in any wording"
     );
     assert!(
+        !spec_carries_the_recheck_postcreation_closure_claim(spec),
+        "store spec must not claim the re-check closes the post-creation swap"
+    );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the corrected sentence,
+    // pinned verbatim after whitespace normalization. Asserted AFTER
+    // the closure and re-check pins, so the probe's insertions inside
+    // this sentence still fail at those pins first.
+    let normalized_spec = spec_normalized(spec);
+    let corrected = spec_normalized(CORRECTED_POSTCREATION_SENTENCE);
+    assert!(
+        normalized_spec.contains(corrected.as_str()),
+        "store spec must state the corrected post-creation residual sentence verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1)"
+    );
+    assert!(
         spec.contains("macOS"),
         "store spec must name macOS among the mode-bit blind spots"
     );
     assert!(
+        spec.contains("add_file"),
+        "store spec must name the macOS directory permissions (add_file) in the ACL grant, not the inert 'write' grant"
+    );
+    assert!(
         spec.contains("NFSv4"),
         "store spec must name NFSv4 mounts among the mode-bit blind spots"
+    );
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope,
+    // clause-scoped. The bare `spec.contains("NFSv4")` pin above is
+    // satisfied by the blind-spots list (`docs/spec/store.md:53`), so
+    // reverting the shared-root sentence to the pre-L9 "on Windows and
+    // on macOS" left this gate green -- the L9 scope was unpinned. The
+    // helper requires all five terms in the ONE clause that carries
+    // both "shared root" and "documented residual" (the sentence at
+    // `docs/spec/store.md:70-71`), so no other sentence can satisfy it.
+    assert!(
+        spec_shared_root_residual_names_all_platforms(spec),
+        "store spec must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5)"
     );
     assert!(
         spec.contains("writable parent directory"),
@@ -1502,48 +1635,353 @@ fn assert_store_spec_acl_residual(spec: &str) {
         !spec_presents_the_unsafe_ban_as_a_dacl_block(spec),
         "store spec must not present the unsafe ban as a technical block on the DACL read"
     );
+    assert!(
+        !spec.contains("(the test is `cfg(unix)`"),
+        "store spec must not keep the pre-L7 misattribution (the test is `cfg(unix)`)"
+    );
+    assert!(
+        spec.contains("blind to ACLs"),
+        "store spec must state that the mode-bit test is blind to ACLs on macOS"
+    );
+    assert!(
+        spec.contains("The `0700` is the mode bits only"),
+        "store spec must state that the 0700 creation mode is the mode bits only"
+    );
+    assert!(
+        spec.contains("The create-path broadening stays a documented residual"),
+        "store spec must state that the create-path ACL broadening stays a documented residual"
+    );
+    assert!(
+        spec.contains("Every write re-checks the root after the scratch file is created"),
+        "store spec must state that every write re-checks the root after the scratch file is created (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6)"
+    );
+    assert!(
+        spec.contains("The window between the last re-check and the link itself stays a documented residual"),
+        "store spec must state that the window between the last re-check and the link stays a documented residual (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6)"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the bounded-scope
+    // correction. The old sentence ("bounded because a substituted object
+    // fails the content-hash check") scoped the bound to the whole shared
+    // root; the hash check bounds only the bytes `get` returns, and a
+    // shared root can still deny service and plant `<hash>.sig`. The
+    // negative pin refuses the old sentence in any surrounding prose;
+    // the two verbatim pins (after whitespace normalization, like
+    // CORRECTED_POSTCREATION_SENTENCE above) pin the corrected wording
+    // in both bullets it spans. Any drift in the corrected claim fails
+    // the gate without editing the gate.
+    assert!(
+        !spec.contains("bounded because a substituted object fails the content-hash check"),
+        "store spec must not keep the unscoped 'bounded because a substituted object fails the content-hash check' claim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
+    let corrected_bounded_scope = spec_normalized(CORRECTED_BOUNDED_SCOPE);
+    assert!(
+        normalized_spec.contains(corrected_bounded_scope.as_str()),
+        "store spec must state the corrected bounded-scope wording verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
+    let corrected_first_writer = spec_normalized(CORRECTED_FIRST_WRITER);
+    assert!(
+        normalized_spec.contains(corrected_first_writer.as_str()),
+        "store spec must state the corrected first-writer-wins wording verbatim (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1)"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: splits lowercased spec text into clauses
-/// for the two helpers below. Clauses end at ". ", "! ", "? " and ";" (a
-/// bare "." does not split, so `src/lib.rs` stays one clause).
+/// for the three helpers below. Clauses end at ". ", "! ", "? " and ";" (a
+/// bare "." does not split, so `src/lib.rs` stays one clause). A physical
+/// line break is NOT a clause boundary: the spec is hard-wrapped at ~80
+/// columns, so a claim split over two lines stays one clause
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the old split on '\n' let the
+/// exact historical claim back in wrapped -- "The re-check closes / on
+/// Unix stays open there" -- because neither half carries "closes" and
+/// "unix" together). Newlines are joined to spaces before the
+/// sentence-terminator split, and every clause is whitespace-normalized
+/// (split_whitespace + join), so wrapping is invisible to the helpers.
+/// (The old ".\n" / "!\n" / "?\n" replaces are gone: after the join no
+/// newline remains for them to match.)
 fn spec_clauses(lower: &str) -> Vec<String> {
     lower
+        .replace('\n', " ")
         .replace(". ", "\n")
-        .replace(".\n", "\n")
         .replace("! ", "\n")
-        .replace("!\n", "\n")
         .replace("? ", "\n")
-        .replace("?\n", "\n")
         .replace(';', "\n")
         .split('\n')
-        .map(|clause| clause.to_string())
+        .map(|clause| clause.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect()
 }
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F7 (row 1283): the three cases
+/// `spec_clauses` must get right, pinned directly. The normalization
+/// (newlines joined to spaces before the split, every clause
+/// whitespace-normalized) landed in row 1277 (F1); this test is what
+/// proves it is still there -- revert it and the wrapped case fails
+/// (negative control N1). Dot-in-path: the "." inside `src/lib.rs`
+/// is not a boundary, so the path stays one clause. Wrapped
+/// sentence: a sentence wrapped across a line break stays one clause
+/// -- the "\n" is joined to a space, not a boundary. EOF: a sentence
+/// at end-of-file, with no trailing boundary, is still a clause.
+#[test]
+fn spec_clauses_dot_in_path_wrapped_sentence_and_eof() {
+    assert_eq!(
+        spec_clauses("see src/lib.rs for the rule. next sentence"),
+        vec![
+            "see src/lib.rs for the rule".to_string(),
+            "next sentence".to_string()
+        ],
+        "dot-in-path: the '.' inside src/lib.rs must not split the clause"
+    );
+    assert_eq!(
+        spec_clauses("the re-check closes\non unix stays open there. next"),
+        vec![
+            "the re-check closes on unix stays open there".to_string(),
+            "next".to_string()
+        ],
+        "wrapped sentence: a line break must not split the clause"
+    );
+    assert_eq!(
+        spec_clauses("first sentence. final claim without terminator"),
+        vec![
+            "first sentence".to_string(),
+            "final claim without terminator".to_string()
+        ],
+        "EOF: a sentence with no trailing boundary is still a clause"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: whitespace-normalized text for
+/// the verbatim pin below: every run of whitespace (spaces, newlines
+/// from the spec's ~80-column hard wrap, tabs) collapses to one space,
+/// so a reflow can never defeat the pin.
+fn spec_normalized(spec: &str) -> String {
+    spec.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the corrected post-creation
+/// residual sentence, pinned verbatim (after whitespace normalization)
+/// in `assert_store_spec_acl_residual`. The whole corrected BULLET was
+/// considered first and rejected: the bullet also carries the
+/// "(it forbids `unsafe` in its own code ...)" parenthetical, which the
+/// L8 design explicitly permits rewording as an accurate cross-reference
+/// ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`", the probe's
+/// passing case), so a whole-bullet verbatim pin would refuse accurate
+/// prose the gate must accept. This sentence is the largest verbatim
+/// unit compatible with that allowance: any drift in the corrected
+/// claim fails the gate without editing the gate.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: the sentence used to
+/// credit the root's mode-bit refusal alone with closing the swap on
+/// Linux; a planted temp name is refused by the pre-rename identity
+/// check regardless of the root's mode, so the Unix residual is only
+/// the check-then-rename race.)
+const CORRECTED_POSTCREATION_SENTENCE: &str = concat!(
+    "The post-creation temp-name swap stays open there, the same residual as on Windows: ",
+    "the CLI's re-check catches only a swap that happened before the temp file was created, ",
+    "and on Linux a planted temp name is refused by the CLI's pre-rename ",
+    "identity check (`temp_file_still_ours` in `cli/active-infinity-cli/src/lib.rs`, ",
+    "called immediately before the rename) regardless of the root's mode -- the root's ",
+    "mode-bit refusal is a layer, not the sole block: it refuses a group- or ",
+    "world-writable root, so another user cannot plant the temp name inside the root ",
+    "in the first place -- and the Unix residual is only the check-then-rename race, ",
+    "a swap landing between the check and the rename."
+);
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the corrected
+/// bounded-scope wording, pinned verbatim (after whitespace
+/// normalization) in `assert_store_spec_acl_residual`. The old sentence
+/// ("bounded because a substituted object fails the content-hash check
+/// and `get` reports it as absent or unreadable") presented the hash
+/// check as bounding the whole shared root; the corrected wording scopes
+/// it to the bytes `get` returns and states the two things it does not
+/// bound -- availability (unlink, a mismatched occupant blocking `put`
+/// permanently) and evidence (`<hash>.sig` is not content-addressed, so
+/// a planted envelope is what `get_signature` returns and authenticity
+/// requires `get_verified` with a pinned key). The three sentences are
+/// one const because they are one claim-set: dropping any one of them
+/// re-opens the gap the row names.
+const CORRECTED_BOUNDED_SCOPE: &str = concat!(
+    "The bound is an integrity bound only: the content-hash check bounds ",
+    "only the bytes `get` returns -- a substituted object fails the check ",
+    "and `get` reports it as absent or unreadable. It does not bound ",
+    "availability or evidence: a shared root can deny service (an object ",
+    "can be unlinked, and a mismatched occupant at an object path blocks ",
+    "`put` permanently, since there is no delete or repair API) and can ",
+    "plant `<hash>.sig`, which is not content-addressed -- an envelope ",
+    "planted before the publisher stores theirs, or after unlinking the ",
+    "publisher's, is the envelope `get_signature` returns. Envelope ",
+    "presence is therefore not evidence of authorship: authenticity ",
+    "requires `get_verified` with a pinned key.",
+);
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the corrected
+/// first-writer-wins wording for the one-envelope bullet, pinned verbatim
+/// (after whitespace normalization) in `assert_store_spec_acl_residual`.
+/// The old bullet ("refused rather than replacing evidence a reader may
+/// have pinned") read as root-trust-independent; the corrected sentence
+/// says who wins the race -- whoever writes `<hash>.sig` first -- and
+/// that a planted envelope blocks the publisher's `put_signed`
+/// permanently.
+const CORRECTED_FIRST_WRITER: &str = concat!(
+    "That is first-writer-wins, not root-trust-independent: whoever writes ",
+    "`<hash>.sig` first -- publisher or an attacker on a shared root -- owns ",
+    "the envelope `get_signature` returns, and the planted envelope blocks ",
+    "the publisher's `put_signed` permanently.",
+);
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): the probe's
+/// mutation anchors as named constants. Each is a verbatim fragment of
+/// the hard-wrapped live spec (`docs/spec/store.md`; line numbers are
+/// the base-3481419 locations -- the spec's own text is the authority,
+/// not the number). The probe mutates the live spec by `replacen` on
+/// these fragments, so a reword or reflow that moves or splits one used
+/// to fail at a "probe setup" `assert_ne!`, which reads like a gate bug
+/// while saying nothing about what changed. `assert_probe_anchors_current`
+/// (below) now checks every anchor up front and fails with the constant
+/// name and the spec line to update instead; the `assert_ne!` guards
+/// stay as backstops. Decision (row 1282): option A over option B
+/// (a self-contained fixture spec for the probe). A fixture would
+/// duplicate the whole pinned spec surface into the test -- every pin
+/// the gate checks would need a shadow copy -- and that copy would
+/// itself drift from the live spec, so the probe would stop proving
+/// anything about the shipped text unless a live-file baseline check
+/// re-proved it, which is the property option A keeps directly. The
+/// six anchors (ten `replacen` sites; the residual anchor is also
+/// the prefix of both replacement strings, and the shared-root-scope
+/// anchor is the needle of all three L9-R1-F5 cases):
+/// - `PROBE_ANCHOR_RESIDUAL` -- `docs/spec/store.md:58`, 2 needles + 2
+///   replacement prefixes (closure loop, re-check-post-creation loop).
+/// - `PROBE_ANCHOR_BLIND` -- `docs/spec/store.md:53`, 2 needles
+///   (cfg(unix) restoration, blind-to-ACLs drop).
+/// - `PROBE_ANCHOR_0700` -- `docs/spec/store.md:90`, 1 needle
+///   (create-path rewording).
+/// - `PROBE_ANCHOR_RECHECK` -- `docs/spec/store.md:26`, 1 needle
+///   (re-check-sentence rewording).
+/// - `PROBE_ANCHOR_PAREN` -- `docs/spec/store.md:65`, 1 needle
+///   (accurate cross-reference passing case).
+/// - `PROBE_ANCHOR_SHARED_ROOT_SCOPE` -- `docs/spec/store.md:71`, 3 needles
+///   (L9 revert, NFSv4/SMB drop, Linux drop -- row 1287).
+///
+/// The appended probe cases (`format!("{spec}\n{wording}\n")`) carry no
+/// anchor and are unaffected. The gate's own pins in
+/// `assert_store_spec_acl_residual` are NOT anchors -- they are the
+/// property under test -- and are untouched by this row.
+const PROBE_ANCHOR_RESIDUAL: &str = "stays open there, the same residual as on Windows";
+const PROBE_ANCHOR_BLIND: &str = "but on macOS it is blind to ACLs, so an";
+const PROBE_ANCHOR_0700: &str = "The `0700` is the mode bits only";
+const PROBE_ANCHOR_RECHECK: &str =
+    "Every write re-checks the root after the scratch file is created";
+const PROBE_ANCHOR_PAREN: &str =
+    "(it forbids `unsafe` in its own code and adds no new dependency for this)";
+const PROBE_ANCHOR_SHARED_ROOT_SCOPE: &str =
+    "on Windows, macOS, and Linux mounts with non-POSIX ACLs (NFSv4/SMB)";
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: the false "closes the window on Unix"
 /// claim, in every wording the gate must catch. The old
 /// `!spec.contains("closes on Unix")` pin caught one capitalisation of one
 /// wording only, and even a three-needle list misses combinations ("closes
 /// the window on every Unix" passed the first revision of this fix -- the
-/// fix-level control FC1a caught it). The claim is therefore matched on
-/// its shape, per clause: a clause ties "closes" to "unix" with a window
-/// or a scope word ("the window", "every", "all", "each") or with the
-/// direct "closes on unix" adjacency. That covers "closes the window on
-/// Unix" (with or without "That"), "closes on every Unix", "closes the
-/// window on every Unix" and "closes on Unix", in any capitalisation (the
-/// spec is lowercased first). The corrected "closes on Linux" has no
-/// "unix" and matches nothing, and an unrelated "closes ... on Unix"
-/// clause without a window or scope word does not match either. ("The
-/// window" is matched with its article so the OS name "Windows" does not
-/// count.)
+/// fix-level control FC1a caught it). The claim is matched on its shape,
+/// per clause (clauses are whitespace-normalized and line breaks are not
+/// boundaries -- see `spec_clauses`). Two arms:
+/// - "closes" + a closure platform ("unix", "macos", "darwin"), with NO
+///   scope word required (the historical claim had no "window" word; the
+///   old SCOPE list -- "the window", "every", "all", "each" -- is gone,
+///   which also removes the substring false positives it caused, e.g.
+///   "everyone" containing "every"). The platform must be the one
+///   "closes" is predicated of: the first whole-word platform name after
+///   the first "closes" in the clause decides
+///   (`closes_on_closure_platform` below -- platforms unix, macos,
+///   darwin, linux, windows). That covers "closes the window on Unix"
+///   (with or without "That"), "closes on every Unix", "closes the
+///   window on every Unix", "closes on Unix", "Closes the Unix window",
+///   and "The re-check closes the window on macOS", in any capitalisation
+///   (the spec is lowercased first; the appended all-capitals probe case
+///   pins this, row 1280, F4). The corrected wording carries no
+///   "closes" predicated of any platform at all
+///   (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: it states the Unix
+///   residual as the check-then-rename race), so it matches nothing --
+///   and neither does accurate prose that names Unix only in a contrast
+///   ("The re-check closes on Linux, but on Unix a chmod +a "everyone
+///   allow write" grant leaves 0755 and is still accepted").
+/// - "closed" / "closing" + "on unix" / "on macos" / "on darwin" later
+///   in the same clause, in that order. The bare "closed" + platform
+///   co-occurrence is deliberately NOT used: the shipped spec's own
+///   accurate sentence ("the Win32 `GetFileInformationByHandle` route
+///   is closed too ... the other non-Unix `root_identity` arm",
+///   `docs/spec/store.md:130`) carries "closed" and "unix" in one
+///   clause, so bare co-occurrence would refuse the shipped spec. The
+///   "on <platform>" tie is what distinguishes the closure claim
+///   ("The window is closed on Unix by the re-check") from that
+///   sentence ("closed too", no "on <platform>" after it).
+///
+/// Known limits, by design: a claim that hides the object behind a
+/// pronoun ("the re-check closes it") or splits the re-check and the
+/// "closes" across two clauses is not caught; neither is a claim that
+/// fronts the platform ("On Unix the re-check closes the window") or
+/// names Linux first after "closes" ("The re-check closes on Linux and
+/// on Unix") -- see `closes_on_closure_platform`. The verbatim pin on the
+/// corrected sentence in `assert_store_spec_acl_residual` is the backstop
+/// for a rewrite of that sentence, and the positive pins on the
+/// check-then-rename race and `temp_file_still_ours` are backstops only
+/// against a rewrite that drops the narrowed mechanism
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1). Neither is a backstop
+/// against an ADDED false claim, which keeps those pins intact
+/// (row 1279, F3) -- the negative pin above is the only guard for added claims.
+fn closes_on_closure_platform(clause: &str) -> bool {
+    const CLOSURE_PLATFORM: [&str; 3] = ["unix", "macos", "darwin"];
+    const OTHER_PLATFORM: [&str; 2] = ["linux", "windows"];
+    let Some(rest) = clause.split("closes").nth(1) else {
+        return false;
+    };
+    rest.split_whitespace()
+        .map(|token| token.trim_matches(|c: char| !c.is_alphanumeric()))
+        .find(|word| CLOSURE_PLATFORM.contains(word) || OTHER_PLATFORM.contains(word))
+        .is_some_and(|word| CLOSURE_PLATFORM.contains(&word))
+}
+
 fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
-    const SCOPE: [&str; 5] = ["the window", "every", "all", "each", "closes on unix"];
+    const PLATFORM_ON: [&str; 3] = ["on unix", "on macos", "on darwin"];
     let lower = spec.to_lowercase();
     spec_clauses(&lower).iter().any(|clause| {
-        clause.contains("closes")
-            && clause.contains("unix")
-            && SCOPE.iter().any(|word| clause.contains(word))
+        (clause.contains("closes") && closes_on_closure_platform(clause))
+            || ["closed", "closing"].iter().any(|verb| {
+                clause
+                    .split(*verb)
+                    .skip(1)
+                    .any(|rest| PLATFORM_ON.iter().any(|platform| rest.contains(platform)))
+            })
+    })
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the false "the re-check closes
+/// the post-creation swap" claim, in the wordings the gate must catch.
+/// The re-check runs once, after the temp file is created and before
+/// the write/rename, so it cannot see a swap after creation; the
+/// corrected spec credits the pre-rename identity check instead, and
+/// states the Unix residual as the check-then-rename race. The claim
+/// is matched on its shape, per clause: a clause that has the re-check
+/// closing something ("re-check closes" / "recheck closes", adjacent)
+/// AND names the post-creation swap. That covers "the re-check closes
+/// the post-creation swap", "the CLI's re-check closes the
+/// post-creation temp-name swap", and the shipped-then-reverted "the
+/// post-creation temp-name swap the CLI's re-check closes on Linux", in
+/// any capitalisation (the spec is lowercased first). The corrected
+/// sentence does not match: its re-check "catches only a swap that
+/// happened before the temp file was created", and it carries no "closes"
+/// predicated of the re-check at all -- the sentence refuses a planted
+/// temp by the identity check and states the Unix residual as the
+/// check-then-rename race.
+/// Known limits, by design: a claim that hides the object behind a
+/// pronoun ("the re-check closes it") or splits the re-check and the
+/// "closes" across two clauses is not caught; the positive pins on the
+/// check-then-rename race and the identity check are backstops only
+/// against a rewrite that drops the narrowed mechanism, not against an
+/// ADDED false claim (row 1279, F3) -- the negative pin above is the
+/// only guard for added claims.
+fn spec_carries_the_recheck_postcreation_closure_claim(spec: &str) -> bool {
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("post-creation")
+            && (clause.contains("re-check closes") || clause.contains("recheck closes"))
     })
 }
 
@@ -1555,16 +1993,77 @@ fn spec_carries_the_unix_closure_claim(spec: &str) -> bool {
 /// presents the unsafe ban as the technical block on the DACL read. A bare
 /// cross-reference ("see `#![forbid(unsafe_code)]` in `src/lib.rs:61`")
 /// names the attribute without claiming it blocks anything, so it passes,
-/// even in the DACL paragraph itself.
-/// Known limits, by design: a causal claim split across two clauses ("the
-/// DACL read is impossible; this is because of forbid(unsafe_code)") or
-/// two sentences is not caught, and a denial that names the attribute in
-/// the same clause as the DACL read ("not because of
-/// forbid(unsafe_code)") trips the pin -- rephrase the denial without the
-/// literal, or file a follow-up. The positive pin on "not because it is
-/// technically impossible" is the backstop for both limits.
+/// even in the DACL paragraph itself -- and the probe pins the stronger
+/// same-clause form (an accurate cross-reference in a clause that also
+/// carries `dacl`), row 1280, F4.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the triple the L8 revision used
+/// -- the literal `forbid(unsafe_code)` AND `dacl` AND one of 11 blocking
+/// words, all in one clause -- was simultaneously over- and
+/// under-inclusive. It refused the truthful denial, which row 1279 owns
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3), while admitting the same claim
+/// reworded: "is why", "is the reason", "prohibits", "means ... not
+/// possible", the crate's own "forbids `unsafe`" vocabulary, and bare
+/// "ACL" for "DACL". The matcher below closes the under-inclusive half.
+/// The ban arm now also matches the crate's own vocabulary -- `forbid`
+/// plus `unsafe` in one clause, which subsumes the literal -- the object
+/// arm also matches `acl` and `security descriptor`, not only `dacl`,
+/// and the cue list gains the six capability-denial cues the review
+/// names -- `prohibits`, `out of reach`, `requires`, `means`, `reason`,
+/// `why` -- alongside the blocking words. Ten of the 11 are retained:
+/// `because` is removed by row 1279 (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3)
+/// -- it existed only to catch denials and is redundant with the
+/// impossibility verbs, and it refused the truthful denial ("the DACL
+/// read is skipped, not because of forbid(unsafe_code)"), which now
+/// passes while every paraphrase is still caught via the other cues
+/// (see the probe's negative control). The "acl" needle is a substring:
+/// it also matches "oracle"
+/// (`docs/spec/store.md:103-104`, the F4 message/timing oracle). No shipped
+/// clause trips on that -- the oracle clauses carry no ban in the same
+/// clause and no ban in the next clause -- but a future oracle clause
+/// that also names the ban and a cue would false-positive; that is a
+/// known limit of the substring needle.
+/// A verbatim paragraph pin was considered instead and rejected: the DACL
+/// paragraph (`docs/spec/store.md:63-70`) carries the same "(it forbids
+/// `unsafe` in its own code ...)" parenthetical row 1277 proved
+/// rewordable, so a verbatim paragraph pin would refuse the probe's
+/// passing cross-reference exactly as the whole-bullet pin would have;
+/// and a verbatim pin catches nothing about a paraphrase inserted
+/// elsewhere in the spec, which is this row's threat.
+/// The two-clause split ("the DACL read is impossible; this is because
+/// of forbid(unsafe_code)") IS caught, by a forward-only adjacent-pair
+/// arm: a clause carrying the object plus a cue, immediately followed by
+/// a clause carrying the ban. The general pair arm (ban plus object plus
+/// cue anywhere across the pair) is deliberately NOT used: it refuses
+/// the shipped spec, whose DACL paragraph is itself an object clause
+/// followed by a ban-plus-cue clause (`store.md:64-66`), and it refuses
+/// the probe's passing cross-reference for the same reason. The forward
+/// order is proven clean on the shipped spec and on the cross-reference
+/// mutation: no object-plus-cue clause is followed by a ban clause in
+/// either.
+/// Known limits, by design: a causal claim split across two clauses with
+/// the ban FIRST ("this is because of forbid(unsafe_code); the DACL read
+/// is impossible") is not caught -- the reverse pair order would refuse
+/// the shipped spec (its DACL paragraph is itself a ban clause followed
+/// by an object-plus-cue clause, `store.md:64-70`) and the literal-only
+/// reverse would refuse the probe's passing cross-reference; a split with
+/// a clause in between is not caught; and a claim that hides the object
+/// behind a pronoun ("it is impossible because of forbid(unsafe_code)")
+/// is not caught. (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: the positive pins
+/// on "policy choice" and "not because it is technically impossible" are
+/// a backstop ONLY against a rewrite that drops the accurate sentences --
+/// they are presence pins, so they do nothing against an ADDED false claim
+/// (every F1/F2 bypass keeps them intact). The negative pin above is the
+/// only guard for added claims; its known limits are documented residuals.
+/// The truthful denial no longer trips the pin: "because" left the cue
+/// list, so "(the DACL read is skipped, not because of
+/// forbid(unsafe_code))" passes, while every paraphrase is still caught
+/// via the other cues. A one-clause accurate restatement that ties the ban
+/// to the read with "prevents" and no dependency-relocation tail is still
+/// refused -- the cue matcher cannot distinguish it from the false claim;
+/// see the fix record, Sec. 11.)
 fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
-    const BLOCKING: [&str; 11] = [
+    const OBJECT: [&str; 3] = ["dacl", "acl", "security descriptor"];
+    const CUE: [&str; 16] = [
         "prevents",
         "blocks",
         "makes",
@@ -1575,14 +2074,110 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
         "can't",
         "unable",
         "impossible",
-        "because",
+        "prohibits",
+        "out of reach",
+        "requires",
+        "means",
+        "reason",
+        "why",
     ];
     let lower = spec.to_lowercase();
-    spec_clauses(&lower).iter().any(|clause| {
+    let clauses = spec_clauses(&lower);
+    let carries_ban = |clause: &str| {
         clause.contains("forbid(unsafe_code)")
-            && clause.contains("dacl")
-            && BLOCKING.iter().any(|word| clause.contains(word))
+            || (clause.contains("forbid") && clause.contains("unsafe"))
+    };
+    let carries_object = |clause: &str| OBJECT.iter().any(|word| clause.contains(word));
+    let carries_cue = |clause: &str| CUE.iter().any(|word| clause.contains(word));
+    clauses
+        .iter()
+        .any(|clause| carries_ban(clause) && carries_object(clause) && carries_cue(clause))
+        || clauses
+            .windows(2)
+            .any(|pair| carries_object(&pair[0]) && carries_cue(&pair[0]) && carries_ban(&pair[1]))
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope pin,
+/// clause-scoped. The shared-root residual sentence
+/// (`docs/spec/store.md:70-71`) must name all five platforms in the
+/// one clause that carries both "shared root" and "documented
+/// residual". The bare `spec.contains` pins in
+/// `assert_store_spec_acl_residual` cannot do this: "macOS" is also
+/// satisfied by the blind-spots list and the macOS paragraph, and
+/// "NFSv4" by the blind-spots list, so a revert of this sentence to
+/// the pre-L9 "on Windows and on macOS" stayed green. The terms are
+/// bare substrings, matching the neighbouring pins' idiom: "linux"
+/// (not "linux mounts") so a legitimate reword such as "Linux
+/// NFSv4/SMB mounts" still passes. Known limit, by design: `.any()`
+/// over clauses -- a second shared-root-residual clause lacking a
+/// term would still pass via the good one, exactly as the L8 helpers
+/// accept any matching clause; and a clause naming "linux" without
+/// "mounts" would pass, since the mount wording is not itself pinned.
+fn spec_shared_root_residual_names_all_platforms(spec: &str) -> bool {
+    const PLATFORM: [&str; 5] = ["windows", "macos", "linux", "nfsv4", "smb"];
+    let lower = spec.to_lowercase();
+    spec_clauses(&lower).iter().any(|clause| {
+        clause.contains("shared root")
+            && clause.contains("documented residual")
+            && PLATFORM.iter().all(|platform| clause.contains(platform))
     })
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6 (row 1282, option A): one
+/// assertion naming the line to update. Fails when any probe anchor
+/// no longer matches the live spec -- the spec was reworded or reflowed
+/// -- and names each stale anchor's constant and the spec line it came
+/// from, so the maintainer updates the constant in `tests/doc_gate.rs`
+/// instead of debugging a "probe setup" failure. Called once at the top
+/// of the probe, AFTER the baseline gate assert (a broken gate on the
+/// shipped spec is the more important verdict and must report first).
+/// The probe's per-case `assert_ne!` guards stay as backstops: if an
+/// anchor is stale AND this check is ever bypassed, a `replacen`
+/// no-op still fails loudly at "probe setup" rather than silently
+/// passing a case.
+fn assert_probe_anchors_current(spec: &str) {
+    let anchors: [(&str, &str, &str); 6] = [
+        (
+            "PROBE_ANCHOR_RESIDUAL",
+            PROBE_ANCHOR_RESIDUAL,
+            "docs/spec/store.md:58",
+        ),
+        (
+            "PROBE_ANCHOR_BLIND",
+            PROBE_ANCHOR_BLIND,
+            "docs/spec/store.md:53",
+        ),
+        (
+            "PROBE_ANCHOR_0700",
+            PROBE_ANCHOR_0700,
+            "docs/spec/store.md:90",
+        ),
+        (
+            "PROBE_ANCHOR_RECHECK",
+            PROBE_ANCHOR_RECHECK,
+            "docs/spec/store.md:26",
+        ),
+        (
+            "PROBE_ANCHOR_PAREN",
+            PROBE_ANCHOR_PAREN,
+            "docs/spec/store.md:65",
+        ),
+        (
+            "PROBE_ANCHOR_SHARED_ROOT_SCOPE",
+            PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+            "docs/spec/store.md:71",
+        ),
+    ];
+    let missing: Vec<String> = anchors
+        .iter()
+        .filter(|(_, anchor, _)| !spec.contains(*anchor))
+        .map(|(name, anchor, line)| format!("{name} {anchor:?} (was {line})"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "probe anchor(s) no longer match the live spec -- the spec was reworded or reflowed; update the named constant(s) in tests/doc_gate.rs to the new wording (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6): {}",
+        missing.join(", ")
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F3-R1-L8: probe -- the gate must catch the false
@@ -1592,14 +2187,57 @@ fn spec_presents_the_unsafe_ban_as_a_dacl_block(spec: &str) -> bool {
 /// exact gate logic (`assert_store_spec_acl_residual`) under
 /// `catch_unwind`, and the probe asserts on the panic message, so a
 /// failure lands at the intended assertion, not at some other pin. Every
-/// rewording keeps the corrected wording ("closes on Linux", "policy
-/// choice", "not because it is technically impossible") intact, so the
-/// only assertion that can fail is the intended one.
+/// rewording keeps the corrected wording ("root's mode-bit refusal",
+/// "check-then-rename", "temp_file_still_ours", "policy choice",
+/// "not because it is technically impossible") intact.
+/// The closure wordings are inserted inside the corrected sentence, so
+/// they also break the verbatim pin -- but the closure pin is asserted
+/// first, so the observed failure is still the closure pin.
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the closure wordings also
+/// cover the bare "closes on Unix" adjacency, a line-wrapped insertion,
+/// and OS-named claims -- "macOS", "Darwin", and "closed on Unix".)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the unsafe-ban wordings are
+/// appended at the end of the spec -- the parenthetical anchor sits in a
+/// clause that already carries "because" and "impossible", so it cannot
+/// isolate a paraphrase's own cue -- and the loop covers the six
+/// paraphrases, the original wording, and the two-clause split.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: the probe also carries four
+/// negative controls -- accurate prose the old pins refused, appended
+/// at the end of the spec: the ACL-example sentence with "closes on
+/// Linux", "the Windows ..." (the old "the window" substring), "installs
+/// are unaffected" (the old "all" substring), and the truthful denial.
+/// The first and fourth failed pre-fix; the second and third passed
+/// pre-fix already and are pinned against a future regression.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: rows (a)-(c) of the review
+/// were already covered -- the bare "closes on Unix" adjacency, the
+/// wrapped insertions, and the macOS/Darwin wordings are all in the
+/// loop above -- so this row adds only the two genuine gaps: (d) the
+/// all-capitals closure wording, appended so the lowercasing is proven
+/// on the wording's own text, and (e) an accurate cross-reference in
+/// the SAME clause as "dacl", as a fifth negative control -- the
+/// probe's old cross-reference passed trivially because its clause
+/// carries no dacl. The "prevents" residual is a separate row, 1295,
+/// and is not fixed here.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5: the L9 scope pin's three
+/// cases -- the full revert to the pre-L9 "on Windows and on macOS",
+/// the "(NFSv4/SMB)" drop, and the Linux-mounts drop -- each reverts
+/// only the shared-root scope phrase, so the only assertion that can
+/// fail is the new clause-scoped pin.)
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: three cases for the narrowed
+/// residual -- the old "closes" claim reintroduced, the check-then-rename
+/// race wording dropped, and the identity-check naming dropped -- each
+/// mutates only the narrowed wording, so the only assertion that can fail
+/// is the intended new pin.)
 #[test]
 fn store_spec_acl_residual_probe_catches_reworded_claims() {
     let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
     // Baseline: the shipped spec passes the gate.
     assert_store_spec_acl_residual(&spec);
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F6: the probe's mutation anchors
+    // must still match the live spec -- a reword or reflow that moves or
+    // splits one fails here, naming the constant to update, instead of
+    // failing later at a "probe setup" `assert_ne!`.
+    assert_probe_anchors_current(&spec);
 
     // The Unix-closure claim, reworded -- each must fail the gate at the
     // closure pin.
@@ -1608,10 +2246,93 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "Closes the window on Unix",
         "The re-check closes on every Unix",
         "The re-check closes the window on every Unix",
+        // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the three gaps the
+        // review names -- bare adjacency, line-wrapped insertion,
+        // OS-named closure claim -- plus the row's four wrapped
+        // variants (V1 is the exact historical claim split over a
+        // line break; V4 uses "closed", not "closes").
+        "The re-check closes on Unix",
+        "The re-check closes\non Unix stays open there",
+        "Closes the Unix window",
+        "The re-check closes the window on macOS",
+        "The window is closed on Unix by the re-check",
+        "Closes the window\non Unix",
+        "The window is closed on Darwin by the re-check",
     ] {
         let mutated = spec.replacen(
-            "closes on Linux stays open there",
-            &format!("closes on Linux stays open there. {wording}"),
+            PROBE_ANCHOR_RESIDUAL,
+            &format!("{PROBE_ANCHOR_RESIDUAL}. {wording}"),
+            1,
+        );
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' rewording must change the spec"
+        );
+        let message = gate_failure_message(&mutated).unwrap_or_else(|| {
+            panic!("gate must fail on the reworded Unix-closure claim '{wording}'")
+        });
+        assert!(
+            message.contains("must not keep the false 'closes on Unix' claim"),
+            "gate must fail at the closure pin on '{wording}', got: {message}"
+        );
+    }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F1: the same wrapped claim,
+    // appended at the end of the spec, far from the corrected sentence's
+    // "closes" -- this isolates the clause-join half of the fix: with
+    // the old '\n' split the claim is two clauses and neither half
+    // carries "closes" and "unix" together, so only the join catches it.
+    // (The anchor insertions above sit next to the corrected sentence's
+    // own "closes", so the helper arms alone catch them even without
+    // the join; this case proves the join itself.)
+    let mutated = format!("{spec}\nThe re-check closes\non Unix stays open there.\n");
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the appended wrapped claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .unwrap_or_else(|| panic!("gate must fail on the appended wrapped claim"));
+    assert!(
+        message.contains("must not keep the false 'closes on Unix' claim"),
+        "gate must fail at the closure pin on the appended wrapped claim, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: the same closure claim in
+    // all capitals, appended at the end of the spec -- this isolates
+    // the lowercasing half of the fix: the helpers lowercase the spec
+    // before matching ("in any capitalisation", closure helper doc),
+    // but no probe case exercised it -- the loop's closest case,
+    // "Closes the window on Unix", is sentence-case only. The append
+    // (not the anchor loop) is deliberate: an anchor insertion would
+    // sit in a clause that also carries the corrected sentence's
+    // "post-creation swap", and the wording's own "re-check closes"
+    // would trip the recheck pin too (scratch D-UPPER-ANCHOR) -- the
+    // append proves the closure pin catches the wording on its own
+    // text, far from the corrected sentence's "closes".
+    let mutated = format!("{spec}\nTHE RE-CHECK CLOSES THE WINDOW ON UNIX\n");
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the uppercase closure claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .unwrap_or_else(|| panic!("gate must fail on the uppercase Unix-closure claim"));
+    assert!(
+        message.contains("must not keep the false 'closes on Unix' claim"),
+        "gate must fail at the closure pin on the uppercase claim, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2: the re-check-post-creation
+    // claim, reworded -- each must fail the gate at the new negative
+    // pin. The corrected narrowed wording stays intact, so the only
+    // assertion that can fail is the intended one.
+    for wording in [
+        "The re-check closes the post-creation swap",
+        "The CLI's re-check closes the post-creation temp-name swap",
+        "The post-creation temp-name swap the CLI's re-check closes on Linux",
+    ] {
+        let mutated = spec.replacen(
+            PROBE_ANCHOR_RESIDUAL,
+            &format!("{PROBE_ANCHOR_RESIDUAL}. {wording}"),
             1,
         );
         assert_ne!(
@@ -1619,32 +2340,169 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
             "probe setup: the '{wording}' rewording must change the spec"
         );
         let message = gate_failure_message(&mutated)
-            .expect("gate must fail on the reworded Unix-closure claim");
+            .expect("gate must fail on the reworded re-check-post-creation claim");
         assert!(
-            message.contains("must not keep the false 'closes on Unix' claim"),
-            "gate must fail at the closure pin on '{wording}', got: {message}"
+            message.contains("must not claim the re-check closes the post-creation swap"),
+            "gate must fail at the re-check-post-creation pin on '{wording}', got: {message}"
         );
     }
 
-    // The unsafe-ban-as-block claim, reworded -- must fail at the forbid pin.
-    let mutated = spec.replacen(
-        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+    // The unsafe-ban-as-block claim, reworded -- each must fail at the
+    // forbid pin. (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F2: the reviewer's six
+    // paraphrases -- "why" / "reason" / "prohibits" / "means ... not
+    // possible" / the crate's own "forbids `unsafe`" vocabulary / bare
+    // "ACL" -- plus the original "(forbid(unsafe_code) makes a DACL read
+    // impossible)" wording, plus the two-clause split. Each wording is
+    // APPENDED at the end of the spec, not inserted at the parenthetical:
+    // the parenthetical sits in a clause that already carries "because"
+    // and "impossible" from the shipped "not because it is technically
+    // impossible", so an insertion there trips the pre-fix helper on the
+    // shipped words and never isolates the paraphrase's own cue. The
+    // append keeps every other pin intact, so the only assertion that
+    // can fail is the intended one.)
+    for wording in [
+        "(forbid(unsafe_code) is why the DACL read is skipped)",
+        "(forbid(unsafe_code) is the reason no DACL check exists)",
+        "(a DACL read needs unsafe, which forbid(unsafe_code) prohibits)",
+        "(forbid(unsafe_code) means a DACL read is not possible)",
+        "(the crate forbids `unsafe`, so a DACL read is out of reach)",
+        "(forbid(unsafe_code) prevents reading the Windows ACL)",
         "(forbid(unsafe_code) makes a DACL read impossible)",
+        "The DACL read is impossible; this is because of forbid(unsafe_code).",
+    ] {
+        let mutated = format!("{spec}\n{wording}\n");
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' rewording must change the spec"
+        );
+        let message = gate_failure_message(&mutated).unwrap_or_else(|| {
+            panic!("gate must fail on the reworded unsafe-ban claim '{wording}'")
+        });
+        assert!(
+            message.contains("must not present the unsafe ban as a technical block"),
+            "gate must fail at the unsafe-ban pin on '{wording}', got: {message}"
+        );
+    }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F3: accurate prose the old pins
+    // refused -- each must PASS the gate. Every sentence is APPENDED at
+    // the end of the spec, so every other pin stays intact and the only
+    // assertion that can fail is the intended one passing. Pre-fix, the
+    // first and fourth failed: the ACL-example sentence at the closure
+    // pin ("closes" + "unix" in one clause, the SCOPE substrings being
+    // long gone) and the truthful denial at the unsafe-ban pin (the
+    // "because" cue). The second and third passed pre-fix already --
+    // the SCOPE list that refused them ("everyone" containing "every",
+    // "installs" containing "all") was removed by row 1277 -- and are
+    // pinned here so no future pin reintroduces them.
+    // (CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F4: a fifth control -- the
+    // accurate cross-reference in the SAME clause as "dacl". The
+    // probe's old cross-reference case passes trivially because its
+    // clause carries no dacl; this one carries the ban and the object
+    // in one clause with no cue, so it passes only because the pin
+    // needs all three. The armed twin -- the same clause with
+    // "impossible" -- is caught; see the scratch run.)
+    for wording in [
+        "The re-check closes on Linux, but on Unix a chmod +a \"everyone allow write\" grant leaves 0755 and is still accepted",
+        "On Unix the Windows ACL model is invisible too",
+        "On Unix installs are unaffected",
+        "(the DACL read is skipped, not because of forbid(unsafe_code))",
+        "The DACL read is declined (see `#![forbid(unsafe_code)]` in `src/lib.rs:61`) as a policy choice",
+    ] {
+        let mutated = format!("{spec}\n{wording}\n");
+        assert_ne!(
+            mutated, spec,
+            "probe setup: the '{wording}' accurate wording must change the spec"
+        );
+        let message = gate_failure_message(&mutated);
+        assert!(
+            message.is_none(),
+            "gate must pass on the accurate wording '{wording}', but failed with: {}",
+            message.unwrap_or_default()
+        );
+    }
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the pre-L7 misattribution,
+    // restored verbatim -- must fail the gate at the new negative pin.
+    // The L7 wording stays intact, so the only assertion that can fail
+    // is the intended one.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_BLIND,
+        "but on macOS it is blind to ACLs (the test is `cfg(unix)`), so an",
         1,
     );
     assert_ne!(
         mutated, spec,
-        "probe setup: the unsafe-ban rewording must change the spec"
+        "probe setup: the cfg(unix) restoration must change the spec"
     );
-    let message = gate_failure_message(&mutated).expect("gate must fail on the unsafe-ban claim");
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail on the restored cfg(unix) attribution");
     assert!(
-        message.contains("must not present the unsafe ban as a technical block"),
-        "gate must fail at the unsafe-ban pin, got: {message}"
+        message.contains("must not keep the pre-L7 misattribution"),
+        "gate must fail at the cfg(unix) pin on the restored attribution, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the L7 wording dropped --
+    // must fail the gate at the new positive pin. Every other pin
+    // still holds on the reworded sentence, so the only assertion that
+    // can fail is the intended one.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_BLIND,
+        "but on macOS it cannot see them, so an",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping 'blind to ACLs' must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when 'blind to ACLs' is dropped");
+    assert!(
+        message.contains("must state that the mode-bit test is blind to ACLs"),
+        "gate must fail at the blind-to-ACLs pin on the dropped wording, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5: the create-path sentence,
+    // reworded -- must fail the gate at the new create-path pin. The
+    // rest of the spec stays intact, so the only assertion that can
+    // fail is the intended one.
+    let mutated = spec.replacen(PROBE_ANCHOR_0700, "The `0700` is the whole story", 1);
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the create-path rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the create-path sentence is reworded");
+    assert!(
+        message.contains("must state that the 0700 creation mode is the mode bits only"),
+        "gate must fail at the create-path pin on the reworded sentence, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the store re-check sentence,
+    // reworded -- must fail the gate at the new re-check pin. The rest
+    // of the spec stays intact, so the only assertion that can fail is
+    // the intended one.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_RECHECK,
+        "Every write checks the root once at the start",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the re-check rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the re-check sentence is reworded");
+    assert!(
+        message.contains(
+            "must state that every write re-checks the root after the scratch file is created"
+        ),
+        "gate must fail at the re-check pin on the reworded sentence, got: {message}"
     );
 
     // An accurate cross-reference to the crate attribute -- must pass.
     let mutated = spec.replacen(
-        "(it forbids `unsafe` in its own code and adds no new dependency for this)",
+        PROBE_ANCHOR_PAREN,
         "(see `#![forbid(unsafe_code)]` in `src/lib.rs:61`)",
         1,
     );
@@ -1653,12 +2511,226 @@ fn store_spec_acl_residual_probe_catches_reworded_claims() {
         "probe setup: the cross-reference must change the spec"
     );
     assert_store_spec_acl_residual(&mutated);
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F1 (row 1284): the new pins'
+    // own probe cases. Each mutates only the corrected wording, so the
+    // only assertion that can fail is the intended new pin.
+    // (a) The bounded-scope wording, reworded -- must fail at the new
+    // verbatim pin.
+    let mutated = spec.replacen(
+        "only the bytes `get` returns",
+        "bounds every byte in the store",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the bounded-scope rewording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the bounded-scope wording is reworded");
+    assert!(
+        message.contains("must state the corrected bounded-scope wording verbatim"),
+        "gate must fail at the bounded-scope pin on the reworded sentence, got: {message}"
+    );
+
+    // (b) The first-writer-wins wording, dropped -- must fail at the new
+    // verbatim pin.
+    let mutated = spec.replacen(
+        "first-writer-wins, not root-trust-independent",
+        "first-writer-wins",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the first-writer-wins scoping must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the first-writer-wins scoping is dropped");
+    assert!(
+        message.contains("must state the corrected first-writer-wins wording verbatim"),
+        "gate must fail at the first-writer-wins pin on the dropped wording, got: {message}"
+    );
+
+    // (c) The old unscoped sentence, restored verbatim -- must fail at
+    // the new negative pin.
+    let mutated = format!(
+        "{spec}\nA shared root is bounded because a substituted object fails the content-hash check.\n"
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the restored old bounded sentence must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail on the restored old bounded sentence");
+    assert!(
+        message.contains("must not keep the unscoped 'bounded because"),
+        "gate must fail at the unscoped-bounded pin on the restored sentence, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F5 (row 1287): the L9 scope
+    // pin's own probe cases. Each mutates only the shared-root scope
+    // phrase, so the only assertion that can fail is the intended new
+    // pin -- the bare "NFSv4" pin still passes via the blind-spots
+    // list (`docs/spec/store.md:53`), and "macOS" via the macOS
+    // paragraph, on every mutation below.
+    // (d) The L9 scope, reverted to the exact pre-L9 wording
+    // (`git show f3565ba~1:docs/spec/store.md`) -- must fail at the
+    // new clause-scoped pin. Pre-fix this stayed green (see the
+    // scratch probe `p-pre.raw.log`: 24/24 gate asserts pass on the
+    // reverted spec).
+    let mutated = spec.replacen(PROBE_ANCHOR_SHARED_ROOT_SCOPE, "on Windows and on macOS", 1);
+    assert_ne!(
+        mutated, spec,
+        "probe setup: the L9 scope revert must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when the L9 scope is reverted");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the reverted sentence, got: {message}"
+    );
+
+    // (e) Only "(NFSv4/SMB)" dropped -- must fail at the new pin.
+    // This isolates the NFSv4/SMB terms: the bare "NFSv4" pin still
+    // passes, so only the clause-scoped pin can catch it.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+        "on Windows, macOS, and Linux mounts with non-POSIX ACLs",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping '(NFSv4/SMB)' must change the spec"
+    );
+    let message =
+        gate_failure_message(&mutated).expect("gate must fail when '(NFSv4/SMB)' is dropped");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the dropped '(NFSv4/SMB)', got: {message}"
+    );
+
+    // (f) Only "Linux mounts with non-POSIX ACLs" dropped -- must
+    // fail at the new pin. This isolates the "linux" term: the
+    // sentence still names Windows, macOS, NFSv4, and SMB.
+    let mutated = spec.replacen(
+        PROBE_ANCHOR_SHARED_ROOT_SCOPE,
+        "on Windows, macOS, and NFSv4/SMB mounts",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the Linux mounts phrase must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the Linux mounts phrase is dropped");
+    assert!(
+        message.contains(
+            "must name Windows, macOS, Linux mounts, NFSv4, and SMB in the shared-root residual clause"
+        ),
+        "gate must fail at the shared-root scope pin on the dropped Linux mounts phrase, got: {message}"
+    );
+
+    // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1 (row 1294): the narrowed
+    // residual's own probe cases. Each mutates only the narrowed
+    // wording, so the only assertion that can fail is the intended new
+    // pin -- every other pin still holds on the mutated spec.
+    // (g) The old "what closes" claim, reintroduced -- the root's
+    // mode-bit refusal credited alone with closing the post-creation
+    // swap on Linux. The narrowed mechanism needles stay intact, and
+    // the closure helper (which needs a closure platform after
+    // "closes", and finds "linux") and the re-check pin both pass, so
+    // the failure lands at the verbatim pin.
+    let mutated = spec.replacen(
+        "is a layer, not the sole block",
+        "is what closes the post-creation swap on Linux",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: reintroducing the old 'what closes' claim must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the old 'what closes' claim is reintroduced");
+    assert!(
+        message.contains("must state the corrected post-creation residual sentence verbatim"),
+        "gate must fail at the verbatim pin on the reintroduced 'what closes' claim, got: {message}"
+    );
+
+    // (h) The check-then-rename race wording, dropped -- must fail at
+    // the new check-then-rename pin. This isolates the race needle:
+    // the identity-check naming stays intact, so only the race pin
+    // can catch it.
+    let mutated = spec.replacen(
+        "the Unix residual is only the check-then-rename race",
+        "the Unix residual is the whole write window",
+        1,
+    );
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the check-then-rename race wording must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the check-then-rename race wording is dropped");
+    assert!(
+        message.contains("must state that the Unix residual is the check-then-rename race"),
+        "gate must fail at the check-then-rename pin on the dropped race wording, got: {message}"
+    );
+
+    // (i) The identity-check naming, dropped -- must fail at the new
+    // identity-check pin. This isolates the naming needle: the race
+    // wording stays intact, so only the naming pin can catch it.
+    let mutated = spec.replacen("temp_file_still_ours", "the identity check", 1);
+    assert_ne!(
+        mutated, spec,
+        "probe setup: dropping the identity-check naming must change the spec"
+    );
+    let message = gate_failure_message(&mutated)
+        .expect("gate must fail when the identity-check naming is dropped");
+    assert!(
+        message.contains("must name the pre-rename identity check"),
+        "gate must fail at the identity-check pin on the dropped naming, got: {message}"
+    );
 }
 
 /// Runs the ACL-residual gate logic and returns its panic message when it
 /// fails, `None` when it passes. (L8 probe helper.)
+///
+/// The gate's pin panics are caught by `catch_unwind` -- on a green run
+/// the probe catches one panic per failing gate call, and the default
+/// panic hook prints a `thread '...' panicked` trace for each one
+/// before the unwind reaches `catch_unwind`. To keep a green run quiet,
+/// this helper installs a no-op hook for the duration of the
+/// `catch_unwind` call only (`take_hook` / `set_hook` / restore) and
+/// restores the previous hook before returning, so a panic anywhere
+/// else -- the probe's own assertions, the gate itself, any later test
+/// -- still prints loudly. (Row 1281,
+/// CAND-R2-INF-CLI03-R3-F3-R1-L8-R1-F5.)
+///
+/// Unwind requirement: `catch_unwind` can only catch a panic if the
+/// test binary unwinds on panic. No profile sets `panic = "abort"`
+/// today -- the crate `Cargo.toml` has no `[profile.*]` section and
+/// there is no `.cargo/config.toml` -- but a future
+/// `[profile.test]` / `[profile.release]` with `panic = "abort"` would
+/// abort the test binary inside this helper instead of failing the
+/// probe at the intended assertion. Do not add such a profile without
+/// reworking this helper first.
+///
+/// Known limit: the panic hook is process-global, so the no-op window
+/// is one `catch_unwind` call at a time and tiny, but a concurrent
+/// test's panic trace landing exactly inside that window would be
+/// swallowed (its failure would still be reported by the harness).
+/// On a green run no other test panics, so nothing is swallowed in
+/// practice.
 fn gate_failure_message(spec: &str) -> Option<String> {
-    match std::panic::catch_unwind(|| assert_store_spec_acl_residual(spec)) {
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let outcome = std::panic::catch_unwind(|| assert_store_spec_acl_residual(spec));
+    std::panic::set_hook(previous_hook);
+    match outcome {
         Ok(()) => None,
         Err(payload) => {
             if let Some(message) = payload.downcast_ref::<&str>() {
@@ -1670,6 +2742,45 @@ fn gate_failure_message(spec: &str) -> Option<String> {
             }
         }
     }
+}
+
+/// CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F3: the marathon macOS arm's comment
+/// carries the L7 distinction a third time -- "(the mode-bit test is blind
+/// to ACLs)" -- and the L7 commit reworded it there from "(the test is
+/// `cfg(unix)`)". The arm's behaviour (accepting the ACL-broadened root)
+/// is pinned by the arm itself, but the comment's explanation of WHY was
+/// unpinned: restoring the `cfg(unix)` parenthetical stayed green. This
+/// gate pins the comment wording, so all three places (spec, CLI comment,
+/// marathon comment) agree and a revert in any one fails a gate. The
+/// pre-L7 fragment below is the verbatim pre-L7 comment
+/// (`git show 3b5dfa5~1:tests/marathon_store_tests.rs`); it must fail
+/// both needles, which is the negative control for this test.
+/// (Decision, row 1274 scope item 4: GATE, not delete -- the parenthetical
+/// is the rationale a future maintainer needs to understand why the arm
+/// accepts a broadened root; deleting it would leave the arm looking like
+/// it accepts a security hole for no reason.)
+#[test]
+fn marathon_macos_arm_comment_states_the_acl_blindness() {
+    let marathon = fs::read_to_string(repo_path("tests/marathon_store_tests.rs"))
+        .expect("marathon store tests exist");
+    assert!(
+        marathon.contains("(the mode-bit test is blind to ACLs)"),
+        "marathon macOS-arm comment must state the mode-bit test is blind to ACLs"
+    );
+    assert!(
+        !marathon.contains("(the test is `cfg(unix)`"),
+        "marathon macOS-arm comment must not keep the pre-L7 'test is cfg(unix)' misattribution"
+    );
+    // Negative control: the verbatim pre-L7 comment fails both needles.
+    let pre_l7 = "// (the test is `cfg(unix)`). This arm pins that boundary the";
+    assert!(
+        !pre_l7.contains("(the mode-bit test is blind to ACLs)"),
+        "probe setup: the pre-L7 marathon comment must lack the blindness wording"
+    );
+    assert!(
+        pre_l7.contains("(the test is `cfg(unix)`)"),
+        "probe setup: the pre-L7 marathon comment must carry the cfg(unix) attribution"
+    );
 }
 
 /// CAND-R2-INF-CLI03-R3-F4: the store spec still claimed the INF-L09
@@ -1693,6 +2804,155 @@ fn store_spec_states_the_single_message_get_contract() {
     assert!(
         !spec.contains("does not match its key"),
         "store spec must not keep the stale claim that get reports a wrong-key object distinctly"
+    );
+    // CAND-R2-INF-CLI03-R3-F4-R1-A1: the one-message contract closes the
+    // message oracle only. The spec must scope the claim to messages and
+    // record the measured timing residual (absent vs present names are
+    // distinguishable by wall-clock time; no minimal store-side close
+    // exists), not claim a lookup is not an existence oracle at all.
+    assert!(
+        spec.contains("It is still a timing oracle (CAND-R2-INF-CLI03-R3-F4-R1-A1)"),
+        "store spec must record the measured timing residual for absent vs present names"
+    );
+    assert!(
+        !spec.contains("so a lookup is not an existence oracle"),
+        "store spec must not claim a lookup is not an existence oracle without scoping it to messages"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F4-R1-A3: the metadata-to-open swap check in
+/// `read_bounded` is Unix-only. The spec must say so, and must state the
+/// bound: a swapped file fails the content-hash check, so the worst case is
+/// a failed `get`, never a wrong one. The pins are exact single-line
+/// phrases, nothing broader: a wider pin would reject accurate prose, the
+/// failure mode the L8 lexical pins showed. No negative pin is added: no
+/// stale sentence claims the check works off Unix -- the code comments
+/// already scope it to Unix, and the spec was silent, not false. The code
+/// comment itself is pinned too, so a future edit that drops the Unix
+/// qualifier from `read_bounded` fails here instead of silently widening
+/// the claim.
+#[test]
+fn store_spec_states_the_swap_check_is_unix_only() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("The metadata-to-open swap check in `read_bounded` is Unix-only"),
+        "store spec must state that the swap check is Unix-only"
+    );
+    assert!(
+        spec.contains("The worst case is a failed `get`, never a wrong `get`"),
+        "store spec must state the bound on a swapped file"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A3)"),
+        "store spec must cite the finding that pins the Unix-only swap check"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("On Unix the device/inode pair also catches"),
+        "the read_bounded comment must scope the swap check to Unix"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F4-R1-A2: the store spec and the `contains` rustdoc
+/// must state that `contains` is a name-presence snapshot, not a validity
+/// check: a planted file that is not a valid image still answers `true`,
+/// and only `get` proves the bytes. The pins are exact single-line phrases,
+/// nothing broader: a wider pin would reject accurate prose, the failure mode
+/// the L8 lexical pins showed. No negative pin is added: no stale
+/// contains-validity sentence exists in the spec or the rustdoc to forbid --
+/// the rustdoc's first line is ambiguous, not false, and is clarified rather
+/// than removed -- and the marathon test is the behavioural guard: if a
+/// future maintainer "fixes" `contains` to validate, it fails.
+#[test]
+fn store_spec_states_contains_is_a_name_presence_snapshot() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("including planted bytes that are not a valid image"),
+        "store spec must state that a planted non-image still answers contains true"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A2)"),
+        "store spec must cite the finding that pins the contains snapshot semantics"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("not read or validate the bytes"),
+        "the contains rustdoc must state that it does not read or validate the bytes"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F4-R1-A4: `get` reads under this handle's ceiling,
+/// not under the default codec ceiling. The spec must say so: a handle opened
+/// with `open_with_limits` / `with_limits` enforces its own
+/// `Limits::max_total_bytes` (8 MiB for `Limits::strict()`), and the default
+/// 1 GiB is only the ceiling a default handle carries. The envelope bound is
+/// the same ceiling plus the fixed 4096-byte envelope overhead, not the same
+/// bound. The pins are exact single-line phrases, nothing broader: a wider
+/// pin would reject accurate prose, the failure mode the L8 lexical pins
+/// showed. The negative pin forbids the stale phrase: the sentence it came
+/// from was false for a non-default handle, not merely silent. The code
+/// comment itself is pinned too, so a future edit that drops the
+/// handle qualifier from `get` fails here instead of silently widening the
+/// claim.
+#[test]
+fn store_spec_states_get_reads_under_this_handles_ceiling() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("`get` reads under this handle's ceiling"),
+        "store spec must state that get reads under this handle's ceiling"
+    );
+    assert!(
+        spec.contains("signature envelope gets the ceiling plus the fixed 4096-byte overhead"),
+        "store spec must state that the envelope bound is the ceiling plus the fixed overhead"
+    );
+    assert!(
+        spec.contains("(CAND-R2-INF-CLI03-R3-F4-R1-A4)"),
+        "store spec must cite the finding that pins the handle-ceiling wording"
+    );
+    assert!(
+        !spec.contains("default codec ceiling"),
+        "store spec must not keep the stale claim that get reads under the default codec ceiling"
+    );
+    let store = fs::read_to_string(repo_path("src/store.rs")).expect("store source");
+    assert!(
+        store.contains("The bytes are read under this handle's size ceiling"),
+        "the get rustdoc must state that the read is under this handle's size ceiling"
+    );
+}
+
+/// CAND-R2-INF-CLI03-R3-F1-R1-L5 (row 1266): the `store get` write path
+/// carries a deny-only test seam (`ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT`)
+/// that the H2.33 audit could not see (it scanned only root `src/`), and
+/// `docs/spec/store.md` did not mention it at all. This gate pins the
+/// seam paragraph in the store spec: the variable name, the deny-only
+/// character, the every-build (including release) consultation, the
+/// legitimate `None` from non-store commands, and the documented
+/// exception to H2.33. The audit half lives in
+/// `tests/redteam_battery.rs` (`h2_33_cfg_audit`, extended in the same
+/// row) and its CLI mirror in `cli/active-infinity-cli/tests/cli_tests.rs`
+/// (`cli_sources_pass_the_h2_33_audit`).
+#[test]
+fn store_spec_documents_the_store_root_test_seam() {
+    let spec = fs::read_to_string(repo_path("docs/spec/store.md")).expect("store spec exists");
+    assert!(
+        spec.contains("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT"),
+        "store spec must name the store-root test seam variable"
+    );
+    assert!(
+        spec.contains("deny-only test seam"),
+        "store spec must call the seam deny-only"
+    );
+    assert!(
+        spec.contains("consulted in every build"),
+        "store spec must state that the seam is consulted in every build, including release builds"
+    );
+    assert!(
+        spec.contains("commands pass `None` legitimately"),
+        "store spec must state that non-store commands pass None legitimately"
+    );
+    assert!(
+        spec.contains("documented exception to H2.33"),
+        "store spec must mark the seam as a documented exception to H2.33"
     );
 }
 
@@ -1739,5 +2999,632 @@ fn layout_spec_states_the_blob_table_key_rule() {
     assert!(
         spec.contains("keyed by `(hash, size, payload presence)`"),
         "layout spec section 6 step 4 must state that blob entries are keyed by (hash, size, payload presence)"
+    );
+}
+
+/// CAND-R2-INF-DEC-03-R3-F1-R1-L3: the decoded-bytes budget docs must name
+/// every struct/tuple slot the pre-pass charges, not just the `Annotation`
+/// and `ProvEntry` structs (review of the 1027 fix, finding F3; re-found
+/// by the 1028 review as F5). The 1027 fix added the extension-tuple
+/// charge, the 1028 fix the field tuples, CHILDREN the array-child
+/// `NodeId`s, PARTS the `InterpPart`s, F2-R1-F1 the type-enum member
+/// `String` slots, and F3 the two binding tuples -- but the `Limits`
+/// field doc, spec section 11, the `decoded_payload_bytes` divergence doc,
+/// and the `check_decoded_budget` doc still enumerated only
+/// `Annotation`/`ProvEntry`, and the pre-pass doc still claimed "every
+/// byte ... is charged" while the `String` slot of each constraint enum
+/// item is uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). The pins
+/// below fail if any location drops the corrected enumeration or reverts
+/// to the unqualified claim; the phrases are pinned exactly, not
+/// paraphrased, and flattened so the pin is on the words, not the line
+/// breaks (rustdoc `///` / `//!` markers are stripped first).
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3 reworded the binding entry: the
+/// 64-bit literal "56 bytes per binding" is false on 32-bit, so the pin
+/// is on the architecture-neutral enumeration instead.
+#[test]
+fn decoded_budget_docs_enumerate_every_charged_slot() {
+    let phrases = [
+        "one `(u64, Vec<u8>)` tuple per extension",
+        "one `(String, NodeId)` tuple per table or schema-table field",
+        "one `NodeId` per array child",
+        "one `InterpPart` per Interpolate part",
+        "one `String` slot per type-enum member per referencing `SchemaField`",
+        "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
+        "the `String` slot of each constraint enum item",
+    ];
+    // Spec section 11 (docs/spec/layout.md).
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in phrases {
+        assert!(
+            flat.contains(phrase),
+            "layout spec section 11 must state {phrase}"
+        );
+    }
+    // The `Limits::max_decoded_bytes` field doc and the
+    // `decoded_payload_bytes` divergence doc (rustdoc: strip the markers,
+    // then flatten so the pin is on the words, not the line breaks).
+    for relative in ["src/layout.rs", "src/ir.rs"] {
+        let source = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let flat = source
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for phrase in phrases {
+            assert!(
+                flat.contains(phrase),
+                "{relative} must state {phrase} in the decoded-budget doc"
+            );
+        }
+    }
+    // The `check_decoded_budget` doc: the qualified claim, the residual,
+    // and the negative pin on the stale unqualified claim.
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "Every payload byte `decode_validated` is about to clone as owned data is charged here"
+        ),
+        "check_decoded_budget must qualify the charge claim to payload bytes"
+    );
+    assert!(
+        flat.contains("the `String` slot of each constraint enum item is not yet charged"),
+        "check_decoded_budget must name the uncharged constraint enum-item slot"
+    );
+    assert!(
+        !decode
+            .contains("Every byte `decode_validated` is about to clone as owned data is charged"),
+        "check_decoded_budget must not revert to the unqualified every-byte claim"
+    );
+    // The decode_budget_tests module doc states the same qualified claim.
+    let budget_tests =
+        fs::read_to_string(repo_path("tests/decode_budget_tests.rs")).expect("budget tests exist");
+    let flat = budget_tests
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("charging every cloned payload byte per use"),
+        "decode_budget_tests header must state the qualified charge claim"
+    );
+    assert!(
+        !flat.contains("charging every cloned byte per use"),
+        "decode_budget_tests header must not revert to the unqualified every-byte claim"
+    );
+}
+
+/// CAND-R2-INF-DEC-03-R3-F1-R1-L5: the metadata-only accessors run the
+/// shared decoded-bytes pre-pass, so they refuse on the TOTAL charge even
+/// for record classes they never materialise (review of the 1027 fix,
+/// finding F5). The L3 pin covers the charge enumeration; this pin covers
+/// the accessor-side wording the L5 fix adds: the shared-pre-pass sentence
+/// must appear in BOTH `decode_provenance_with` and
+/// `decode_annotations_with` docs (counted, not merely present, so editing
+/// one accessor's doc back to the bare "cheap metadata read" fails the
+/// gate), and the `check_decoded_budget` doc must state the same
+/// total-charge refusal. The phrases are pinned exactly and flattened so
+/// the pin is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+#[test]
+fn metadata_accessors_document_the_shared_prepass() {
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let accessor_sentence =
+        "the budget is enforced on the TOTAL decoded charge, not only on the record class this accessor materialises";
+    assert_eq!(
+        flat.matches(accessor_sentence).count(),
+        2,
+        "both metadata-only accessor docs must state the shared-pre-pass sentence"
+    );
+    assert!(
+        flat.contains(
+            "they refuse on the total charge even for record classes they never materialise"
+        ),
+        "check_decoded_budget must state the accessors refuse on the total charge"
+    );
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3: the binding-tuple charge must be
+/// stated without architecture-specific byte counts (review of the 1029
+/// fix, finding L3). The prose used to state the 64-bit sizes
+/// unconditionally -- "56 bytes per binding" in spec section 11, the
+/// `Limits::max_decoded_bytes` field doc and the `decoded_payload_bytes`
+/// divergence doc, and "(24 bytes)" / "(32 bytes)" / "56 bytes per
+/// binding" in the `check_decoded_budget` binding comment -- but on
+/// 32-bit the tuples are 12 and 16 bytes (wasm32-wasip1 measurement by
+/// the L1 item: per-binding charge 36, not 56), so every one of those
+/// figures is false there while the code (which charges `size_of`) is
+/// correct. The pins below fail if any location reverts to the literal:
+/// the neutral phrase must appear exactly once in each of the three
+/// enumeration sites (counted per file, L5 precedent), the decode.rs
+/// binding comment must state the charge as `size_of` expressions, the
+/// worked-example figure must carry its "on 64-bit" qualifier, and the
+/// stale literal must occur nowhere in the five prose sites.
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes.
+#[test]
+fn binding_tuple_charge_is_architecture_neutral() {
+    let neutral = "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding";
+    // The neutral phrase must appear exactly once in each enumeration
+    // site: spec section 11, the Limits field doc, and the
+    // decoded_payload_bytes divergence doc.
+    for relative in ["docs/spec/layout.md", "src/layout.rs", "src/ir.rs"] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let flat = text
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            flat.matches(neutral).count(),
+            1,
+            "{relative} must state the architecture-neutral binding-tuple phrase exactly once"
+        );
+    }
+    // The decode.rs binding comment states the charge as size_of
+    // expressions, and the worked-example figure carries its qualifier.
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    // The binding comment uses `//`, not `///`, so strip both markers:
+    // otherwise the `//` token sits inside the pinned sentence.
+    let flat = decode
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "so `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()` per binding are charged here"
+        ),
+        "decode.rs binding comment must state the per-binding charge as size_of expressions"
+    );
+    assert!(
+        flat.contains("11,744,040 bytes of tuples on 64-bit"),
+        "decode.rs worked-example figure must carry its on-64-bit qualifier"
+    );
+    // Negative pins: the stale 64-bit literals must occur nowhere in
+    // the five prose sites.
+    for relative in [
+        "docs/spec/layout.md",
+        "src/layout.rs",
+        "src/ir.rs",
+        "src/decode.rs",
+        "src/validate.rs",
+    ] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        assert!(
+            !text.contains("56 bytes per binding"),
+            "{relative} must not state the stale 64-bit '56 bytes per binding'"
+        );
+        assert!(
+            !text.contains("`(&str, NodeId)` (24 bytes)"),
+            "{relative} must not state the stale 64-bit '(&str, NodeId) (24 bytes)'"
+        );
+        assert!(
+            !text.contains("`(String, NodeId)` (32 bytes)"),
+            "{relative} must not state the stale 64-bit '(String, NodeId) (32 bytes)'"
+        );
+    }
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L4: the binding charge must be documented
+/// in the metadata-only accessor docs (review of the 1029 fix, finding
+/// L4). The L5 pin covers the shared-pre-pass sentence; this pin covers
+/// the binding sentence the L4 fix adds: the binding-charge sentence must
+/// appear in BOTH `decode_provenance_with` and `decode_annotations_with`
+/// docs (counted, not merely present, so editing one accessor's doc back
+/// to naming only the extension tuples fails the gate), and the
+/// `check_decoded_budget` doc must state the same binding charge reaches
+/// the accessors. The phrases are pinned exactly and flattened so the pin
+/// is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in a
+/// file, not which doc block each sits in -- a phrase moved to a different
+/// section of the same file still passes.
+#[test]
+fn metadata_accessors_document_the_binding_charge() {
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let binding_sentence =
+        "Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4): an image whose binding table pushes the total over the budget is refused here even though this accessor never materialises a binding tuple.";
+    assert_eq!(
+        flat.matches(binding_sentence).count(),
+        2,
+        "both metadata-only accessor docs must state the binding charge"
+    );
+    assert!(
+        flat.contains(
+            "Binding tuples are charged here too (CAND-R2-INF-DEC-03-R3-F3-R1-L4), so a binding flood refuses through those accessors as well"
+        ),
+        "check_decoded_budget must state the binding charge reaches the accessors"
+    );
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1: the remaining architecture-specific
+/// charge figures in prose must be stated without 64-bit byte counts
+/// (follow-up to the L3 fix, same defect class, different charges). The L3
+/// fix made the binding-tuple charge architecture-neutral; the same 64-bit
+/// figures stated unconditionally remained for the other charges. Every
+/// figure below was verified live before rewording, by measuring
+/// `size_of` on the 64-bit host and by executing the same probe under
+/// wasmtime on wasm32-wasip1 (sizes-host.log, sizes-wasm-run.log):
+/// `String` 24 -> 12, `Annotation` 40 -> 20, `ProvEntry` 64 -> 56,
+/// `InterpPart` 24 -> 12, `(String, NodeId)` 32 -> 16,
+/// `(u64, Vec<u8>)` 32 -> 24, `(&str, NodeId)` 24 -> 12 (L3), and the
+/// worked-example totals move with them (50,000 annotations 2,000,000 ->
+/// 1,000,000; 65,536 `ProvEntry` structs 4,194,304 -> 3,670,016; 65,536
+/// extension tuples 2,097,152 -> 1,572,864; 1,048,576 field tuples
+/// 33,554,432 -> 16,777,216; 65,536 member `String`s and 65,536 parts
+/// 1,572,864 -> 786,432 each). Charge statements therefore state
+/// `size_of` with no literal, and worked-example figures carry their
+/// "on 64-bit" qualifier, exactly as the L3 fix does.
+///
+/// Three figures were verified target-INDEPENDENT and are deliberately
+/// NOT reworded, pinned here so a later pass does not "fix" them:
+/// `NodeId` is `u32` (ir.rs), measured 4 bytes on both targets, so the
+/// "(4 bytes measured)" charge and the 8,388,608-byte elements-Vec total
+/// (2,097,152 x 4) are true on every target; and the CSR term (24 bytes
+/// per node + 12 per annotation) is `u32` arithmetic -- the CSR arrays
+/// are `Vec<u32>` (`annotation_expr_csr`, validate.rs), the three Kahn
+/// passes build only `Vec<u32>` / `VecDeque<u32>` arrays, and the code
+/// computes `nodes * 24 + annotations * 12` literally, so the term is
+/// true on every target and its existing pin is untouched. The
+/// `validate_working_bytes` formula terms (`bindings * 24`,
+/// `(prov_bytes / 16) * 64`) likewise described the code's literal
+/// arithmetic at the time; on 32-bit those literals over-counted the true
+/// allocation (12 per binding, 56 per `ProvEntry`) in the fail-closed
+/// direction. That code observation is now fixed, not left alone: the
+/// follow-up item CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1-R1-F1 replaced
+/// both literals with `size_of` charges and reworded the formula doc the
+/// same way (see `working_bytes_formula_states_size_of_charges`).
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes. The pins cover the
+/// five prose files only; the `decode_budget_tests.rs` boundary-test
+/// comments state the same 64-bit figures as host arithmetic for tests
+/// that derive their boundaries from `size_of`, as the L3 item left
+/// them, and are out of scope here.
+#[test]
+fn remaining_charge_figures_are_architecture_neutral() {
+    // The decode.rs charge comments state the charge as `size_of`
+    // expressions. The binding comment uses `//`, not `///`, so strip
+    // both markers: otherwise the `//` token sits inside a pinned
+    // sentence (L3 transform lesson).
+    let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
+    let flat = decode
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains("costs one `String` slot, charged at `size_of::<String>()`, plus its text, per referencing `SchemaField`"),
+        "decode.rs String-slot comment must state the slot charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("materialises one `String`, charged at `size_of::<String>()`, per referencing `SchemaField`, even when it is empty"),
+        "decode.rs enum-member comment must state the String charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `(String, NodeId)` tuple, charged at `size_of::<(String, NodeId)>()`, even when its name is empty"),
+        "decode.rs field comment must state the field-tuple charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("materialises one `InterpPart`, charged at `size_of::<InterpPart>()`, in the parts Vec even when the part itself costs 0"),
+        "decode.rs Interpolate comment must state the part charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("the slot charge covers the `InterpPart` enum itself in the Vec"),
+        "decode.rs Interpolate comment must not restate the InterpPart size as a 24-byte literal"
+    );
+    assert!(
+        flat.contains("one `Annotation` struct, charged at `size_of::<Annotation>()`, even when its kind carries no string"),
+        "decode.rs annotation comment must state the struct charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, even when its value carries no string"),
+        "decode.rs provenance comment must state the struct charge as a size_of expression"
+    );
+    assert!(
+        flat.contains("one `(u64, Vec<u8>)` tuple, charged at `size_of::<(u64, Vec<u8>)>()`, even when its payload is empty"),
+        "decode.rs extension comment must state the tuple charge as a size_of expression"
+    );
+    // The validate.rs provenance comment states the same ProvEntry charge
+    // as `size_of`: the code there charges `size_of::<ProvEntry>()`.
+    let validate =
+        fs::read_to_string(repo_path("src/validate.rs")).expect("src/validate.rs exists");
+    let vflat = validate
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        vflat.contains("one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, on push"),
+        "validate.rs provenance comment must state the ProvEntry charge as a size_of expression"
+    );
+    // Worked-example figures: every occurrence in decode.rs (the doc and
+    // the per-charge comment that restates it) must carry the "on 64-bit"
+    // qualifier. Count equality pins that no unqualified occurrence
+    // survives anywhere in the file.
+    for (bare, qualified) in [
+        (
+            "2,000,000 bytes of structs",
+            "2,000,000 bytes of structs on 64-bit",
+        ),
+        (
+            "2,097,152 bytes of tuples",
+            "2,097,152 bytes of tuples on 64-bit",
+        ),
+        (
+            "33,554,432 bytes of field Vecs",
+            "33,554,432 bytes of field Vecs on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of member `String`s",
+            "1,572,864 bytes of member `String`s on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of member Strings",
+            "1,572,864 bytes of member Strings on 64-bit",
+        ),
+        (
+            "1,572,864 bytes of parts Vec",
+            "1,572,864 bytes of parts Vec on 64-bit",
+        ),
+        (
+            "4,194,304 bytes of structs",
+            "4,194,304 bytes of structs on 64-bit",
+        ),
+    ] {
+        assert_eq!(
+            flat.matches(bare).count(),
+            flat.matches(qualified).count(),
+            "every '{bare}' in decode.rs must carry its on-64-bit qualifier"
+        );
+        assert!(
+            flat.matches(qualified).count() >= 1,
+            "decode.rs must state the qualified figure '{qualified}' at least once"
+        );
+    }
+    // Deliberately unqualified: the elements-Vec total is
+    // target-independent (`NodeId` is `u32`, 4 bytes on both targets, so
+    // 2,097,152 x 4 = 8,388,608 everywhere), and the `NodeId` charge
+    // itself is 4 bytes on every target.
+    assert!(
+        flat.contains("2,097,152 copies of one Null (8,388,608 bytes of elements Vec under a 0-byte charge)"),
+        "decode.rs Array worked example keeps its target-independent elements-Vec total unqualified"
+    );
+    assert!(
+        flat.contains("materialising 8,388,608 bytes of elements Vec"),
+        "decode.rs Array comment keeps its target-independent elements-Vec total unqualified"
+    );
+    assert!(
+        flat.contains("one `NodeId` (4 bytes measured) in the elements Vec"),
+        "decode.rs Array comment keeps its target-independent NodeId size"
+    );
+    // Deliberately unchanged: the CSR term is `u32` arithmetic, true on
+    // every target, in both its prose sites.
+    for relative in ["src/layout.rs", "docs/spec/layout.md"] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        let f = text
+            .replace("///", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            f.contains("annotation-expression CSR arrays (24 bytes per node + 12 per annotation)"),
+            "{relative} must keep the target-independent CSR term as stated"
+        );
+    }
+    // Negative pins: the stale 64-bit literals must occur nowhere in the
+    // five prose sites.
+    for relative in [
+        "docs/spec/layout.md",
+        "src/layout.rs",
+        "src/ir.rs",
+        "src/decode.rs",
+        "src/validate.rs",
+    ] {
+        let text = fs::read_to_string(repo_path(relative)).expect("source exists");
+        for stale in [
+            "`Annotation` struct (40 bytes measured)",
+            "`ProvEntry` struct (64 bytes measured)",
+            "`ProvEntry` struct (64 bytes)",
+            "`String` slot (24 bytes)",
+            "`String` (24 bytes measured)",
+            "`InterpPart` (24 bytes measured)",
+            "the 24-byte `InterpPart` enum",
+            "`(String, NodeId)` tuple (32 bytes measured)",
+            "`(u64, Vec<u8>)` tuple (32 bytes measured)",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "{relative} must not state the stale 64-bit '{stale}'"
+            );
+        }
+    }
+}
+
+/// CAND-R2-INF-DEC-03-R3-F3-R1-L3-R1-F1-R1-F1: the `validate_working_bytes`
+/// formula doc and the two code charges it documents must state the
+/// bindings and provenance terms as `size_of` expressions, not 64-bit
+/// literals (follow-up to the L3-R1-F1 item, same defect class, in code
+/// not prose; found by F1 while fixing the prose figures). The code
+/// charged `bindings.saturating_mul(24)` and `prov_bytes / 16 * 64`,
+/// while the true materialised sizes on 32-bit are 12 bytes per binding
+/// (`(&str, NodeId)`, measured on wasm32-wasip1) and 56 bytes per
+/// `ProvEntry` (measured on wasm32-wasip1; 64 bytes on 64-bit). The code
+/// therefore over-counted those two terms on 32-bit, in the fail-closed
+/// direction (the bound is larger than the true working set, so it
+/// refuses earlier, never later). The formula doc described the code's
+/// literal arithmetic and was accurate relative to the code, so it is
+/// updated WITH the code fix, not reworded alone. Both sizes were
+/// verified live before fixing, by measuring `size_of` on the 64-bit
+/// host and by executing the same probe under wasmtime on wasm32-wasip1
+/// (sizes-host.log, sizes-wasm-run.log): `(&str, NodeId)` 24 -> 12,
+/// `ProvEntry` 64 -> 56.
+///
+/// The CSR term (`nodes * 24 + annotations * 12`) is NOT in scope: it is
+/// `u32` arithmetic over `Vec<u32>` arrays (`annotation_expr_csr()`
+/// returns `Result<(Vec<u32>, Vec<u32>)>`; the three Kahn passes build
+/// only `Vec<u32>` / `VecDeque<u32>` arrays), target-independent, proven
+/// in the L3-R1-F1 record section 1, and it is pinned here as
+/// deliberately unchanged so a later pass does not "fix" it.
+///
+/// A behaviour test cannot discriminate on a 64-bit host (`size_of`
+/// equals the literals there) -- this pin is the test, as in the
+/// L2-R1-F1..F4 items. The negative controls are both levels, and they
+/// discriminate on this host: the assertions match literal occurrences
+/// in files on disk, so they discriminate on any host, 64-bit or
+/// 32-bit -- no host-specific behaviour is involved.
+///
+/// Scope limit, stated plainly: the per-file counts pin occurrences in
+/// a file, not which doc block each sits in -- a phrase moved to a
+/// different section of the same file still passes. The negative pins
+/// scan src/validate.rs only: the stale phrases are quoted as history
+/// in this file's own doc comments (the L3-R1-F1 test above, and this
+/// test's doc comment), so a whole-file scan of doc_gate.rs would trip
+/// on its own discussion. The pins do not execute anything on a 32-bit
+/// target -- no 32-bit run of the suite exists on this machine; the
+/// 32-bit correctness of the charges rests on the live wasm32-wasip1
+/// size measurement plus the identical `size_of` expressions in the
+/// library charge, not on a 32-bit test run; none is claimed.
+#[test]
+fn working_bytes_formula_states_size_of_charges() {
+    // R2-INF-DEC-03-R3-F3-R1-L3-R1-F1-R1-F1 (F1): the working-bytes charges
+    // use `size_of`, not magic numbers, so the bound tracks the materialised
+    // type sizes.
+    //
+    // R2-INF-ENC-02 (46e97fe) factored the bound computation out of
+    // `validate_working_bytes` into the shared `layout::working_bytes_bound`
+    // helper (encoder and decoder must agree exactly), and the f1/work merge
+    // ported the two `size_of` charges into that helper. The pins therefore
+    // split: the formula DOC still lives above `validate_working_bytes` in
+    // validate.rs, while the CODE lives in layout.rs. The stale literals must
+    // occur in NEITHER file.
+    let validate =
+        fs::read_to_string(repo_path("src/validate.rs")).expect("src/validate.rs exists");
+    let vflat = validate
+        .replace("///", " ")
+        .replace("//", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    // Positive pins: the formula doc states both terms as `size_of`.
+    assert!(
+        vflat.contains("`bindings * size_of::<(&str, NodeId)>()`"),
+        "validate.rs working-bytes formula doc must state the bindings term as a size_of expression"
+    );
+    assert!(
+        vflat.contains("`(prov_bytes / 16) * size_of::<ProvEntry>()`"),
+        "validate.rs working-bytes formula doc must state the provenance term as a size_of expression"
+    );
+    assert!(
+        vflat.contains("charged at `size_of::<ProvEntry>()` per entry"),
+        "validate.rs working-bytes formula doc must state the per-entry ProvEntry charge as a size_of expression"
+    );
+    // Positive pins: the code charges `size_of`, not literals (layout.rs holds
+    // the shared helper now).
+    assert!(
+        layout.contains("bindings.saturating_mul(size_of::<(&str, NodeId)>() as u64)"),
+        "layout::working_bytes_bound must charge bindings at size_of::<(&str, NodeId)>()"
+    );
+    assert!(
+        layout.contains("prov_bytes / 16 * size_of::<ProvEntry>() as u64"),
+        "layout::working_bytes_bound must charge provenance entries at size_of::<ProvEntry>()"
+    );
+    // Deliberately unchanged: the CSR term is `u32` arithmetic, true on
+    // every target, in both its prose site and its code.
+    assert!(
+        vflat.contains("`nodes * 24 + annotations * 12`"),
+        "validate.rs working-bytes formula doc must keep the target-independent CSR term as stated"
+    );
+    assert_eq!(
+        layout.matches(".saturating_mul(24)").count(),
+        1,
+        "layout::working_bytes_bound must keep exactly one saturating_mul(24): the CSR nodes term"
+    );
+    assert_eq!(
+        layout.matches("annotations.saturating_mul(12)").count(),
+        1,
+        "layout::working_bytes_bound must keep the CSR annotations term"
+    );
+    // Negative pins: the stale literals must occur nowhere in either file.
+    for stale in [
+        "`bindings * 24`",
+        "`(prov_bytes / 16) * 64`",
+        "~64 bytes per `ProvEntry`",
+        "bindings.saturating_mul(24)",
+        "prov_bytes / 16 * 64",
+    ] {
+        assert!(
+            !validate.contains(stale),
+            "validate.rs must not state the stale 64-bit '{stale}'"
+        );
+        assert!(
+            !layout.contains(stale),
+            "layout.rs must not state the stale 64-bit '{stale}'"
+        );
+    }
+}
+
+/// CAND-R2-INF-DEC02-OPT-C-R1-L3 (row 1145; review of the 1054 fix,
+/// finding F3): the sweep docs in `src/ir.rs` used to state the wrong
+/// edge orientation -- "one `(expr, subject)` edge" -- while the sweeps
+/// traverse subject -> expression, the reverse of the public dependency
+/// edge. The reworded sentence must appear in all three sweep docs
+/// (`validate_structure`, `check_acyclic`, `check_depth`); the old
+/// wording must appear in none of them; and the one surviving
+/// `(expr, subject)` sentence -- the `edges_including_annotations`
+/// doc, which states the TRUE public edge -- must stay exactly once,
+/// so a future reword cannot silently "fix" the correct doc too.
+/// Phrases are pinned exactly, not paraphrased, and flattened so the
+/// pin is on the words, not the line breaks (rustdoc `///` markers are
+/// stripped first).
+#[test]
+fn sweep_docs_state_subject_to_expression_orientation() {
+    let reworded =
+        "subject -> expression (the reverse of the public dependency edge; longest path is unchanged)";
+    let stale = "one `(expr, subject)` edge per Constraint annotation";
+    let public = "one edge `(expr, subject)` per Constraint annotation";
+    let source = fs::read_to_string(repo_path("src/ir.rs")).expect("src/ir.rs exists");
+    let flat = source
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat.matches(reworded).count(),
+        3,
+        "src/ir.rs must state the reversed-orientation sentence in all three sweep docs"
+    );
+    assert!(
+        !flat.contains(stale),
+        "src/ir.rs must not state the old (expr, subject) sweep wording anywhere"
+    );
+    assert_eq!(
+        flat.matches(public).count(),
+        1,
+        "src/ir.rs must keep the correct (expr, subject) sentence in the edges_including_annotations doc exactly once"
     );
 }

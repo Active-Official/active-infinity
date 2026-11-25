@@ -1,9 +1,12 @@
 //! Regression tests for the decoded-output budget (INF-01, R2-INF-DEC-01).
 //!
 //! `decode_validated` refuses an image whose materialised form would exceed
-//! `Limits::max_decoded_bytes` (default 256 MiB), charging every cloned byte
-//! per use — a string referenced by N nodes is charged N times, and a
-//! type-enum member is charged once per `SchemaField` that names the type.
+//! `Limits::max_decoded_bytes` (default 256 MiB), charging every cloned
+//! payload byte per use plus the record struct and tuple slots listed in
+//! `check_decoded_budget` — a string referenced by N nodes is charged N
+//! times, and a type-enum member is charged once per `SchemaField` that
+//! names the type. (The `String` slot of each constraint enum item is not
+//! yet charged: CAND-R2-INF-DEC-03-R3-F1-R1-F1, open.)
 //! `validate()` (no materialisation) is unaffected: every image refused
 //! here still validates.
 //!
@@ -13,8 +16,8 @@
 
 use active_infinity::{
     decode, decode_with, encode, encode_with_limits, validate, validate_with, DecodeOpts,
-    InfinityModule, Inode, Limits, NodeId, ProvEntry, ProvValue, Provenance, SchemaFieldSpec,
-    SecretBytes, TypeSpec, UnitTag,
+    InfinityModule, Inode, InterpPart, Limits, NodeId, ProvEntry, ProvValue, Provenance,
+    SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -473,6 +476,22 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
     // size_of::<Annotation>() = 40) under a 1 MiB budget. The fix charges
     // one Annotation struct per annotation, so the 1 MiB budget refuses and
     // the exact boundary pins the charge: 50,000 x 40 = 2,000,000 bytes.
+    //
+    // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
+    // 25,000 children are now charged too, one `NodeId` (4 bytes) each, so
+    // the fixture total is 50,000 x 40 + 25,000 x 4 = 2,000,000 + 100,000
+    // = 2,100,000 bytes. The old boundary (2,000,000 admitted, 1,999,999
+    // refused) is superseded: the new boundary is 2,100,000 admitted,
+    // 2,099,999 refused, and the arithmetic is exact -- the charge trips
+    // only when the total EXCEEDS the budget, and the fixture charges
+    // nothing else (Null nodes cost 0; no bindings, no provenance, no
+    // extensions). Honest note on meaning: this pin no longer isolates the
+    // annotation charge -- it pins the SUM of the annotation charge and
+    // the Array-children charge. The annotation charge in isolation is
+    // pinned jointly with the children charge, which has its own exact
+    // boundary pin in `r2_dec03r2_array_children_refuse_null_flood`
+    // (2,097,152 x 4 = 8,388,608); the two pins together determine both
+    // charges exactly, and neither pin alone does.
     let mut module = InfinityModule::new();
     let mut elems = Vec::with_capacity(25_000);
     let mut ids = Vec::with_capacity(25_000);
@@ -498,7 +517,7 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
     // in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 2,000,000 bytes of Annotation structs",
+        "a 1 MiB budget must refuse 2,100,000 bytes of Annotation structs + Array children",
     );
     assert_limit(&err);
     assert!(
@@ -508,25 +527,25 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
     // The fix: the accessor refuses the same structs under the same budget.
     let err = assert_refuses(
         decode_annotations_with(&image, with_budget(1 << 20)),
-        "decode_annotations_with(1 MiB) must refuse 2,000,000 bytes of Annotation structs",
+        "decode_annotations_with(1 MiB) must refuse 2,100,000 bytes of Annotation structs + Array children",
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // Boundary pin: exactly 50,000 x 40 = 2,000,000 bytes decodes (the
-    // charge trips only when the total EXCEEDS the budget), one byte less
-    // refuses. The fixture charges nothing else: Null nodes cost 0, there
-    // are no bindings, no provenance and no extensions.
-    let anns = decode_annotations_with(&image, with_budget(2_000_000))
-        .expect("a 2,000,000-byte budget must admit exactly 50,000 x 40 bytes");
+    // Boundary pin: exactly 50,000 x 40 + 25,000 x 4 = 2,100,000 bytes
+    // decodes (the charge trips only when the total EXCEEDS the budget),
+    // one byte less refuses. The fixture charges nothing else: Null nodes
+    // cost 0, there are no bindings, no provenance and no extensions.
+    let anns = decode_annotations_with(&image, with_budget(2_100_000))
+        .expect("a 2,100,000-byte budget must admit exactly 50,000 x 40 + 25,000 x 4 bytes");
     assert_eq!(anns.len(), 50_000);
     assert_limit(&assert_refuses(
-        decode_annotations_with(&image, with_budget(1_999_999)),
-        "a 1,999,999-byte budget must refuse 2,000,000 bytes of Annotation structs",
+        decode_annotations_with(&image, with_budget(2_099_999)),
+        "a 2,099,999-byte budget must refuse 2,100,000 bytes of Annotation structs + Array children",
     ));
-    // ... and the no-opts/default path still succeeds: 2,000,000 bytes is
+    // ... and the no-opts/default path still succeeds: 2,100,000 bytes is
     // far under the 256 MiB default budget.
     let anns = decode_annotations(&image).expect("default decode_annotations still succeeds");
     assert_eq!(anns.len(), 50_000);
@@ -652,10 +671,11 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     // CAND-R2-INF-DEC-03-R3-F1: 65,536 extensions with empty payloads.
     // Before the fix `check_decoded_budget` charged only the payload
     // lengths, so the pre-pass charged 0 and `decode_with` returned Ok
-    // while materialising a 2,097,152-byte Vec<(u64, Vec<u8>)> (65,536 x
-    // 32 bytes at size_of::<(u64, Vec<u8>)>()) under a 1 MiB budget. The
-    // fix charges one tuple per extension, so the 1 MiB budget refuses
-    // and the exact boundary pins the charge: 65,536 x 32 = 2,097,152.
+    // while materialising a Vec<(u64, Vec<u8>)> of 65,536 tuples
+    // (65,536 x size_of::<(u64, Vec<u8>)>() bytes, 2,097,152 on 64-bit
+    // targets) under a 1 MiB budget. The fix charges one tuple per
+    // extension, so the 1 MiB budget refuses and the exact boundary pins
+    // the charge: 65,536 x size_of::<(u64, Vec<u8>)>().
     //
     // NOTE on the profile: the extension count leg (`validate_counts`,
     // `count > max_extensions`, default 65,536) admits exactly 65,536
@@ -677,11 +697,19 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple size, not hard-coded:
+    // size_of::<(u64, Vec<u8>)>() is 32 on 64-bit targets but 24 on
+    // 32-bit/wasm targets (Vec is 12 bytes there, and the tuple's
+    // alignment of 8 rounds 8 + 12 = 20 up to 24 - measured on wasm32,
+    // see the fix record), so a hard-coded 2,097,152 would pin the wrong
+    // boundary there. On this 64-bit host the computed value is still
+    // exactly 2,097,152.
+    let tuple_bytes = 65_536u64 * std::mem::size_of::<(u64, Vec<u8>)>() as u64;
     // Setup: the full decode refuses under the same budget (the charge
     // lives in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 2,097,152 bytes of extension tuples",
+        "a 1 MiB budget must refuse 65,536 extension tuples",
     );
     assert_limit(&err);
     assert!(
@@ -701,31 +729,183 @@ fn r2_dec03r2_extensions_refuses_zero_payload_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 2,097,152 bytes of extension tuples",
+        "a 1 MiB budget with verify_canonical must refuse 65,536 extension tuples",
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // Boundary pin: exactly 65,536 x 32 = 2,097,152 bytes decodes (the
-    // charge trips only when the total EXCEEDS the budget), one byte less
-    // refuses.
-    let decoded = decode_with(&image, with_budget(2_097_152))
-        .expect("a 2,097,152-byte budget must admit exactly 65,536 x 32 bytes");
+    // Boundary pin: exactly 65,536 extension tuples decodes (the charge
+    // trips only when the total EXCEEDS the budget), one byte less
+    // refuses. The budget is the computed `tuple_bytes` above, so the
+    // pin tracks the tuple size on every target.
+    let decoded = decode_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
     assert_eq!(decoded.extensions().len(), 65_536);
     assert!(
         decoded.extensions().iter().all(|(_, p)| p.is_empty()),
         "every extension payload must be empty"
     );
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(2_097_151)),
-        "a 2,097,151-byte budget must refuse 2,097,152 bytes of extension tuples",
+        decode_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
     ));
-    // ... and the no-opts/default path still succeeds: 2,097,152 bytes is
+    // ... and the no-opts/default path still succeeds: the tuple charge is
     // far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.extensions().len(), 65_536);
+}
+
+#[test]
+fn r2_dec03r3_f1r1_l5_accessors_refuse_extension_flood() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-L5 (LOW, review of the 1027 fix,
+    // finding F5, behavior note): the metadata-only accessors run the
+    // shared `check_decoded_budget` pre-pass, so they refuse a valid image
+    // with 65,536 empty extensions under a 1 MiB budget even though they
+    // never materialise the extension tuples. This is fail-closed by
+    // design, and the sibling test's "both paths agree" setup already
+    // treats it as intended -- but no test pinned the ACCESSOR side, and
+    // the accessor docs still said only "(cheap metadata read)" plus "the
+    // decoded-bytes budget is enforced here too", which a reader could
+    // take to mean only the materialised class is charged. The accessor
+    // docs now state the shared-pre-pass semantics; this test pins the
+    // intended refusal (and the boundary admit) for both accessors on the
+    // same fixture the sibling test uses: one Null root, 65,536 empty
+    // extensions, nothing else charged.
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    for tag in 0..65_536u64 {
+        module.add_extension(tag, Vec::new());
+    }
+    let image = encode(&module).expect("encode extension flood module");
+    validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple size, not hard-coded
+    // (L4): size_of::<(u64, Vec<u8>)>() is 32 on 64-bit targets but 24 on
+    // 32-bit/wasm targets, so a hard-coded 2,097,152 would pin the wrong
+    // boundary there. On this 64-bit host the computed value is still
+    // exactly 2,097,152.
+    let tuple_bytes = 65_536u64 * std::mem::size_of::<(u64, Vec<u8>)>() as u64;
+    // The intended refusal: both accessors refuse under a 1 MiB budget,
+    // on the decoded-bytes limit, even though neither materialises an
+    // extension tuple.
+    let err = assert_refuses(
+        decode_annotations_with(&image, with_budget(1 << 20)),
+        "decode_annotations_with(1 MiB) must refuse 65,536 extension tuples it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    let err = assert_refuses(
+        decode_provenance_with(&image, with_budget(1 << 20)),
+        "decode_provenance_with(1 MiB) must refuse 65,536 extension tuples it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 extension tuples admits (the charge
+    // trips only when the total EXCEEDS the budget), one byte less
+    // refuses. The fixture charges nothing else: the accessors return an
+    // empty annotation list and no provenance.
+    let anns = decode_annotations_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
+    assert_eq!(anns.len(), 0);
+    let prov = decode_provenance_with(&image, with_budget(tuple_bytes))
+        .expect("a boundary budget must admit exactly 65,536 extension tuples");
+    assert!(prov.is_none());
+    assert_limit(&assert_refuses(
+        decode_annotations_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
+    ));
+    assert_limit(&assert_refuses(
+        decode_provenance_with(&image, with_budget(tuple_bytes - 1)),
+        "a one-byte-shorter budget must refuse 65,536 extension tuples",
+    ));
+}
+
+#[test]
+fn r2_dec03r3_f3r1_l4_accessors_refuse_binding_flood() {
+    // CAND-R2-INF-DEC-03-R3-F3-R1-L4 (LOW, review of the 1029 fix,
+    // finding L4, behavior note): the metadata-only accessors run the
+    // shared `check_decoded_budget` pre-pass, so they refuse a valid image
+    // with 209,715 bindings under a 1 MiB budget even though they never
+    // materialise a binding tuple. This is fail-closed by design, and the
+    // sibling test's "both paths agree" setup already treats it as
+    // intended -- but no test pinned the ACCESSOR side, and the accessor
+    // docs still named only the extension tuples, which a reader could
+    // take to mean only that class is charged. The accessor docs now state
+    // the binding charge too; this test pins the intended refusal (and the
+    // boundary admit) for both accessors on the same fixture the sibling
+    // test uses: 209,715 bindings with unique 5-char names, one Null root,
+    // nothing else charged.
+    let image = bindings_flood_image(209_715, 5);
+    assert!(
+        image.len() < 5_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // The boundary value is computed from the tuple sizes, not hard-coded
+    // (L1): per binding the charge is `width` (name) +
+    // size_of::<(&str, NodeId)>() + size_of::<(String, NodeId)>(), which is
+    // 5 + 24 + 32 = 61 bytes on this 64-bit host, so the total is exactly
+    // 209,715 x 61 = 12,792,615. On i686 the tuples are 12 + 16 = 28 bytes,
+    // so the same fixture charges 209,715 x 33 = 6,920,595 bytes and a
+    // hard-coded 12,792,615 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). A boundary budget admits exactly that (the
+    // charge trips only when the total EXCEEDS it); one byte less refuses.
+    let width = 5usize;
+    let count = 209_715u64;
+    let per_binding = width as u64
+        + std::mem::size_of::<(&str, NodeId)>() as u64
+        + std::mem::size_of::<(String, NodeId)>() as u64;
+    let boundary = count * per_binding;
+    // The intended refusal: both accessors refuse under a 1 MiB budget,
+    // on the decoded-bytes limit, even though neither materialises a
+    // binding tuple.
+    let err = assert_refuses(
+        decode_annotations_with(&image, with_budget(1 << 20)),
+        "decode_annotations_with(1 MiB) must refuse 209,715 bindings it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    let err = assert_refuses(
+        decode_provenance_with(&image, with_budget(1 << 20)),
+        "decode_provenance_with(1 MiB) must refuse 209,715 bindings it never materialises",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 209,715 bindings admit (the charge trips only
+    // when the total EXCEEDS the budget), one byte less refuses. The
+    // fixture charges nothing else: the accessors return an empty
+    // annotation list and no provenance.
+    let anns = decode_annotations_with(&image, with_budget(boundary))
+        .expect("a boundary budget must admit exactly 209,715 bindings");
+    assert_eq!(anns.len(), 0);
+    let prov = decode_provenance_with(&image, with_budget(boundary))
+        .expect("a boundary budget must admit exactly 209,715 bindings");
+    assert!(prov.is_none());
+    assert_limit(&assert_refuses(
+        decode_annotations_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 209,715 bindings",
+    ));
+    assert_limit(&assert_refuses(
+        decode_provenance_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 209,715 bindings",
+    ));
 }
 
 /// `tables` Table (or SchemaTable, when `schema`) nodes, each with the same
@@ -788,13 +968,26 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     // fields, one per table (four empty names in one table are
     // DuplicateField, encode-side and validate.rs:1601).
     //
+    // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
+    // 262,144 children are now charged too, one `NodeId` (4 bytes) each,
+    // so the flood total is 34,603,008 + 1,048,576 = 35,651,584 bytes and
+    // the boundary total is 1,048,576 + 131,072 = 1,179,648 bytes. The
+    // old boundary (1,048,576 admitted, 1,048,575 refused) is superseded.
+    // Honest note on meaning, as in the annotation flood test: this pin
+    // now pins the SUM of the field-tuple charge and the Array-children
+    // charge, not the field charge in isolation; the field charge in
+    // isolation is pinned jointly with the children charge, which has
+    // its own exact boundary pin in
+    // `r2_dec03r2_array_children_refuse_null_flood` (2,097,152 x 4 =
+    // 8,388,608); the two pins together determine both charges exactly.
+    //
     // NOTE on the profile: the node count leg (max_nodes 1<<22) and the
     // field count leg (max_fields 1<<24) both admit the fixture, so the
     // plain 1 MiB profile reaches the decoded-budget leg directly -- no
     // limit has to be raised. The fixture charges nothing else: one Null
-    // costs 0, the Array root (kind 7) is uncharged -- see the children
-    // decision in the fix record -- there are no bindings, no annotations,
-    // no provenance and no extensions.
+    // costs 0, the Array root (kind 7) charges one `NodeId` (4 bytes) per
+    // child -- see CAND-R2-INF-DEC-03-R3-F2-CHILDREN -- there are no
+    // bindings, no annotations, no provenance and no extensions.
     let image = table_field_flood_image(262_144, &["a", "b", "c", "d"], false);
     assert!(
         image.len() < 35_000_000,
@@ -806,7 +999,7 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     // in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 34,603,008 bytes of field tuples",
+        "a 1 MiB budget must refuse 35,651,584 bytes of field tuples + Array children",
     );
     assert_limit(&err);
     assert!(
@@ -826,7 +1019,7 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 34,603,008 bytes of field tuples",
+        "a 1 MiB budget with verify_canonical must refuse 35,651,584 bytes of field tuples + Array children",
     );
     assert_limit(&err);
     assert!(
@@ -834,8 +1027,10 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
         "the refusal must name the decoded-bytes budget, got {err}"
     );
     // Boundary pin with empty-name fields, one per table: 32,768 tables x
-    // 1 empty field x 32 bytes = 1,048,576 bytes decodes (the charge trips
-    // only when the total EXCEEDS the budget), one byte less refuses.
+    // 1 empty field x 32 bytes = 1,048,576 bytes, plus 32,768 Array
+    // children x 4 bytes = 131,072 bytes, for a total of 1,179,648 bytes
+    // that decodes (the charge trips only when the total EXCEEDS the
+    // budget), one byte less refuses.
     let boundary = table_field_flood_image(32_768, &[""], false);
     assert!(
         boundary.len() < 10_000_000,
@@ -843,8 +1038,8 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
         boundary.len()
     );
     validate(&boundary).expect("the boundary image is structurally valid");
-    let decoded = decode_with(&boundary, with_budget(1 << 20))
-        .expect("a 1,048,576-byte budget must admit exactly 32,768 x 32 bytes");
+    let decoded = decode_with(&boundary, with_budget(1_179_648))
+        .expect("a 1,179,648-byte budget must admit exactly 32,768 x 32 + 32,768 x 4 bytes");
     let (tables, fields, _, _) = count_table_fields(&decoded);
     assert_eq!(tables, 32_768);
     assert_eq!(fields, 32_768);
@@ -854,10 +1049,10 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     });
     assert!(all_empty, "every boundary field name must be empty");
     assert_limit(&assert_refuses(
-        decode_with(&boundary, with_budget((1 << 20) - 1)),
-        "a 1,048,575-byte budget must refuse 1,048,576 bytes of field tuples",
+        decode_with(&boundary, with_budget(1_179_647)),
+        "a 1,179,647-byte budget must refuse 1,179,648 bytes of field tuples + Array children",
     ));
-    // ... and the no-opts/default path still succeeds: 34,603,008 bytes is
+    // ... and the no-opts/default path still succeeds: 35,651,584 bytes is
     // far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     let (tables, fields, _, _) = count_table_fields(&decoded);
@@ -872,6 +1067,15 @@ fn r2_dec03r2_schema_table_fields_charged_like_table() {
     // The 262,144-byte budget admits exactly that (the charge trips only
     // when the total EXCEEDS it); one byte less refuses; the 1 MiB budget
     // admits it too, and the default path still succeeds.
+    //
+    // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
+    // 8,192 children are now charged too, one `NodeId` (4 bytes) each, so
+    // the total is 262,144 + 32,768 = 294,912 bytes. The old boundary
+    // (262,144 admitted, 262,143 refused) is superseded; the new boundary
+    // is 294,912 admitted, 294,911 refused. As in the annotation flood
+    // test, this pin now pins the SUM of the field-tuple charge and the
+    // Array-children charge; the two charges are determined exactly only
+    // jointly with `r2_dec03r2_array_children_refuse_null_flood`.
     let image = table_field_flood_image(8_192, &[""], true);
     assert!(
         image.len() < 5_000_000,
@@ -879,17 +1083,18 @@ fn r2_dec03r2_schema_table_fields_charged_like_table() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
-    let decoded = decode_with(&image, with_budget(262_144))
-        .expect("a 262,144-byte budget must admit exactly 8,192 x 32 bytes");
+    let decoded = decode_with(&image, with_budget(294_912))
+        .expect("a 294,912-byte budget must admit exactly 8,192 x 32 + 8,192 x 4 bytes");
     let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
     assert_eq!(schema_tables, 8_192);
     assert_eq!(schema_fields, 8_192);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(262_143)),
-        "a 262,143-byte budget must refuse 262,144 bytes of schema-table field tuples",
+        decode_with(&image, with_budget(294_911)),
+        "a 294,911-byte budget must refuse 294,912 bytes of schema-table field tuples + Array children",
     ));
-    let decoded = decode_with(&image, with_budget(1 << 20))
-        .expect("a 1 MiB budget must admit 262,144 bytes of schema-table field tuples");
+    let decoded = decode_with(&image, with_budget(1 << 20)).expect(
+        "a 1 MiB budget must admit 294,912 bytes of schema-table field tuples + Array children",
+    );
     let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
     assert_eq!(schema_tables, 8_192);
     assert_eq!(schema_fields, 8_192);
@@ -926,13 +1131,13 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     // lengths, so the pre-pass charged 209,715 x 5 = 1,048,575 bytes --
     // just under the 1 MiB budget, which trips only when the total
     // EXCEEDS it -- and `decode_with` returned Ok while materialising
-    // 209,715 x (24 + 32) = 11,744,040 bytes of tuples: one `(&str,
-    // NodeId)` per binding from `Validated::bindings()` (24 bytes) and
-    // one `(String, NodeId)` per binding from `decode_validated`
-    // (32 bytes). The fix charges both tuple sizes per binding, so the
-    // total charge is 1,048,575 + 11,744,040 = 12,792,615 bytes and the
-    // 1 MiB budget refuses; the exact boundary pins the charge in the
-    // companion test below.
+    // 209,715 x (size_of::<(&str, NodeId)>() + size_of::<(String,
+    // NodeId)>()) bytes of tuples: one `(&str, NodeId)` per binding from
+    // `Validated::bindings()` and one `(String, NodeId)` per binding from
+    // `decode_validated`. On a 64-bit host that is 209,715 x (24 + 32) =
+    // 11,744,040 bytes of tuples, so the total charge is 1,048,575 +
+    // 11,744,040 = 12,792,615 bytes and the 1 MiB budget refuses; the
+    // exact boundary pins the charge in the companion test below.
     //
     // NOTE on the profile: the binding count leg (`max_bindings`
     // 1<<20) and the string legs (`max_strings` 1<<22,
@@ -951,7 +1156,7 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     // lives in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 12,792,615 bytes of binding names + tuples",
+        "a 1 MiB budget must refuse 209,715 bindings of names + tuples",
     );
     assert_limit(&err);
     assert!(
@@ -971,14 +1176,14 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 12,792,615 bytes of binding names + tuples",
+        "a 1 MiB budget with verify_canonical must refuse 209,715 bindings of names + tuples",
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // ... and the no-opts/default path still succeeds: 12,792,615 bytes
+    // ... and the no-opts/default path still succeeds: the binding charge
     // is far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.bindings().len(), 209_715);
@@ -989,35 +1194,169 @@ fn r2_dec03r2_bindings_refuse_name_flood() {
 #[test]
 fn r2_dec03r2_bindings_boundary_pins_tuple_charge() {
     // Boundary pin for the same fix: 16,384 bindings x 8-char names.
-    // Per binding the charge is 8 (name) + 24 (`(&str, NodeId)`) + 32
-    // (`(String, NodeId)`) = 64 bytes, so the total is exactly
-    // 16,384 x 64 = 1,048,576 = 1 MiB. A 1,048,576-byte budget admits
-    // exactly that (the charge trips only when the total EXCEEDS it);
-    // one byte less refuses. A 131,072-byte budget -- the names-only
-    // charge, which admitted pre-fix -- refuses, pinning that the tuple
-    // charge is present at all; the exact 1,048,576 admission pins its
-    // size at 56 bytes per binding (a 32-byte-only charge would total
-    // 16,384 x 40 = 655,360 and admit at 1,048,575).
-    let image = bindings_flood_image(16_384, 8);
+    // The boundary value is computed from the tuple sizes, not hard-coded
+    // (L1): per binding the charge is `width` (name) +
+    // size_of::<(&str, NodeId)>() + size_of::<(String, NodeId)>(), which is
+    // 8 + 24 + 32 = 64 bytes on this 64-bit host, so the total is exactly
+    // 16,384 x 64 = 1,048,576 = 1 MiB. On i686 the tuples are 12 + 16 =
+    // 28 bytes, so the same fixture charges 16,384 x 36 = 589,824 bytes
+    // and a hard-coded 1,048,576 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). A boundary budget admits exactly that (the
+    // charge trips only when the total EXCEEDS it); one byte less refuses.
+    // A names-only budget (16,384 x 8 = 131,072 bytes) -- which admitted
+    // pre-fix -- refuses, pinning that the tuple charge is present at all;
+    // the exact boundary admission pins its size on every target.
+    let width = 8usize;
+    let count = 16_384u64;
+    let per_binding = width as u64
+        + std::mem::size_of::<(&str, NodeId)>() as u64
+        + std::mem::size_of::<(String, NodeId)>() as u64;
+    let boundary = count * per_binding;
+    let image = bindings_flood_image(count as u32, width);
     assert!(
         image.len() < 1_000_000,
         "image must stay small: {}",
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
-    let decoded = decode_with(&image, with_budget(1_048_576))
-        .expect("a 1,048,576-byte budget must admit exactly 16,384 x 64 bytes");
+    let decoded = decode_with(&image, with_budget(boundary)).expect(
+        "a boundary budget must admit exactly 16,384 bindings at the derived per-binding charge",
+    );
     assert_eq!(decoded.bindings().len(), 16_384);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_048_575)),
-        "a 1,048,575-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+        decode_with(&image, with_budget(boundary - 1)),
+        "a one-byte-shorter budget must refuse 16,384 bindings at the derived per-binding charge",
     ));
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(131_072)),
-        "a 131,072-byte budget must refuse 1,048,576 bytes of binding names + tuples",
+        decode_with(&image, with_budget(count * (width as u64))),
+        "a names-only budget must refuse 16,384 bindings at the derived per-binding charge",
     ));
     let decoded = decode(&image).expect("default decode still succeeds");
     assert_eq!(decoded.bindings().len(), 16_384);
+}
+
+/// `fields` SchemaField nodes, each naming one interned enum type with
+/// `members` empty members, under an Array root. The encoder interns the
+/// identical enum to one type entry (asserted by the test via meta.types).
+fn type_enum_flood_image(fields: u32, members: usize) -> Vec<u8> {
+    let members_vec = vec![String::new(); members];
+    let mut module = InfinityModule::new();
+    let mut elems = Vec::with_capacity(fields as usize);
+    for _ in 0..fields {
+        let id = module.push(Inode::SchemaField(SchemaFieldSpec::bare(TypeSpec::Enum(
+            members_vec.clone(),
+        ))));
+        elems.push(id);
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    encode(&module).expect("encode type-enum module")
+}
+
+/// (schema fields, type-enum members) in a decoded module.
+fn count_type_enum_slots(module: &InfinityModule) -> (usize, usize) {
+    let mut fields = 0usize;
+    let mut members = 0usize;
+    for node in module.nodes() {
+        if let Inode::SchemaField(spec) = node {
+            fields += 1;
+            if let TypeSpec::Enum(items) = &spec.typ {
+                members += items.len();
+            }
+        }
+    }
+    (fields, members)
+}
+
+#[test]
+fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL, review of the 1028 fix,
+    // finding 1): one interned enum type with 65,536 empty members,
+    // referenced by one SchemaField. The member strings carry 0 payload
+    // bytes, but decode clones one `String` (24 bytes measured) per member
+    // per referencing node: 65,536 x 24 = 1,572,864 bytes under a 1 MiB
+    // budget. Pre-fix `type_cost` summed only member text (0), so the
+    // image decoded; post-fix the slot charge refuses it.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the aux
+    // count leg (max_aux 1<<24) both admit the fixture, so the plain 1 MiB
+    // profile reaches the decoded-budget leg directly -- no limit has to be
+    // raised. The fixture charges nothing else: the Array root (kind 7)
+    // charges one `NodeId` (4 bytes) per child -- see
+    // CAND-R2-INF-DEC-03-R3-F2-CHILDREN -- there are no bindings, no
+    // annotations, no provenance and no extensions, and the SchemaField
+    // carries no deprecated string.
+    let image = type_enum_flood_image(1, 65_536);
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    let meta = validate(&image).expect("the image is structurally valid");
+    assert_eq!(meta.types, 1, "the enum type must be interned to one entry");
+    // Flood refusal, lenient path: 1,572,864 bytes of member Strings under a
+    // 1 MiB budget.
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,868 bytes of type-enum member Strings + Array child",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 1,572,868 bytes of type-enum member Strings + Array child",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Exact boundary: 65,536 x 24 + 1 x 4 = 1,572,868 bytes -- the single
+    // Array child of the one-field root (RE-PIN, see
+    // CAND-R2-INF-DEC-03-R3-F2-CHILDREN; the old boundary was 1,572,864).
+    // A budget of exactly that admits (the charge trips only when the
+    // total EXCEEDS the budget); one byte less refuses. As in the
+    // annotation flood test, this pin now pins the SUM of the member-slot
+    // charge and the Array-children charge.
+    let decoded = decode_with(&image, with_budget(1_572_868))
+        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes");
+    let (fields, members) = count_type_enum_slots(&decoded);
+    assert_eq!(fields, 1);
+    assert_eq!(members, 65_536);
+    let all_empty = decoded.nodes().iter().all(|node| match node {
+        Inode::SchemaField(spec) => match &spec.typ {
+            TypeSpec::Enum(items) => items.iter().all(|s| s.is_empty()),
+            _ => true,
+        },
+        _ => true,
+    });
+    assert!(all_empty, "every boundary enum member must be empty");
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_867)),
+        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings + Array child",
+    ));
+    // ... and the no-opts/default path still succeeds: 1,572,868 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let (fields, members) = count_type_enum_slots(&decoded);
+    assert_eq!(fields, 1);
+    assert_eq!(members, 65_536);
 }
 
 #[test]
@@ -1187,4 +1526,282 @@ fn inf01_shared_string_decodes_with_canonical_proof_under_raised_budget() {
         }
     }
     assert_eq!(decoded_bytes, 5000 * 64 * 1024);
+}
+
+#[test]
+fn r2_dec03r2_array_children_refuse_null_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-CHILDREN (HIGH), found by F1 during the
+    // 1028 fix and filed from the F2 fix record section 7: kind 7 (Array)
+    // had NO arm in `check_decoded_budget`, so the elements Vec was never
+    // charged. One Null, one Array root holding 2,097,152 copies of it:
+    // image 8,388,912 bytes, `decode_with` returned Ok under a 1 MiB
+    // budget while materialising 2,097,152 x 4 = 8,388,608 bytes of
+    // elements Vec. The fix charges one `NodeId` (4 bytes, measured -- see
+    // the probe in RUN 01 of the fix record) per child, so the total
+    // charge is exactly 8,388,608 bytes and the 1 MiB budget refuses; the
+    // exact boundary pins the charge (2,097,152 x 4 = 8,388,608 admits,
+    // one byte less refuses). `capacity_hint` is exact (the min of the
+    // child count and the children-table size), so the per-child charge IS
+    // the materialised size, not a lower bound.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the
+    // children count leg (max_children 1<<24) both admit the fixture, so
+    // the plain 1 MiB profile reaches the decoded-budget leg directly -- no
+    // limit has to be raised. The fixture charges nothing else: the one
+    // Null costs 0, there are no bindings, no annotations, no provenance
+    // and no extensions.
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let elems = vec![null; 2_097_152];
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode array children flood module");
+    assert!(
+        image.len() < 9_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge lives
+    // in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 8,388,608 bytes of Array children",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 8,388,608 bytes of Array children",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 2,097,152 x 4 = 8,388,608 bytes decodes (the
+    // charge trips only when the total EXCEEDS the budget), one byte less
+    // refuses.
+    let decoded = decode_with(&image, with_budget(8_388_608))
+        .expect("an 8,388,608-byte budget must admit exactly 2,097,152 x 4 bytes");
+    let elems_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Array { elements } => Some(elements.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Array root");
+    assert_eq!(elems_len, 2_097_152);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(8_388_607)),
+        "an 8,388,607-byte budget must refuse 8,388,608 bytes of Array children",
+    ));
+    // ... and the no-opts/default path still succeeds: 8,388,608 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let elems_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Array { elements } => Some(elements.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Array root");
+    assert_eq!(elems_len, 2_097_152);
+}
+
+#[test]
+fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH), found by F1 during the
+    // 1028 fix and filed from the F2 fix record section 7: kind 14
+    // (Interpolate) charged only PART_LITERAL strings in its parts loop,
+    // so `Expr` parts charged 0 while each allocates one `InterpPart`
+    // (24 bytes measured -- see the probe in RUN 01 of the fix record).
+    // One Null, one Interpolate root with 65,536 `Expr` parts, all
+    // pointing at the one Null: image 524,592 bytes, `decode_with`
+    // returned Ok under a 1 MiB budget while materialising 65,536 x 24 =
+    // 1,572,864 bytes of parts Vec. The fix charges one `InterpPart`
+    // (24 bytes) per part, so the total charge is exactly 1,572,864
+    // bytes and the 1 MiB budget refuses; the exact boundary pins the
+    // charge (65,536 x 24 = 1,572,864 admits, one byte less refuses).
+    // `capacity_hint` is exact (the min of the part count and the
+    // parts-table size), so the per-part charge IS the materialised
+    // size, not a lower bound.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the
+    // parts count leg (max_parts 1<<22) both admit the fixture, so the
+    // plain 1 MiB profile reaches the decoded-budget leg directly -- no
+    // limit has to be raised. The fixture charges nothing else: the one
+    // Null costs 0, there are no bindings, no annotations, no provenance
+    // and no extensions.
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let parts = vec![InterpPart::Expr(null); 65_536];
+    let root = module.push(Inode::Interpolate { parts });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode interpolate parts flood module");
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Setup: the full decode refuses under the same budget (the charge lives
+    // in the shared pre-pass, so both paths agree).
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,864 bytes of Interpolate parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path allocates it too (validate.rs:171 runs
+    // decode_validated): the default path, which proves canonicality,
+    // refuses under the same budget.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 1,572,864 bytes of Interpolate parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes (the
+    // charge trips only when the total EXCEEDS the budget), one byte less
+    // refuses.
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts",
+    ));
+    // ... and the no-opts/default path still succeeds: 1,572,864 bytes is
+    // far under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+}
+
+#[test]
+fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
+    // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH), the Literal half of the
+    // row's explicit decision: kind 14 charged only the literal TEXT
+    // (the String payload, by length), so an empty `Literal` part
+    // charged 0 while still materialising one 24-byte `InterpPart` in
+    // the parts Vec. The fix charges the 24-byte slot per part for
+    // BOTH variants, on top of the literal text -- and that is NOT a
+    // double count: the text charge covers the String's heap payload
+    // (its length), while the slot charge covers the 24-byte
+    // `InterpPart` enum itself in the Vec, disjoint memory (the same
+    // split the kind-8|20 field arm makes between the `(String,
+    // NodeId)` tuple and the name length). This test pins the Literal
+    // slot charge in isolation: 65,536 EMPTY literals carry a zero text
+    // charge, so the total is exactly 65,536 x 24 = 1,572,864 bytes and
+    // the boundary pin (1,572,864 admits, one byte less refuses) can
+    // only pass if the slot charge exists for `Literal` parts. The
+    // `Expr` pin in the sibling test isolates the same slot charge for
+    // `Expr` parts; the two pins together determine the per-part slot
+    // charge for both variants exactly.
+    //
+    // NOTE on the profile: as in the sibling test, the node count leg
+    // (max_nodes 1<<22) and the parts count leg (max_parts 1<<22) both
+    // admit the fixture, so the plain 1 MiB profile reaches the
+    // decoded-budget leg directly. The fixture charges nothing else:
+    // the Interpolate root is the only node in the module (no Null is
+    // built at all -- the literals point at the empty string), and
+    // there are no bindings, no annotations, no provenance and no
+    // extensions.
+    let mut module = InfinityModule::new();
+    let parts: Vec<InterpPart> = (0..65_536)
+        .map(|_| InterpPart::Literal(String::new()))
+        .collect();
+    let root = module.push(Inode::Interpolate { parts });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode interpolate literal flood module");
+    assert!(
+        image.len() < 600_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,572,864 bytes of empty Literal parts",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes, one
+    // byte less refuses. The text charge is 0 throughout, so this pin
+    // isolates the Literal slot charge.
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of empty Literal parts",
+    ));
+    // ... and the no-opts/default path still succeeds.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
 }

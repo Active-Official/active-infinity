@@ -3233,6 +3233,22 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         flat.contains("the encode side charges the same decoded budget over the charged slots"),
         "Limits::max_decoded_bytes field doc must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
     );
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4 (row 1342): the
+    // boundedness sentence above was unqualified -- it claimed decoded
+    // output is bounded by this ceiling plus the node arena while the
+    // `String` slot of each constraint enum item is uncharged
+    // (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open; HIGH row 1234). The field
+    // doc now qualifies it with the uncharged slot, mirroring spec
+    // section 11 (docs/spec/layout.md:1082); the negative pin fails if
+    // the sentence reverts to the unqualified wording.
+    assert!(
+        flat.contains("decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by this ceiling plus the node arena"),
+        "Limits::max_decoded_bytes field doc must qualify the decoded-output bound with the uncharged constraint-enum-item slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342 mirrors docs/spec/layout.md:1082)"
+    );
+    assert!(
+        !flat.contains("decoded output is bounded by this ceiling"),
+        "Limits::max_decoded_bytes field doc must not revert to the unqualified decoded-output bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342)"
+    );
     // The `check_decoded_budget` doc: the qualified claim, the residual,
     // and the negative pin on the stale unqualified claim.
     let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");

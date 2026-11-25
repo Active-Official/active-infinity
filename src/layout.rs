@@ -486,8 +486,9 @@ pub struct Limits {
     /// `SchemaField` that names the type (R2-INF-DEC-01). One slot is not
     /// yet charged: the `String` slot of each constraint enum item
     /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).
-    /// The check runs before any cloning, so decoded output is bounded by
-    /// this ceiling plus the node arena (`max_nodes` entries), never by a
+    /// The check runs before any cloning, so decoded output, apart from the
+    /// uncharged constraint-enum-item slot noted below, is bounded by this
+    /// ceiling plus the node arena (`max_nodes` entries), never by a
     /// multiple of the input size. `validate()` (no materialisation) and the
     /// zero-copy `view` path are unaffected.
     /// `encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder

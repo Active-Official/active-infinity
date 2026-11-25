@@ -820,6 +820,28 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC7 (row 1316, LOW, doc-only): docs/spec/layout.md:817
+/// mislabelled the re-encode leg's ceiling as `Limits::max_decoded_bytes`.
+/// The re-encode leg is bounded by `max_total_bytes` (src/encode.rs:401
+/// calls `check_total_bytes`, whose limit is `limits.max_total_bytes` at
+/// :413); the decode leg is bounded by `max_decoded_bytes`
+/// (src/canonical.rs:1554-1555, src/decode.rs:206). Flattened once (row-1315
+/// precedent): the sentence wraps lines, so raw `spec.contains` is
+/// wrap-sensitive; every assertion below runs on `flat`, not the raw spec.
+#[test]
+fn layout_spec_bounds_the_re_encoded_image_by_max_total_bytes() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("The re-encoded image itself is bounded by `Limits::max_total_bytes`"),
+        "layout spec must bound the re-encoded image by `Limits::max_total_bytes`"
+    );
+    assert!(
+        !flat.contains("re-encoded image itself is bounded by `Limits::max_decoded_bytes`"),
+        "layout spec must not state the stale mislabel bounding the re-encoded image by `Limits::max_decoded_bytes`"
+    );
+}
+
 #[test]
 fn layout_spec_states_the_dialect_2_preimage_verbatim() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");

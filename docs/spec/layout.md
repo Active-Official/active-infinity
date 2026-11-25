@@ -814,7 +814,7 @@ canonical encoding of its own content (`infinity/not-canonical`). The
 `_with` variants (`decode_with`, `validate_with`,
 `decode_provenance_with`, `decode_annotations_with`) run the same proof
 under the caller's `DecodeOpts` instead of the defaults (R2-INF-DEC-03).
-The re-encoded image itself is bounded by `Limits::max_decoded_bytes`
+The re-encoded image itself is bounded by `Limits::max_total_bytes`
 (INF-01), but the proof's annotation-key work is bounded separately:
 retained tie-break parts are capped incrementally at 64 MiB and the
 ordering pass's work at 80 MiB (rework 5 finding #1). The envelope

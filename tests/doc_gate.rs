@@ -1496,15 +1496,16 @@ fn layout_spec_states_the_fragment_scan_budget() {
     // CAND-R2-INF-ENC-02-R3-PERF1-R1-F1 (row 1330): performance.md states
     // the same total-bytes ceiling direction as layout.md -- the default
     // path uses the default `Limits::max_total_bytes` ceiling, and only
-    // `encode_with_limits` enforces the caller's ceiling. The row 1310
+    // the caller-limits entry points (`encode_with_limits` and
+    // `encode_into_with_limits`) enforce the caller's ceiling. The row 1310
     // wording inverted this ("past the caller's ... under
     // `encode_with_limits`"); the pin below fails that wording back.
     let perf =
         fs::read_to_string(repo_path("docs/spec/performance.md")).expect("performance spec exists");
     let perf_flat = perf.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        perf_flat.contains("the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` enforces the caller's `Limits::max_total_bytes` instead)"),
-        "performance spec must state the default output-size ceiling on the default path and that encode_with_limits enforces the caller's ceiling instead (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
+        perf_flat.contains("the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_total_bytes` instead)"),
+        "performance spec must state the default output-size ceiling on the default path and that encode_with_limits and encode_into_with_limits enforce the caller's ceiling instead (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
     );
     assert!(
         !perf_flat.contains("past the caller's `Limits::max_total_bytes`"),
@@ -1519,6 +1520,17 @@ fn layout_spec_states_the_fragment_scan_budget() {
     assert!(
         perf_flat.contains("the scan budget and fragment cap are fixed constants, not derived from Limits"),
         "performance spec must state that the scan budget and fragment cap are fixed constants, not derived from Limits (CAND-R2-INF-ENC-02-R3-PERF1-R1-F2)"
+    );
+    // CAND-R2-INF-ENC-02-R3-PERF1-R1-F3 (row 1332): the :76 cell named
+    // only `encode_with_limits` as the caller-limits entry point, but
+    // `encode_into_with_limits` (src/encode.rs:162) is a second one; the
+    // pin below fails the node-ceiling parenthetical naming back if it
+    // is dropped, so the naming cannot silently regress. (The
+    // total-bytes parenthetical naming is pinned by the updated
+    // row-1330 assert above.)
+    assert!(
+        perf_flat.contains("(`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_nodes` instead)"),
+        "performance spec must name encode_into_with_limits alongside encode_with_limits in the node-ceiling parenthetical (CAND-R2-INF-ENC-02-R3-PERF1-R1-F3)"
     );
 }
 

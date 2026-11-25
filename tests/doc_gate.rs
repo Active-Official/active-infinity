@@ -3979,6 +3979,22 @@ fn assert_encode_side_refusal_pin(flat: &str) {
 /// `assert_encode_side_refusal_pin`); the carve-out adjacency assertion
 /// below is untouched -- it guards a different property (the carve-out's
 /// position, not the scope clause).
+/// The node-arena caveat is pinned the same way
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3, row 1323): the
+/// `max_decoded_bytes` sentence must state the bound is the ceiling plus
+/// the node arena, so a peer reading only section 11 does not overestimate
+/// the anti-amplification bound. The caveat is a separate sentence, not an
+/// insertion into the cap sentence: review round 1 showed appending "plus
+/// the node arena" inside "caps the bytes ... charged per use" reads as the
+/// arena being inside the cap and charged, which is false -- the arena is
+/// allocated after the budget check (`decode_validated`, src/decode.rs:94-96)
+/// and bounded by `max_nodes` alone. The bound clause is qualified by the
+/// open carve-out (review round 2, F1): an absolute "bounded by" would
+/// contradict the uncharged constraint-enum-item slot noted below
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). The gate slices the cap sentence
+/// and asserts it contains no "arena" (review round 2, F3: a literal
+/// negative pin admitted other placements), and pins the separation clause
+/// immediately after the cap sentence.
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -3989,6 +4005,46 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_encode_side_refusal_pin(&flat);
+    assert!(
+        flat.contains(
+            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries)"
+        ),
+        "layout spec section 11 must state that the node arena is not part of the decoded-budget charge and decoded output is bounded by the ceiling plus the node arena, apart from the uncharged constraint-enum-item slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+    );
+    assert_eq!(
+        flat.matches(
+            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries)"
+        )
+        .count(),
+        1,
+        "layout spec section 11 must state the node-arena separation clause exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+    );
+    // The cap sentence itself must not mention the arena: any "arena" inside
+    // it reads as the arena being inside the cap (review round 1, F1). A
+    // literal negative pin admitted other placements (review round 2, F3),
+    // so slice the flattened cap sentence -- from its start marker to its
+    // end marker, each occurring exactly once in the section-11 slice -- and
+    // assert the slice contains no "arena" at all. This subsumes the
+    // round-1 literal negative pin, which is removed.
+    let cap_start = flat
+        .find("`max_decoded_bytes` (default")
+        .expect("layout spec section 11 has the max_decoded_bytes sentence");
+    let cap_end = flat[cap_start..]
+        .find("(INF-01, R2-INF-DEC-01).")
+        .expect("layout spec section 11 has the cap sentence end marker")
+        + cap_start
+        + "(INF-01, R2-INF-DEC-01).".len();
+    let cap_sentence = &flat[cap_start..cap_end];
+    assert!(
+        !cap_sentence.contains("arena"),
+        "layout spec section 11 must not place the node arena inside the max_decoded_bytes cap sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+    );
+    assert_eq!(
+        flat.matches("(INF-01, R2-INF-DEC-01). The node arena is not part of this charge:")
+            .count(),
+        1,
+        "layout spec section 11 must keep the node-arena separation clause immediately after the cap sentence, so \"this charge\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+    );
     assert!(
         flat.contains(
             "the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"

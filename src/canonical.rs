@@ -1317,16 +1317,13 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
 /// exactly the numbers that will be emitted and that the decoder will
 /// count; a module that passes is decodable under the same profile by
 /// construction, including the decode-materialisation budget
-/// (`max_decoded_bytes`, INF-01) -- except for three slot classes the
-/// mirror omits (Array children, Interpolate parts, and SchemaField
-/// type-enum member `String` slots), which can encode `Ok` under a
-/// tight `max_decoded_bytes` and be refused by `decode_with` with the
-/// same profile; closing the mirror is a follow-up. The charge is a
+/// (`max_decoded_bytes`, INF-01). The charge is a
 /// pure function of the emitted records, so
 /// `check_prepared_decoded_budget` mirrors
 /// `decode::check_decoded_budget` over the prepared tables
-/// (R2-INF-ENC-02 review round 1, F2), term for term apart from those
-/// three omissions.
+/// (R2-INF-ENC-02 review round 1, F2), term for term. The mirror was
+/// closed by CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307), which added the
+/// Array, Interpolate, and SchemaField type-enum slot arms.
 ///
 /// The kinds mirror the decoder's FIRST refusal for the same shape, so a
 /// test asserting the decoder's kind sees the same kind from the
@@ -1531,19 +1528,17 @@ fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
 /// 512 MiB payload blob under the defaults (`max_blob_bytes` 512 MiB vs
 /// `max_decoded_bytes` 256 MiB). The charge is a pure function of the
 /// emitted records, so it is mirrored here over `Prepared`, term for term
-/// with `decode::check_decoded_budget` -- except for three slot classes
-/// the mirror omits (Array children, Interpolate parts, and SchemaField
-/// type-enum member `String` slots), which can encode `Ok` under a tight
-/// `max_decoded_bytes` and be refused by `decode_with` with the same
-/// profile; closing the mirror is a follow-up. A string referenced by N
+/// with `decode::check_decoded_budget` (CAND-R2-INF-ENC-02-R3-MIRROR-01,
+/// row 1307, closed the mirror by adding the Array, Interpolate, and
+/// SchemaField type-enum slot arms). A string referenced by N
 /// nodes is charged N times, a blob payload once per `Blob` node that
 /// carries it, a named unit once per `Quantity` node (a built-in unit
 /// charges 0, exactly as `Validated::unit_name_len` reports it), a
-/// type-enum member's text once per `SchemaField` that names the type
-/// (the per-member `String` slot is one of the three omissions), and one
-/// record struct per
+/// type-enum member's `String` slot plus its text once per `SchemaField`
+/// that names the type, one `NodeId` per `Array` child, one `InterpPart`
+/// per `Interpolate` part, and one record struct per
 /// annotation (`Annotation`), provenance entry (`ProvEntry`), table field
-/// (`(String, NodeId)`), binding (24 + 32 bytes) and extension
+/// (`(String, NodeId)`), binding (24 + 32 bytes on 64-bit) and extension
 /// (`(u64, Vec<u8>)`). The two functions must stay in sync: any
 /// payload-carrying arm added to one needs the same arm in the other (see
 /// also `InfinityModule::decoded_payload_bytes`, which counts payload
@@ -1583,6 +1578,15 @@ fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits) -> Result<
             } => {
                 charge(&mut total, name.len() as u64)?;
             }
+            Inode::Array { elements } => {
+                // CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307): every child
+                // materialises one `NodeId` in the elements Vec, charged
+                // per child, exactly as `decode::check_decoded_budget`
+                // charges it (kind 7).
+                for _ in elements {
+                    charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;
+                }
+            }
             Inode::Table { fields } | Inode::SchemaTable { fields, .. } => {
                 for (name, _) in fields {
                     charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;
@@ -1597,6 +1601,11 @@ fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits) -> Result<
             }
             Inode::Interpolate { parts } => {
                 for part in parts {
+                    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307): every part
+                    // materialises one `InterpPart` in the parts Vec, charged
+                    // per part on top of the literal text, exactly as
+                    // `decode::check_decoded_budget` charges it (kind 14).
+                    charge(&mut total, std::mem::size_of::<InterpPart>() as u64)?;
                     if let InterpPart::Literal(text) = part {
                         charge(&mut total, text.len() as u64)?;
                     }
@@ -1625,6 +1634,12 @@ fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits) -> Result<
             Inode::SchemaField(spec) => {
                 if let TypeSpec::Enum(items) = &spec.typ {
                     for item in items {
+                        // CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307): every
+                        // member materialises one `String` per referencing
+                        // field, charged per member on top of the member text,
+                        // exactly as `decode::check_decoded_budget` charges
+                        // its per-type figure (kind 19).
+                        charge(&mut total, std::mem::size_of::<String>() as u64)?;
                         charge(&mut total, item.len() as u64)?;
                     }
                 }

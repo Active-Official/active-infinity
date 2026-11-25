@@ -1805,3 +1805,248 @@ fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
         .expect("the decoded module has an Interpolate root");
     assert_eq!(parts_len, 65_536);
 }
+
+// ---- CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) --------------------
+// `check_prepared_decoded_budget` (`src/canonical.rs`) omitted three decoder
+// slot charges, so `encode_with_limits` returned `Ok` for modules
+// `decode_with` refuses under the SAME `Limits` profile. The three arms now
+// mirror `decode::check_decoded_budget` term for term: one `NodeId` per
+// Array child, one `InterpPart` per Interpolate part (on top of literal
+// text), one `String` slot per type-enum member per referencing `SchemaField`
+// (on top of member text). Each test below asserts the ENCODE side refuses
+// under the same tight profile the decode side refuses under, pins the exact
+// boundary (the charge trips only when the total EXCEEDS the budget), and
+// round-trips the boundary image through `decode_with` under the same
+// budget -- encode and decode charges are equal, not merely both over.
+// The constraint-enum-item `String` slot stays uncharged on BOTH sides
+// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open) and is not pinned here.
+
+/// `Limits` identical to the default except for the decoded-bytes budget.
+fn with_decoded_budget(max_decoded_bytes: u64) -> Limits {
+    Limits {
+        max_decoded_bytes,
+        ..Limits::default()
+    }
+}
+
+/// Assert an encode result refuses with the decoded-bytes budget, naming
+/// the expected limit. An `Ok` (the pre-fix behaviour for the three mirror
+/// gaps) or a refusal under any other kind fails loudly with the actual
+/// outcome, so a wrong-ceiling trip cannot masquerade as the pin.
+fn expect_encode_refuses_decoded_budget(
+    result: Result<Vec<u8>, active_infinity::Error>,
+    budget: u64,
+    what: &str,
+) {
+    match result {
+        Err(active_infinity::Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "decoded bytes", "{what}: wrong kind: {kind}");
+            assert_eq!(limit, budget, "{what}: wrong limit: {limit}");
+        }
+        Err(other) => panic!("{what}: must refuse with decoded bytes/{budget}, got {other:?}"),
+        Ok(_) => panic!("{what}: must refuse with decoded bytes/{budget}, got Ok"),
+    }
+}
+
+/// A module whose root is an `Array` of `fields` `SchemaField` nodes, each
+/// naming the same `members`-member empty enum type (interned to one type
+/// entry). Same builder as `type_enum_flood_image`, returning the module so
+/// the caller can encode it under its own profile.
+fn type_enum_flood_module(fields: u32, members: usize) -> InfinityModule {
+    let members_vec = vec![String::new(); members];
+    let mut module = InfinityModule::new();
+    let mut elems = Vec::with_capacity(fields as usize);
+    for _ in 0..fields {
+        let id = module.push(Inode::SchemaField(SchemaFieldSpec::bare(TypeSpec::Enum(
+            members_vec.clone(),
+        ))));
+        elems.push(id);
+    }
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    module
+}
+
+#[test]
+fn r2_inf_enc02_mirror1307_array_children_encode_refuses_tight_budget() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::Array` had
+    // NO arm in `check_prepared_decoded_budget`, so 2,097,152 `Null`
+    // children charged 0 at encode while `decode_with` charges one `NodeId`
+    // (4 bytes) per child -- 8,388,608 bytes under a 1 MiB profile. Same
+    // fixture as `r2_dec03r2_array_children_refuse_null_flood`, asserted
+    // here on the ENCODE side under the SAME 1 MiB profile, plus the exact
+    // boundary (8,388,608 admits, one byte less refuses) and the decode
+    // round-trip of the boundary image under the same budget, so the encode
+    // charge is pinned equal to the decode charge, not merely over.
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let elems = vec![null; 2_097_152];
+    let root = module.push(Inode::Array { elements: elems });
+    module.set_root(Some(root));
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1 << 20)),
+        1 << 20,
+        "a 1 MiB budget must refuse 8,388,608 bytes of Array children at encode",
+    );
+    // Exact boundary: 2,097,152 x 4 = 8,388,608 admits (the charge trips
+    // only when the total EXCEEDS the budget), one byte less refuses.
+    let image = encode_with_limits(&module, with_decoded_budget(8_388_608))
+        .expect("an 8,388,608-byte budget must admit exactly 2,097,152 x 4 bytes at encode");
+    let decoded = decode_with(&image, with_budget(8_388_608))
+        .expect("an 8,388,608-byte budget must admit exactly 2,097,152 x 4 bytes at decode");
+    let elems_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Array { elements } => Some(elements.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Array root");
+    assert_eq!(elems_len, 2_097_152);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(8_388_607)),
+        8_388_607,
+        "an 8,388,607-byte budget must refuse 8,388,608 bytes of Array children at encode",
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(8_388_607)),
+        "an 8,388,607-byte budget must refuse 8,388,608 bytes of Array children at decode",
+    ));
+}
+
+#[test]
+fn r2_inf_enc02_mirror1307_interpolate_parts_encode_refuses_tight_budget() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::Interpolate`
+    // charged literal text only at encode, so 65,536 `Expr` parts charged 0
+    // while `decode_with` charges one `InterpPart` (24 bytes) per part --
+    // 1,572,864 bytes under a 1 MiB profile. Same fixture as
+    // `r2_dec03r2_interpolate_parts_refuse_expr_flood`, asserted here on the
+    // ENCODE side under the SAME 1 MiB profile, plus the exact boundary and
+    // the decode round-trip of the boundary image under the same budget.
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let parts = vec![InterpPart::Expr(null); 65_536];
+    let root = module.push(Inode::Interpolate { parts });
+    module.set_root(Some(root));
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1 << 20)),
+        1 << 20,
+        "a 1 MiB budget must refuse 1,572,864 bytes of Interpolate parts at encode",
+    );
+    // Exact boundary: 65,536 x 24 = 1,572,864 admits, one byte less refuses.
+    let image = encode_with_limits(&module, with_decoded_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes at encode");
+    let decoded = decode_with(&image, with_budget(1_572_864))
+        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes at decode");
+    let parts_len = decoded
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            Inode::Interpolate { parts } => Some(parts.len()),
+            _ => None,
+        })
+        .expect("the decoded module has an Interpolate root");
+    assert_eq!(parts_len, 65_536);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1_572_863)),
+        1_572_863,
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts at encode",
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_863)),
+        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts at decode",
+    ));
+}
+
+#[test]
+fn r2_inf_enc02_mirror1307_type_enum_slots_encode_refuses_tight_budget() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::SchemaField`
+    // charged enum member text only at encode, so one field naming a
+    // 65,536-empty-member enum charged 0 while `decode_with` charges one
+    // `String` slot (24 bytes) per member per referencing field --
+    // 65,536 x 24 = 1,572,864 bytes, plus the Array root's one child
+    // (4 bytes), 1,572,868 under a 1 MiB profile. Same fixture as
+    // `r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood`, asserted here
+    // on the ENCODE side under the SAME 1 MiB profile, plus the exact
+    // boundary (which pins the SUM of the member-slot charge and the
+    // Array-children charge) and the decode round-trip under the same budget.
+    let module = type_enum_flood_module(1, 65_536);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1 << 20)),
+        1 << 20,
+        "a 1 MiB budget must refuse 1,572,868 bytes of type-enum member Strings at encode",
+    );
+    // Exact boundary: 65,536 x 24 + 1 x 4 = 1,572,868 admits, one byte less
+    // refuses.
+    let image = encode_with_limits(&module, with_decoded_budget(1_572_868))
+        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes at encode");
+    let decoded = decode_with(&image, with_budget(1_572_868))
+        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes at decode");
+    let (fields, members) = count_type_enum_slots(&decoded);
+    assert_eq!(fields, 1);
+    assert_eq!(members, 65_536);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1_572_867)),
+        1_572_867,
+        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings at encode",
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(1_572_867)),
+        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings at decode",
+    ));
+}
+
+#[test]
+fn r2_inf_enc02_mirror1307_strict_canary_encode_refuses() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) -- the strict canary
+    // from the row-1296 round-3 review (F1): 16,384 empty enum members
+    // shared by 3 referencing `SchemaField`s under `Limits::strict()`:
+    // 3 x 16,384 x 24 = 1,179,648 bytes of member `String`s plus 3 x 4
+    // Array children = 1,179,660 decoded bytes, over the strict 1 MiB
+    // budget. Pre-fix `encode_with_limits(strict)` returned `Ok` (131,496 B
+    // image) while `decode_with` with the same strict limits refused with
+    // "decoded bytes limit 1048576 exceeded".
+    let module = type_enum_flood_module(3, 16_384);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, Limits::strict()),
+        1 << 20,
+        "strict encode must refuse 1,179,660 bytes of type-enum member Strings",
+    );
+    // The fixture itself is valid: the default profile admits it (charge
+    // 1,179,660 < 256 MiB), and the same-profile strict decode leg refuses
+    // the default-encoded image with the decoded-bytes budget.
+    let image = encode(&module).expect("the strict-canary module fits the default profile");
+    let err = assert_refuses(
+        decode_with(
+            &image,
+            DecodeOpts {
+                limits: Limits::strict(),
+                verify_hash: true,
+                verify_canonical: false,
+            },
+        ),
+        "strict decode must refuse 1,179,660 bytes of type-enum member Strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the strict decode refusal must name the decoded-bytes budget, got {err}"
+    );
+}
+
+#[test]
+fn r2_inf_enc02_mirror1307_default_profile_enum_fanout_encode_refuses() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) -- the
+    // default-profile instance from the row-1296 round-3 review: 11
+    // `SchemaField` nodes sharing one 1,048,576-empty-member enum charge 0
+    // at encode pre-fix but 11 x 1,048,576 x 24 = 276,824,064 bytes at
+    // decode, over the 256 MiB default budget (plus 11 x 4 Array children
+    // = 44, total 276,824,108). `encode` (default profile) must refuse with
+    // the decoder's kind and limit -- the same mirror backs `encode`.
+    let module = type_enum_flood_module(11, 1_048_576);
+    expect_encode_refuses_decoded_budget(
+        encode(&module),
+        256 << 20,
+        "default encode must refuse 276,824,108 bytes of type-enum member Strings",
+    );
+}

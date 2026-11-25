@@ -3645,3 +3645,104 @@ fn sweep_docs_state_subject_to_expression_orientation() {
         "src/ir.rs must keep the correct (expr, subject) sentence in the edges_including_annotations doc exactly once"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): the decoded-budget
+/// mirror is CLOSED. `check_prepared_decoded_budget` (`src/canonical.rs`)
+/// must charge the three slot classes `decode::check_decoded_budget`
+/// charges -- one `NodeId` per Array child, one `InterpPart` per
+/// Interpolate part, one `String` slot per type-enum member per referencing
+/// `SchemaField` -- each as a `size_of` expression inside the function body,
+/// and the rustdoc must state the unconditional round-trip claim with no
+/// three-class exception left in any of the four places row 1296 added it.
+/// The body scan (not a prose substring) is the pin: removing any one arm
+/// fails this gate, and the negative control in the row-1307 record proves
+/// it. The constraint-enum-item `String` slot stays uncharged on BOTH sides
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open) and is deliberately NOT pinned here.
+#[test]
+fn prepared_decoded_budget_mirror_is_closed() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    // Slice out the `check_prepared_decoded_budget` body: from its signature
+    // to the next top-level `fn` (`normalize`).
+    let start = canonical
+        .find("fn check_prepared_decoded_budget")
+        .expect("the mirror fn exists");
+    let body = &canonical[start..];
+    let end = body
+        .find("\nfn ")
+        .expect("a following top-level fn bounds the mirror fn");
+    let body = &body[..end];
+    // One `size_of` charge per arm; each expression occurs ONLY in its arm
+    // (the Table/binding arms use the tuple forms
+    // `size_of::<(String, NodeId)>()`, never the bare forms below).
+    for (arm, charge) in [
+        ("Inode::Array", "size_of::<NodeId>()"),
+        ("Inode::Interpolate", "size_of::<InterpPart>()"),
+        ("Inode::SchemaField", "size_of::<String>()"),
+    ] {
+        assert!(
+            body.contains(arm),
+            "check_prepared_decoded_budget must have an {arm} arm"
+        );
+        assert!(
+            body.contains(charge),
+            "check_prepared_decoded_budget must charge {charge} in its {arm} arm"
+        );
+    }
+    // The fn doc states the unconditional mirror claim, and no three-class
+    // exception survives in this file.
+    let flat = canonical
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        flat.contains(
+            "mirrored here over `Prepared`, term for term with `decode::check_decoded_budget`"
+        ),
+        "check_prepared_decoded_budget doc must state the unconditional term-for-term mirror"
+    );
+    assert!(
+        !canonical.contains("except for three slot classes"),
+        "canonical.rs must not carry the three-class exception"
+    );
+    assert!(
+        !canonical.contains("closing the mirror is a follow-up"),
+        "canonical.rs must not carry the follow-up note"
+    );
+    assert!(
+        !canonical.contains("three omissions"),
+        "canonical.rs must not carry the three-omissions note"
+    );
+    // The `encode_with_limits` rustdoc states the same unconditional claim.
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let eflat = encode
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        eflat.contains(
+            "so the image this returns decodes under `decode_with` with the same `limits`, including the decode-materialisation budget"
+        ),
+        "encode_with_limits rustdoc must state the unconditional round-trip claim"
+    );
+    assert!(
+        !encode.contains("except for three decoded-budget slot classes"),
+        "src/encode.rs must not carry the three-class exception"
+    );
+    assert!(
+        !encode.contains("closing the mirror is a follow-up"),
+        "src/encode.rs must not carry the follow-up note"
+    );
+    // The CHANGELOG entry states the closed mirror, not the exception.
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    assert!(
+        !changelog.contains("except for three decoded-budget slot classes"),
+        "CHANGELOG.md must not carry the three-class exception"
+    );
+    assert!(
+        !changelog.contains("closing the mirror is a follow-up"),
+        "CHANGELOG.md must not carry the follow-up note"
+    );
+}

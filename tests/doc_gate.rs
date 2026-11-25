@@ -4193,3 +4193,54 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
         "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-DOC6 (LOW, row 1314): the `Limits` summary line
+/// in `src/layout.rs:436` -- "Shared encode/decode limits, applied at
+/// encode and to every untrusted buffer." -- was filed as needing a
+/// qualification ("the decoded-bytes mirror has three documented
+/// omissions") because, pre-1307, the encode-side mirror omitted three
+/// slot classes. Row 1307 has since landed (main c62a717): the mirror is
+/// closed by the Array, Interpolate, and SchemaField type-enum slot arms
+/// (`src/canonical.rs:1581-1587`, `:1602-1610`, `:1634-1647`), and the
+/// row's own condition ("when row 1307 lands, REMOVE the qualification")
+/// has occurred -- so the line needs NO qualification and is exactly true
+/// as written. This pin asserts the sentence exactly once (flattened,
+/// `///` markers stripped, same pattern as the row-1309 canonical.rs
+/// pins) and, in the same test, that the mirror-closure sentence at
+/// `src/canonical.rs:1530-1533` is present, so the pin's truth-condition
+/// (the closed mirror) is visible in the test, not just prose. The three
+/// arms themselves are NOT re-pinned here: row 1309's
+/// `prepared_decoded_budget_mirror_is_closed` already pins them.
+/// (Step-zero probe, row 1314 record: an Array of 500,000 `Null` children
+/// under `max_decoded_bytes: 1 MiB` is refused at encode with kind
+/// "decoded bytes", limit 1 MiB, and `decode_with` refuses it too.)
+#[test]
+fn layout_rs_limits_summary_line_is_exactly_true_post_1307() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let flat = layout
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat.matches(
+            "Shared encode/decode limits, applied at encode and to every untrusted buffer."
+        )
+        .count(),
+        1,
+        "src/layout.rs must state the Limits summary line exactly once (CAND-R2-INF-ENC-02-R3-DOC6)"
+    );
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let cflat = canonical
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        cflat.contains(
+            "is mirrored here over `Prepared`, term for term with `decode::check_decoded_budget` (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)"
+        ),
+        "src/canonical.rs must state the closed-mirror sentence that makes the Limits summary line exactly true (CAND-R2-INF-ENC-02-R3-DOC6)"
+    );
+}

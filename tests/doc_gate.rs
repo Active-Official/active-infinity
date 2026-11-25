@@ -3118,9 +3118,13 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
         "the `String` slot of each constraint enum item",
     ];
-    // Spec section 11 (docs/spec/layout.md).
+    // Spec section 11 (docs/spec/layout.md): slice to section 11 first,
+    // so the pin fails if a phrase leaves section 11 even when the words
+    // survive elsewhere in the file (row 1329: the whole-file pin stayed
+    // green with a phrase parked in section 12).
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let flat = spec.split_whitespace().collect::<Vec<_>>().join(" ");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in phrases {
         assert!(
             flat.contains(phrase),

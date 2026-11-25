@@ -1872,28 +1872,41 @@ fn r2_inf_enc02_mirror1307_array_children_encode_refuses_tight_budget() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::Array` had
     // NO arm in `check_prepared_decoded_budget`, so 2,097,152 `Null`
     // children charged 0 at encode while `decode_with` charges one `NodeId`
-    // (4 bytes) per child -- 8,388,608 bytes under a 1 MiB profile. Same
-    // fixture as `r2_dec03r2_array_children_refuse_null_flood`, asserted
-    // here on the ENCODE side under the SAME 1 MiB profile, plus the exact
-    // boundary (8,388,608 admits, one byte less refuses) and the decode
-    // round-trip of the boundary image under the same budget, so the encode
-    // charge is pinned equal to the decode charge, not merely over.
+    // per child -- 2,097,152 x size_of::<NodeId>() bytes, 8,388,608 on
+    // this 64-bit host. The 1 MiB leg holds on every target (NodeId is 4
+    // bytes on 32-bit too, measured on wasm32-wasip1 in step zero), so it
+    // stays a plain refusal leg -- no charge-relative branch is needed
+    // here. Same fixture as `r2_dec03r2_array_children_refuse_null_flood`,
+    // asserted here on the ENCODE side under the SAME 1 MiB profile, plus
+    // the exact boundary (the derived charge admits, one byte less
+    // refuses) and the decode round-trip of the boundary image under the
+    // same budget, so the encode charge is pinned equal to the decode
+    // charge, not merely over.
     let mut module = InfinityModule::new();
     let null = module.push(Inode::Null);
     let elems = vec![null; 2_097_152];
     let root = module.push(Inode::Array { elements: elems });
     module.set_root(Some(root));
+    // The boundary is derived from size_of, not hard-coded (row 1319):
+    // 2,097,152 x size_of::<NodeId>() -- 8,388,608 on this 64-bit host.
+    let charge = 2_097_152u64 * std::mem::size_of::<NodeId>() as u64;
     expect_encode_refuses_decoded_budget(
         encode_with_limits(&module, with_decoded_budget(1 << 20)),
         1 << 20,
-        "a 1 MiB budget must refuse 8,388,608 bytes of Array children at encode",
+        &format!("a 1 MiB budget must refuse {charge} bytes of Array children at encode"),
     );
-    // Exact boundary: 2,097,152 x 4 = 8,388,608 admits (the charge trips
-    // only when the total EXCEEDS the budget), one byte less refuses.
-    let image = encode_with_limits(&module, with_decoded_budget(8_388_608))
-        .expect("an 8,388,608-byte budget must admit exactly 2,097,152 x 4 bytes at encode");
-    let decoded = decode_with(&image, with_budget(8_388_608))
-        .expect("an 8,388,608-byte budget must admit exactly 2,097,152 x 4 bytes at decode");
+    // Exact boundary: the derived charge admits (the charge trips only
+    // when the total EXCEEDS the budget), one byte less refuses.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit exactly 2,097,152 x {} bytes at encode",
+        std::mem::size_of::<NodeId>()
+    );
+    let image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    let admit_decode_msg = format!(
+        "a {charge}-byte budget must admit exactly 2,097,152 x {} bytes at decode",
+        std::mem::size_of::<NodeId>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_decode_msg);
     let elems_len = decoded
         .nodes()
         .iter()
@@ -1904,13 +1917,19 @@ fn r2_inf_enc02_mirror1307_array_children_encode_refuses_tight_budget() {
         .expect("the decoded module has an Array root");
     assert_eq!(elems_len, 2_097_152);
     expect_encode_refuses_decoded_budget(
-        encode_with_limits(&module, with_decoded_budget(8_388_607)),
-        8_388_607,
-        "an 8,388,607-byte budget must refuse 8,388,608 bytes of Array children at encode",
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Array children at encode",
+            charge - 1
+        ),
     );
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(8_388_607)),
-        "an 8,388,607-byte budget must refuse 8,388,608 bytes of Array children at decode",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Array children at decode",
+            charge - 1
+        ),
     ));
 }
 
@@ -1918,8 +1937,9 @@ fn r2_inf_enc02_mirror1307_array_children_encode_refuses_tight_budget() {
 fn r2_inf_enc02_mirror1307_interpolate_parts_encode_refuses_tight_budget() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::Interpolate`
     // charged literal text only at encode, so 65,536 `Expr` parts charged 0
-    // while `decode_with` charges one `InterpPart` (24 bytes) per part --
-    // 1,572,864 bytes under a 1 MiB profile. Same fixture as
+    // while `decode_with` charges one `InterpPart` per part --
+    // 65,536 x size_of::<InterpPart>() bytes, 1,572,864 on this 64-bit
+    // host -- under a 1 MiB profile. Same fixture as
     // `r2_dec03r2_interpolate_parts_refuse_expr_flood`, asserted here on the
     // ENCODE side under the SAME 1 MiB profile, plus the exact boundary and
     // the decode round-trip of the boundary image under the same budget.
@@ -1928,16 +1948,39 @@ fn r2_inf_enc02_mirror1307_interpolate_parts_encode_refuses_tight_budget() {
     let parts = vec![InterpPart::Expr(null); 65_536];
     let root = module.push(Inode::Interpolate { parts });
     module.set_root(Some(root));
-    expect_encode_refuses_decoded_budget(
-        encode_with_limits(&module, with_decoded_budget(1 << 20)),
-        1 << 20,
-        "a 1 MiB budget must refuse 1,572,864 bytes of Interpolate parts at encode",
+    // The charge is derived from size_of, not hard-coded (row 1319):
+    // 65,536 x size_of::<InterpPart>() -- 1,572,864 on this 64-bit host.
+    // The 1 MiB leg is charge-relative (coordinator decision, row 1319
+    // re-scope #2): on targets where the derived charge exceeds 1 MiB it
+    // refuses as before; where it fits (32-bit, measured 786,432 in step
+    // zero) the encode admits under the 1 MiB budget, and the leg pins
+    // that admission with the derived charge. No target widths are
+    // hard-coded anywhere -- the same principle the row enforces.
+    let charge = 65_536u64 * std::mem::size_of::<InterpPart>() as u64;
+    if charge > (1 << 20) {
+        expect_encode_refuses_decoded_budget(
+            encode_with_limits(&module, with_decoded_budget(1 << 20)),
+            1 << 20,
+            &format!("a 1 MiB budget must refuse {charge} bytes of Interpolate parts at encode"),
+        );
+    } else {
+        let admit_msg = format!(
+            "a 1 MiB budget must admit {charge} bytes of Interpolate parts at encode: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let _image = encode_with_limits(&module, with_decoded_budget(1 << 20)).expect(&admit_msg);
+    }
+    // Exact boundary: the derived charge admits, one byte less refuses.
+    // This pins the encode==decode charge equality on every target.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} bytes at encode",
+        std::mem::size_of::<InterpPart>()
     );
-    // Exact boundary: 65,536 x 24 = 1,572,864 admits, one byte less refuses.
-    let image = encode_with_limits(&module, with_decoded_budget(1_572_864))
-        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes at encode");
-    let decoded = decode_with(&image, with_budget(1_572_864))
-        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes at decode");
+    let image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    let admit_decode_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} bytes at decode",
+        std::mem::size_of::<InterpPart>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_decode_msg);
     let parts_len = decoded
         .nodes()
         .iter()
@@ -1948,13 +1991,19 @@ fn r2_inf_enc02_mirror1307_interpolate_parts_encode_refuses_tight_budget() {
         .expect("the decoded module has an Interpolate root");
     assert_eq!(parts_len, 65_536);
     expect_encode_refuses_decoded_budget(
-        encode_with_limits(&module, with_decoded_budget(1_572_863)),
-        1_572_863,
-        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts at encode",
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Interpolate parts at encode",
+            charge - 1
+        ),
     );
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_572_863)),
-        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts at decode",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Interpolate parts at decode",
+            charge - 1
+        ),
     ));
 }
 
@@ -1963,58 +2012,117 @@ fn r2_inf_enc02_mirror1307_type_enum_slots_encode_refuses_tight_budget() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): `Inode::SchemaField`
     // charged enum member text only at encode, so one field naming a
     // 65,536-empty-member enum charged 0 while `decode_with` charges one
-    // `String` slot (24 bytes) per member per referencing field --
-    // 65,536 x 24 = 1,572,864 bytes, plus the Array root's one child
-    // (4 bytes), 1,572,868 under a 1 MiB profile. Same fixture as
+    // `String` slot per member per referencing field --
+    // 65,536 x size_of::<String>() bytes, 1,572,864 on this 64-bit host,
+    // plus the Array root's one child (size_of::<NodeId>(), 4 bytes),
+    // 1,572,868 under a 1 MiB profile. Same fixture as
     // `r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood`, asserted here
     // on the ENCODE side under the SAME 1 MiB profile, plus the exact
     // boundary (which pins the SUM of the member-slot charge and the
     // Array-children charge) and the decode round-trip under the same budget.
     let module = type_enum_flood_module(1, 65_536);
-    expect_encode_refuses_decoded_budget(
-        encode_with_limits(&module, with_decoded_budget(1 << 20)),
-        1 << 20,
-        "a 1 MiB budget must refuse 1,572,868 bytes of type-enum member Strings at encode",
+    // The charge is derived from size_of, not hard-coded (row 1319):
+    // 65,536 x size_of::<String>() + 1 x size_of::<NodeId>() (the Array
+    // root's one child) -- 1,572,868 on this 64-bit host. The 1 MiB leg
+    // is charge-relative (coordinator decision, row 1319 re-scope #2): on
+    // targets where the derived charge exceeds 1 MiB it refuses as
+    // before; where it fits (32-bit, measured 786,436 in step zero) the
+    // encode admits under the 1 MiB budget, and the leg pins that
+    // admission with the derived charge. No target widths are hard-coded
+    // anywhere -- the same principle the row enforces.
+    let charge =
+        65_536u64 * std::mem::size_of::<String>() as u64 + std::mem::size_of::<NodeId>() as u64;
+    if charge > (1 << 20) {
+        expect_encode_refuses_decoded_budget(
+            encode_with_limits(&module, with_decoded_budget(1 << 20)),
+            1 << 20,
+            &format!(
+                "a 1 MiB budget must refuse {charge} bytes of type-enum member Strings at encode"
+            ),
+        );
+    } else {
+        let admit_msg = format!(
+            "a 1 MiB budget must admit {charge} bytes of type-enum member Strings at encode: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let _image = encode_with_limits(&module, with_decoded_budget(1 << 20)).expect(&admit_msg);
+    }
+    // Exact boundary: the derived charge admits, one byte less refuses.
+    // This pins the encode==decode charge equality on every target.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} + 1 x {} bytes at encode",
+        std::mem::size_of::<String>(),
+        std::mem::size_of::<NodeId>()
     );
-    // Exact boundary: 65,536 x 24 + 1 x 4 = 1,572,868 admits, one byte less
-    // refuses.
-    let image = encode_with_limits(&module, with_decoded_budget(1_572_868))
-        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes at encode");
-    let decoded = decode_with(&image, with_budget(1_572_868))
-        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes at decode");
+    let image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    let admit_decode_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} + 1 x {} bytes at decode",
+        std::mem::size_of::<String>(),
+        std::mem::size_of::<NodeId>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_decode_msg);
     let (fields, members) = count_type_enum_slots(&decoded);
     assert_eq!(fields, 1);
     assert_eq!(members, 65_536);
     expect_encode_refuses_decoded_budget(
-        encode_with_limits(&module, with_decoded_budget(1_572_867)),
-        1_572_867,
-        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings at encode",
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of type-enum member Strings at encode",
+            charge - 1
+        ),
     );
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_572_867)),
-        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings at decode",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of type-enum member Strings at decode",
+            charge - 1
+        ),
     ));
 }
 
 #[test]
 fn r2_inf_enc02_mirror1307_strict_canary_encode_refuses() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) -- the strict canary
-    // from the row-1296 round-3 review (F1): 16,384 empty enum members
-    // shared by 3 referencing `SchemaField`s under `Limits::strict()`:
-    // 3 x 16,384 x 24 = 1,179,648 bytes of member `String`s plus 3 x 4
-    // Array children = 1,179,660 decoded bytes, over the strict 1 MiB
-    // budget. Pre-fix `encode_with_limits(strict)` returned `Ok` (131,496 B
-    // image) while `decode_with` with the same strict limits refused with
-    // "decoded bytes limit 1048576 exceeded".
-    let module = type_enum_flood_module(3, 16_384);
+    // from the row-1296 round-3 review (F1), re-scoped by row 1319: 15,000
+    // empty enum members shared by 6 referencing `SchemaField`s under
+    // `Limits::strict()`: 6 x 15,000 x size_of::<String>() bytes of member
+    // `String`s plus 6 x size_of::<NodeId>() Array children -- 2,160,024
+    // on this 64-bit host -- over the strict 1 MiB budget. The member
+    // count is deliberately below the strict aux ceiling (15,000 <
+    // Limits::strict().max_aux, 16,384 -- asserted below), so the aux
+    // check cannot fire first: the refusal below is the decoded-bytes
+    // budget, not aux. (The pre-1319 fixture, 3 x 16,384 members, sat
+    // exactly ON the strict aux ceiling, aux == 16,384; step zero
+    // measured aux == members exactly, encode AND decode.) Pre-fix
+    // `encode_with_limits(strict)` returned `Ok` (131,496 B image for the
+    // old 3 x 16,384 fixture) while `decode_with` with the same strict
+    // limits refused with "decoded bytes limit 1048576 exceeded".
+    let fields = 6u32;
+    let members = 15_000usize;
+    let module = type_enum_flood_module(fields, members);
+    // Aux headroom (row 1319): one AUX_TYPE_ENUM_ITEM per enum member
+    // (step zero: aux == members), so the fixture's aux is `members` --
+    // strictly below strict max_aux, read from the profile, never
+    // hard-coded.
+    let strict_aux = Limits::strict().max_aux as usize;
+    assert!(
+        members < strict_aux,
+        "the canary's aux count ({members}, one per enum member) must fit strict max_aux ({strict_aux}) so the refusal is the decoded-bytes budget, not aux"
+    );
+    // The charge is derived from size_of, not hard-coded (row 1319):
+    // 6 x 15,000 x size_of::<String>() + 6 x size_of::<NodeId>() --
+    // 2,160,024 on this 64-bit host.
+    let charge = fields as u64 * members as u64 * std::mem::size_of::<String>() as u64
+        + fields as u64 * std::mem::size_of::<NodeId>() as u64;
     expect_encode_refuses_decoded_budget(
         encode_with_limits(&module, Limits::strict()),
         1 << 20,
-        "strict encode must refuse 1,179,660 bytes of type-enum member Strings",
+        &format!("strict encode must refuse {charge} bytes of type-enum member Strings"),
     );
-    // The fixture itself is valid: the default profile admits it (charge
-    // 1,179,660 < 256 MiB), and the same-profile strict decode leg refuses
-    // the default-encoded image with the decoded-bytes budget.
+    // The fixture itself is valid: the default profile admits it (the
+    // derived charge is far under 256 MiB), and the same-profile strict
+    // decode leg refuses the default-encoded image with the
+    // decoded-bytes budget.
     let image = encode(&module).expect("the strict-canary module fits the default profile");
     let err = assert_refuses(
         decode_with(
@@ -2025,7 +2133,7 @@ fn r2_inf_enc02_mirror1307_strict_canary_encode_refuses() {
                 verify_canonical: false,
             },
         ),
-        "strict decode must refuse 1,179,660 bytes of type-enum member Strings",
+        &format!("strict decode must refuse {charge} bytes of type-enum member Strings"),
     );
     assert_limit(&err);
     assert!(
@@ -2038,15 +2146,32 @@ fn r2_inf_enc02_mirror1307_strict_canary_encode_refuses() {
 fn r2_inf_enc02_mirror1307_default_profile_enum_fanout_encode_refuses() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) -- the
     // default-profile instance from the row-1296 round-3 review: 11
-    // `SchemaField` nodes sharing one 1,048,576-empty-member enum charge 0
-    // at encode pre-fix but 11 x 1,048,576 x 24 = 276,824,064 bytes at
-    // decode, over the 256 MiB default budget (plus 11 x 4 Array children
-    // = 44, total 276,824,108). `encode` (default profile) must refuse with
-    // the decoder's kind and limit -- the same mirror backs `encode`.
-    let module = type_enum_flood_module(11, 1_048_576);
+    // `SchemaField` nodes sharing one empty-member enum charge 0 at encode
+    // pre-fix but 11 x members x size_of::<String>() bytes at decode, over
+    // the 256 MiB default budget (plus 11 x size_of::<NodeId>() Array
+    // children). `encode` (default profile) must refuse with the
+    // decoder's kind and limit -- the same mirror backs `encode`. The
+    // member count is derived from size_of (row 1319), not hard-coded:
+    // the smallest count whose derived charge exceeds 256 MiB on every
+    // target -- 1,016,801 on this 64-bit host, for a derived charge of
+    // 268,435,508 bytes including the 11 Array children.
+    let fields = 11u32;
+    let members =
+        ((256 << 20) / (fields as u64 * std::mem::size_of::<String>() as u64) + 1) as usize;
+    let module = type_enum_flood_module(fields, members);
+    // The charge is derived from size_of, not hard-coded (row 1319):
+    // 11 x members x size_of::<String>() + 11 x size_of::<NodeId>().
+    let charge = fields as u64 * members as u64 * std::mem::size_of::<String>() as u64
+        + fields as u64 * std::mem::size_of::<NodeId>() as u64;
+    // The derived charge exceeds the default 256 MiB budget on every
+    // target by construction (members is the smallest count past it).
+    assert!(
+        charge > (256 << 20),
+        "the derived fanout charge ({charge}) must exceed the 256 MiB default budget"
+    );
     expect_encode_refuses_decoded_budget(
         encode(&module),
         256 << 20,
-        "default encode must refuse 276,824,108 bytes of type-enum member Strings",
+        &format!("default encode must refuse {charge} bytes of type-enum member Strings"),
     );
 }

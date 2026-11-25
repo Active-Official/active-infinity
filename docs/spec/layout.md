@@ -1084,8 +1084,13 @@ per-binding charge is architecture-dependent) — a record with no string
 payload still
 allocates a full struct or tuple on push. One slot is not yet charged: the
 `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1,
-open). `validate()` (no materialisation) and the zero-copy `view` path are
-unaffected. `Limits` additionally bounds the validator's own
+open). `encode_with_limits`/`encode` refuse what the same-profile decoder
+refuses on `max_decoded_bytes`: the encode side charges the same decoded
+budget over the charged slots (`check_prepared_decoded_budget`,
+CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns decodes
+under `decode_with` with the same `limits`. `validate()` (no materialisation)
+and the zero-copy `view` path are unaffected. `Limits` additionally bounds
+the validator's own
 transient working set: `max_working_bytes` (default 512 MiB) caps the bytes
 structural validation may allocate — the aux-used bitmap, the type-table
 entries held for the canonical-order comparison, the per-node tag scratch,

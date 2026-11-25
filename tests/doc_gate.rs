@@ -3744,6 +3744,28 @@ fn sweep_docs_state_subject_to_expression_orientation() {
     );
 }
 
+/// Arm-bound pin for `check_prepared_decoded_budget`: true only if the exact
+/// `charge` statement occurs exactly once inside the `arm` slice of `body`.
+/// `//` comments are stripped first and the slice runs from the arm header
+/// to the next `Inode::` match arm, so a charge moved to another arm, or
+/// left as a comment only, returns false.
+fn arm_has_exact_charge_once(body: &str, arm: &str, charge: &str) -> bool {
+    let stripped = body
+        .lines()
+        .map(|line| match line.find("//") {
+            Some(idx) => &line[..idx],
+            None => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(start) = stripped.find(arm) else {
+        return false;
+    };
+    let after = &stripped[start..];
+    let end = after.find("\n            Inode::").unwrap_or(after.len());
+    after[..end].matches(charge).count() == 1
+}
+
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): the decoded-budget
 /// mirror is CLOSED. `check_prepared_decoded_budget` (`src/canonical.rs`)
 /// must charge the three slot classes `decode::check_decoded_budget`
@@ -3752,9 +3774,12 @@ fn sweep_docs_state_subject_to_expression_orientation() {
 /// `SchemaField` -- each as a `size_of` expression inside the function body,
 /// and the rustdoc must state the unconditional round-trip claim with no
 /// three-class exception left in any of the four places row 1296 added it.
-/// The body scan (not a prose substring) is the pin: removing any one arm
-/// fails this gate, and the negative control in the row-1307 record proves
-/// it. The constraint-enum-item `String` slot stays uncharged on BOTH sides
+/// The pin is arm-bound, not a prose substring: each charge statement must
+/// occur exactly once inside its own arm (comments stripped first), so
+/// removing any one arm, moving a charge to another arm, or leaving only a
+/// `// size_of::<...>()` comment fails this gate; the in-tree negative
+/// control and the row-1318 record prove it. The constraint-enum-item
+/// `String` slot stays uncharged on BOTH sides
 /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open) and is deliberately NOT pinned here.
 #[test]
 fn prepared_decoded_budget_mirror_is_closed() {
@@ -3770,23 +3795,66 @@ fn prepared_decoded_budget_mirror_is_closed() {
         .find("\nfn ")
         .expect("a following top-level fn bounds the mirror fn");
     let body = &body[..end];
-    // One `size_of` charge per arm; each expression occurs ONLY in its arm
-    // (the Table/binding arms use the tuple forms
+    // One exact `size_of` charge statement per arm, occurring exactly once
+    // inside its OWN arm (the Table/binding arms use the tuple form
     // `size_of::<(String, NodeId)>()`, never the bare forms below).
     for (arm, charge) in [
-        ("Inode::Array", "size_of::<NodeId>()"),
-        ("Inode::Interpolate", "size_of::<InterpPart>()"),
-        ("Inode::SchemaField", "size_of::<String>()"),
+        (
+            "Inode::Array {",
+            "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;",
+        ),
+        (
+            "Inode::Interpolate {",
+            "charge(&mut total, std::mem::size_of::<InterpPart>() as u64)?;",
+        ),
+        (
+            "Inode::SchemaField(",
+            "charge(&mut total, std::mem::size_of::<String>() as u64)?;",
+        ),
     ] {
         assert!(
-            body.contains(arm),
-            "check_prepared_decoded_budget must have an {arm} arm"
-        );
-        assert!(
-            body.contains(charge),
-            "check_prepared_decoded_budget must charge {charge} in its {arm} arm"
+            arm_has_exact_charge_once(body, arm, charge),
+            "check_prepared_decoded_budget must charge {charge} exactly once in its {arm} arm"
         );
     }
+    // The tuple form must NOT satisfy the bare form: the Table arm holds the
+    // tuple charge, not a bare `NodeId` charge.
+    assert!(
+        !arm_has_exact_charge_once(
+            body,
+            "Inode::Table {",
+            "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;"
+        ),
+        "the Table arm must not satisfy the bare size_of::<NodeId>() charge"
+    );
+    // In-tree negative control over MUTATED source strings: the helper must
+    // FAIL (return false) when a charge is moved to another arm, or left as
+    // a comment only. (The live negative controls in the row-1318 record
+    // prove the same against the real file.)
+    let node_id_charge = "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;";
+    // (i) NodeId charge moved from the Array arm into the Table arm: remove
+    // it from the Array arm and put the bare form in place of the Table
+    // arm's tuple charge (the first tuple-form occurrence is the Table arm's;
+    // the second is the bindings charge at canonical.rs:1678).
+    let moved = body.replacen(node_id_charge, "", 1).replacen(
+        "charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;",
+        node_id_charge,
+        1,
+    );
+    assert!(
+        !arm_has_exact_charge_once(&moved, "Inode::Array {", node_id_charge),
+        "a NodeId charge moved out of the Array arm must fail the pin"
+    );
+    // (ii) Array-arm charge replaced by a `//` comment only.
+    let commented = body.replacen(
+        node_id_charge,
+        "// charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;",
+        1,
+    );
+    assert!(
+        !arm_has_exact_charge_once(&commented, "Inode::Array {", node_id_charge),
+        "a comment-only NodeId charge must fail the pin"
+    );
     // The fn doc states the unconditional mirror claim, and no three-class
     // exception survives in this file.
     let flat = canonical

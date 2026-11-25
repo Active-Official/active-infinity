@@ -703,9 +703,10 @@ fn security_policy_lists_the_shipped_version_line() {
 /// the constant, the cap value, the refusal kind, and that the encoder
 /// enforces it before the order is derived (so, for the annotation
 /// graph, an image the encoder produces is one the decoder accepts --
-/// rework 9 finding #6 scopes the claim: `prepare` enforces neither
-/// `max_annotations` nor `max_total_bytes`, so the agreement covers
-/// the annotation graph only). Before this round §7's
+/// rework 9 finding #6 scopes the claim: `prepare` enforces the
+/// caller's `max_annotations` and `exact_image_size` refuses past the
+/// caller's `max_total_bytes`, so the agreement covers the annotation
+/// graph only). Before this round §7's
 /// validation classes and §11's limits never mentioned annotation
 /// depth, §6 permitted arbitrary annotation graphs, and a conforming
 /// foreign encoder's 129-edge chain was legal per the documented
@@ -763,9 +764,13 @@ fn layout_rs_documents_the_three_kahn_passes_and_388_mib_budget() {
 
 /// R2-INF-CANON-01 rework 9 finding #6 (LOW): the spec overstated the
 /// encoder/decoder agreement ("an image this encoder produces is
-/// always one this decoder accepts"). `prepare` enforces neither
-/// `max_annotations` nor `max_total_bytes`, so the agreement covers
-/// the annotation graph only.
+/// always one this decoder accepts"). `prepare` enforces the caller's
+/// `max_annotations` and `exact_image_size` refuses past the caller's
+/// `max_total_bytes`, so the agreement covers the annotation graph
+/// only: the 128-edge cap is fixed regardless of profile, while every
+/// other ceiling is enforced under the profile each side was given.
+/// Corrected by CAND-R2-INF-ENC-02-R1-F4 (row 1298): the old wording
+/// was false post-ENC-02; the negative assertion below pins it out.
 #[test]
 fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -774,8 +779,20 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
         "layout spec must scope the encoder/decoder agreement to the annotation graph"
     );
     assert!(
-        spec.contains("enforces neither `max_annotations` nor `max_total_bytes`"),
-        "layout spec must state what `prepare` does not enforce"
+        spec.contains("enforces the caller's `max_annotations`"),
+        "layout spec must state that `prepare` enforces the caller's `max_annotations`"
+    );
+    assert!(
+        spec.contains("`Limits::max_total_bytes` (via `check_total_bytes`)"),
+        "layout spec must state that `exact_image_size` refuses past the caller's `max_total_bytes`"
+    );
+    assert!(
+        spec.contains("is refused at encode, not encoded"),
+        "layout spec must state that a module past the caller's `max_annotations` ceiling is refused at encode"
+    );
+    assert!(
+        !spec.contains("enforces neither `max_annotations` nor `max_total_bytes`"),
+        "layout spec must not state the stale post-ENC-02 claim that `prepare` enforces neither ceiling"
     );
 }
 

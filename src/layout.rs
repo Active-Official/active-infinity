@@ -433,7 +433,7 @@ impl Header {
     }
 }
 
-/// Decode limits applied to every untrusted buffer.
+/// Shared encode/decode limits, applied at encode and to every untrusted buffer.
 ///
 /// Defaults are generous for real modules (millions of nodes) and tight
 /// enough that a hostile [`HEADER_SIZE`]-byte buffer cannot make a reader

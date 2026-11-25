@@ -296,7 +296,7 @@ fn size_pad(len: u64) -> u64 {
 /// This replaces `estimate_image_size`, which summed only nodes, types,
 /// units, numbers, hashes, bindings, strings, blobs, secrets and extensions
 /// — a lower bound that omitted children (64 MiB at the decode limits, and
-/// unbounded on encode, where `prepare()` enforces no table limits),
+/// unbounded on encode, where `prepare()` enforced no table limits before R2-INF-ENC-02),
 /// fields (256 MiB), parts, edges (128 MiB), annotations, aux (128 MiB)
 /// and the provenance block. Its stated purpose — "fail fast … before the
 /// encoder allocates the heaps" — therefore failed for images whose omitted

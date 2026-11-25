@@ -862,14 +862,18 @@ enforces the same cap (§7 step 10), so a foreign encoder's 129-edge
 chain is refused here even though §6 permits arbitrary annotation
 graphs in every other respect. The cap is fixed; raising `Limits`
 does not raise it. This agreement covers the annotation graph only:
-`prepare` enforces neither `max_annotations` nor `max_total_bytes`
-(the node ceiling it passes to `validate_structure` is the default
-`Limits::max_nodes`, and the output size is refused by
-`exact_image_size` past the default `Limits::max_total_bytes`
-before the image is allocated), so a module past the default
-`max_annotations` ceiling still encodes -- an image this encoder
-produces is one this decoder accepts as far as its annotation graph
-is concerned, and in no other respect.
+`prepare` enforces the caller's `max_annotations` (via
+`prepare_with_limits` -> `check_prepared_limits`) and
+`exact_image_size` refuses an image past the caller's
+`Limits::max_total_bytes` (via `check_total_bytes`) before the image
+is allocated -- on the default path the caller's profile is
+`Limits::default()`, and under `encode_with_limits` it is the limits
+the caller passed -- so a module past the caller's `max_annotations`
+ceiling is refused at encode, not encoded: the 128-edge cap is fixed
+regardless of profile, while every other ceiling is enforced under
+the profile each side was given -- so an image this encoder produces
+is one this decoder accepts as far as its annotation graph is
+concerned, and in no other respect.
 
 ### 6.2 Proof sidecars
 

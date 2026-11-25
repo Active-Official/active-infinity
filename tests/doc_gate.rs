@@ -1500,16 +1500,32 @@ fn layout_spec_states_the_fragment_scan_budget() {
     // `encode_into_with_limits`) enforce the caller's ceiling. The row 1310
     // wording inverted this ("past the caller's ... under
     // `encode_with_limits`"); the pin below fails that wording back.
+    // CAND-R2-INF-ENC-02-R3-PERF1-R1-F1-R1-F1 (row 1337): the negative
+    // pin used to run on the whole flattened file, so a correct
+    // sentence elsewhere in performance.md -- the layout.md:775/:834/:873
+    // shape, an image past the caller's `Limits::max_total_bytes`
+    // refused before it is allocated -- tripped the gate. Both asserts
+    // below now run on the `| fragment-scan veto |` row slice only,
+    // extracted once from the flattened text (wrap-robust: the slice
+    // runs from the row marker to the row's test name).
     let perf =
         fs::read_to_string(repo_path("docs/spec/performance.md")).expect("performance spec exists");
     let perf_flat = perf.split_whitespace().collect::<Vec<_>>().join(" ");
+    let veto_row_start = perf_flat
+        .find("| fragment-scan veto |")
+        .expect("performance spec must carry the fragment-scan veto row");
+    let veto_row_end = perf_flat[veto_row_start..]
+        .find("`fragment_scan_is_budgeted`")
+        .map(|i| veto_row_start + i + "`fragment_scan_is_budgeted`".len())
+        .expect("fragment-scan veto row must name its test");
+    let veto_row = &perf_flat[veto_row_start..veto_row_end];
     assert!(
-        perf_flat.contains("the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_total_bytes` instead)"),
+        veto_row.contains("the default `Limits::max_total_bytes` output-size ceiling on the default path (`encode_with_limits` and `encode_into_with_limits` enforce the caller's `Limits::max_total_bytes` instead)"),
         "performance spec must state the default output-size ceiling on the default path and that encode_with_limits and encode_into_with_limits enforce the caller's ceiling instead (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
     );
     assert!(
-        !perf_flat.contains("past the caller's `Limits::max_total_bytes`"),
-        "performance spec must not keep the inverted total-bytes parenthetical (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
+        !veto_row.contains("output-size ceiling (past the caller's"),
+        "performance spec must not keep the inverted total-bytes parenthetical in the fragment-scan veto row (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
     );
     // CAND-R2-INF-ENC-02-R3-PERF1-R1-F2 (row 1331): the scan budget
     // and the fragment cap are fixed constants, not derived from

@@ -3233,6 +3233,10 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         flat.contains("the encode side charges the same decoded budget over the charged slots"),
         "Limits::max_decoded_bytes field doc must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
     );
+    assert!(
+        flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
+        "Limits::max_decoded_bytes field doc must scope the encode-side round-trip to the default EncodeOpts (mark_canonical: true and write_hash: true) (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3; row 1341)"
+    );
     // The `check_decoded_budget` doc: the qualified claim, the residual,
     // and the negative pin on the stale unqualified claim.
     let decode = fs::read_to_string(repo_path("src/decode.rs")).expect("src/decode.rs exists");
@@ -4021,7 +4025,7 @@ fn section_11(spec: &str) -> &str {
 /// -- used to keep the gate green, because the refusal fragment and the scope
 /// clause were pinned by two independent `contains` checks (row 1326,
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2).
-const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns decodes under `decode_with` with the same `limits`.";
+const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
 
 /// Pin the whole encode-side refusal sentence as one flattened fragment, and
 /// exactly once. Shared by the gate test below and the detachment meta-test,

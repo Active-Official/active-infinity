@@ -36,8 +36,8 @@
 
 use active_infinity::layout::{Header, DIALECT_HASH_GOLDEN, FORMAT_MAJOR, FORMAT_MINOR};
 use active_infinity::{
-    decode, decode_with, encode, hash_image, validate, validate_with, DecodeOpts, Error,
-    InfinityModule, Inode, InterpPart, Limits,
+    decode, decode_with, encode, encode_with_limits, hash_image, validate, validate_with,
+    DecodeOpts, Error, InfinityModule, Inode, InterpPart, Limits,
 };
 
 /// The proof fixture: a structurally valid 16k x 16k fragment-heavy
@@ -203,6 +203,35 @@ fn fragment_count_call_site_refuses_one_part_past_the_cap() {
     // check, so this test pins that term too.
     let module = fragment_cap_module(MAX_FRAGMENT_COUNT);
     let error = encode(&module).expect_err("one fragment past the cap must refuse");
+    assert_limit(&error, "fragment scan", MAX_FRAGMENT_COUNT as u64);
+}
+
+#[test]
+fn fragment_count_cap_is_fixed_under_raised_max_parts() {
+    // CAND-R2-INF-ENC-02-R3-PERF1-R1-F2 (row 1331): the fragment-scan
+    // veto's two constants are fixed, not derived from `Limits`
+    // (src/canonical.rs:2204 `MAX_FRAGMENT_SCAN_BYTES`, :2219
+    // `MAX_FRAGMENT_COUNT`) -- but the end-to-end cap test above only
+    // encodes at the default limits, where `max_parts` (2^22) is
+    // itself below the cap, so nothing pinned that raising `max_parts`
+    // leaves the cap where it is. One interpolation with
+    // MAX_FRAGMENT_COUNT literal parts charges cap + 1; under
+    // `max_parts` raised to 2^24 -- a Limits-derived cap (2x
+    // `max_parts`, 2^25) would admit it -- the call site must still
+    // refuse with infinity/limit (kind "fragment scan", limit
+    // MAX_FRAGMENT_COUNT). If the cap were derived, promotion would
+    // proceed and the encode would refuse later on a different
+    // ceiling instead (the 2^23 appended `Secret` nodes exceed the
+    // default `max_nodes` 2^22), so the kind/limit assertion is what
+    // fails. Empty literals keep the shape cheap, as in the sibling
+    // test: the refusal lands before any image is allocated.
+    let module = fragment_cap_module(MAX_FRAGMENT_COUNT);
+    let limits = Limits {
+        max_parts: 1 << 24,
+        ..Limits::default()
+    };
+    let error = encode_with_limits(&module, limits)
+        .expect_err("raised max_parts must still refuse past the fragment cap");
     assert_limit(&error, "fragment scan", MAX_FRAGMENT_COUNT as u64);
 }
 

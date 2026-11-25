@@ -1510,6 +1510,16 @@ fn layout_spec_states_the_fragment_scan_budget() {
         !perf_flat.contains("past the caller's `Limits::max_total_bytes`"),
         "performance spec must not keep the inverted total-bytes parenthetical (CAND-R2-INF-ENC-02-R3-PERF1-R1-F1)"
     );
+    // CAND-R2-INF-ENC-02-R3-PERF1-R1-F2 (row 1331): the scan budget
+    // and the fragment cap are fixed constants, not derived from
+    // `Limits` -- the pin below fails the clause back if it is
+    // dropped, so the wording cannot silently regress to the
+    // row-1310 hole (a raised `max_parts` looking as if it raised
+    // the cap).
+    assert!(
+        perf_flat.contains("the scan budget and fragment cap are fixed constants, not derived from Limits"),
+        "performance spec must state that the scan budget and fragment cap are fixed constants, not derived from Limits (CAND-R2-INF-ENC-02-R3-PERF1-R1-F2)"
+    );
 }
 
 /// R2-INF-CLI-03 rework 2 (F1): `docs/spec/store.md` records the Windows

@@ -768,9 +768,12 @@ canonical image reproduces it byte for byte:
    encode is refused with `infinity/limit` (kind "fragment scan"),
    which the proof propagates instead of answering not-canonical.
    The fragment list is capped too, and encode is bounded on top of
-   the veto: the node ceiling is the default `Limits::max_nodes` and
-   an image past the default `Limits::max_total_bytes` is refused
-   before it is allocated.
+   the veto: the node ceiling is the default `Limits::max_nodes` on
+   the default path (`encode_with_limits` enforces the caller's
+   `Limits::max_nodes` instead) and an image past the default
+   `Limits::max_total_bytes` is refused before it is allocated
+   (past the caller's `Limits::max_total_bytes` under
+   `encode_with_limits`).
 6. **Refuse a whole secret stored as a label.** After the string heap is
    collected, every heap entry is checked against the secrets the image
    actually stores (the `Secret` nodes in the canonical node set): an entry
@@ -822,8 +825,11 @@ and prose comparison charges one shared fragment-scan budget
 (CAND-CANON03-NF-R1-F1; see section 6, step 5), so the veto cannot
 be made to scan labels x fragments without limit. Encode itself is
 bounded the same way: the node ceiling is the default
-`Limits::max_nodes` and an image past the default
-`Limits::max_total_bytes` is refused before it is allocated.
+`Limits::max_nodes` on the default path (`encode_with_limits`
+enforces the caller's `Limits::max_nodes` instead) and an image
+past the default `Limits::max_total_bytes` is refused before it
+is allocated (past the caller's `Limits::max_total_bytes` under
+`encode_with_limits`).
 The structural validation underneath the proof is bounded by
 `Limits::max_working_bytes` (INF-06).
 
@@ -1104,9 +1110,11 @@ depth ceiling the decoder does: `prepare()` passes
 `Limits::default().max_depth` (4096), so a module deeper than that is
 refused at encode with `infinity/depth` instead of producing an image the
 default decoder refuses (INF-09). Canonicalization may add up to one
-node per interpolated locator part (promotion, §2 step 2); an image produced
-from a module at the node ceiling can therefore exceed it, which the validator
-reports as its node/edge ceiling error.
+node per interpolated locator part (promotion, §2 step 2); a module at
+the node ceiling whose promotion would exceed it is therefore refused
+at encode with `infinity/limit` (kind "nodes"), by
+`check_prepared_limits` on the prepared counts (R2-INF-ENC-02) --
+no such image is produced, so the validator never sees it.
 
 The annotation ordering pass has its own fixed per-pass work budget
 (`MAX_KEY_WORK_BYTES`, 80 MiB, refused with `infinity/limit` under the
@@ -1117,7 +1125,8 @@ across walks through a pass memo capped at 1 MiB of stored digests
 (`MAX_PASS_DIGEST_MEMO_BYTES`); past the cap a later walk re-walks the
 un-memoised nodes, charged to the same budget (rework 4 finding #3).
 The budget is calibrated (see §6 step 3), not derived from `Limits` --
-`encode` takes `EncodeOpts`, not `Limits`, and `prepare()` uses
+`encode` takes `EncodeOpts`, not `Limits` (the caller-limits entry
+point is `encode_with_limits`), and `prepare()` uses
 `Limits::default()` -- so raising `Limits` does not raise it, and a
 module refused under this kind is refused even though its strings
 and total bytes are inside `Limits`.

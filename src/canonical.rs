@@ -1317,10 +1317,16 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
 /// exactly the numbers that will be emitted and that the decoder will
 /// count; a module that passes is decodable under the same profile by
 /// construction, including the decode-materialisation budget
-/// (`max_decoded_bytes`, INF-01): the charge is a pure function of the
-/// emitted records, so `check_prepared_decoded_budget` mirrors
-/// `decode::check_decoded_budget` term for term over the prepared tables
-/// (R2-INF-ENC-02 review round 1, F2).
+/// (`max_decoded_bytes`, INF-01) -- except for three slot classes the
+/// mirror omits (Array children, Interpolate parts, and SchemaField
+/// type-enum member `String` slots), which can encode `Ok` under a
+/// tight `max_decoded_bytes` and be refused by `decode_with` with the
+/// same profile; closing the mirror is a follow-up. The charge is a
+/// pure function of the emitted records, so
+/// `check_prepared_decoded_budget` mirrors
+/// `decode::check_decoded_budget` over the prepared tables
+/// (R2-INF-ENC-02 review round 1, F2), term for term apart from those
+/// three omissions.
 ///
 /// The kinds mirror the decoder's FIRST refusal for the same shape, so a
 /// test asserting the decoder's kind sees the same kind from the
@@ -1525,11 +1531,17 @@ fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
 /// 512 MiB payload blob under the defaults (`max_blob_bytes` 512 MiB vs
 /// `max_decoded_bytes` 256 MiB). The charge is a pure function of the
 /// emitted records, so it is mirrored here over `Prepared`, term for term
-/// with `decode::check_decoded_budget`: a string referenced by N nodes is
-/// charged N times, a blob payload once per `Blob` node that carries it,
-/// a named unit once per `Quantity` node (a built-in unit charges 0,
-/// exactly as `Validated::unit_name_len` reports it), a type-enum member
-/// once per `SchemaField` that names the type, and one record struct per
+/// with `decode::check_decoded_budget` -- except for three slot classes
+/// the mirror omits (Array children, Interpolate parts, and SchemaField
+/// type-enum member `String` slots), which can encode `Ok` under a tight
+/// `max_decoded_bytes` and be refused by `decode_with` with the same
+/// profile; closing the mirror is a follow-up. A string referenced by N
+/// nodes is charged N times, a blob payload once per `Blob` node that
+/// carries it, a named unit once per `Quantity` node (a built-in unit
+/// charges 0, exactly as `Validated::unit_name_len` reports it), a
+/// type-enum member's text once per `SchemaField` that names the type
+/// (the per-member `String` slot is one of the three omissions), and one
+/// record struct per
 /// annotation (`Annotation`), provenance entry (`ProvEntry`), table field
 /// (`(String, NodeId)`), binding (24 + 32 bytes) and extension
 /// (`(u64, Vec<u8>)`). The two functions must stay in sync: any

@@ -101,8 +101,12 @@ pub fn encode_with(module: &InfinityModule, opts: EncodeOpts) -> Result<Vec<u8>>
 /// `decode_with` with the same `limits`, including the
 /// decode-materialisation budget (`max_decoded_bytes`, INF-01), which
 /// `check_prepared_decoded_budget` enforces at encode (R2-INF-ENC-02
-/// review round 1, F2). A module
-/// past any ceiling is refused with `Error::Limit` naming the kind
+/// review round 1, F2) -- except for three decoded-budget slot classes
+/// the encoder's mirror omits (Array children, Interpolate parts, and
+/// SchemaField type-enum member `String` slots), which can encode `Ok`
+/// under a tight `max_decoded_bytes` and be refused by `decode_with`
+/// with the same profile; closing the mirror is a follow-up. A module
+/// past any other ceiling is refused with `Error::Limit` naming the kind
 /// (or `Error::Depth` for depth), mirroring the decoder's refusal for
 /// the same shape. A zero ceiling is an argument error
 /// (`Error::InvalidArgument`), not a limit.

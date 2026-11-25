@@ -510,6 +510,28 @@
   rewrite is exhaustive over `Inode`; duplicating it outside the codec is how a
   projection ends up with a dangling reference. `restrict`-style callers in
   Active RPC switch to it with the next dependency bump.
+- `encode_with_limits` encodes a module under the caller's `Limits`
+  (R2-INF-ENC-02). `encode` enforces the default profile; the new
+  entry point passes the caller's profile through `prepare` -- the
+  input-arena ceilings, the post-promotion depth, and every prepared
+  count and byte total (`check_prepared_limits`) -- and the emitted
+  tables, so an image it returns decodes under `decode_with` with the
+  same `limits` except for three decoded-budget slot classes the
+  encoder's mirror omits: Array children (`NodeId` per child),
+  Interpolate parts (`InterpPart` per part), and SchemaField type-enum
+  member `String` slots (`check_prepared_decoded_budget` charges 0 for
+  those while `decode` charges the slots, so a flood of empty members,
+  `Expr` parts, or `Null` children can encode `Ok` under a tight
+  `max_decoded_bytes` and be refused by `decode_with` with the same
+  profile; closing the mirror is a follow-up). The same mirror backs
+  `encode` under the default profile, so the exception applies there
+  too. A module past any other
+  ceiling is refused at encode with `Error::Limit` naming the kind (or
+  `Error::Depth` for depth) instead of producing an image the decoder
+  refuses. Previously `prepare`
+  enforced only the input node count, the input depth, and the
+  post-promotion depth, so an over-limit module encoded `Ok` and was
+  refused by default `decode()`.
 
 ### Changed
 

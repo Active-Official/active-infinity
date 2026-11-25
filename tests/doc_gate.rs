@@ -3999,6 +3999,16 @@ fn assert_encode_side_refusal_pin(flat: &str) {
 /// and asserts it contains no "arena" (review round 2, F3: a literal
 /// negative pin admitted other placements), and pins the separation clause
 /// immediately after the cap sentence.
+/// Row 1333 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F1, LOW):
+/// the carve-out adjacency fragment used to start at "the `String` slot
+/// ...", so flipping the carve-out sentence to "One slot is now charged:"
+/// kept the gate green while section 11 claimed a charge both
+/// implementations omit (src/decode.rs:330-342 and src/canonical.rs:1615-1621
+/// charge enum-item text, not the `String` slot). The fragment now starts
+/// at "One slot is not yet charged:", so the negation is pinned with the
+/// adjacency; step zero proved the old fragment blind, and the same
+/// mutation fails against the new pin. This extends the assertion the
+/// row-1326 note above calls untouched (it was untouched by 1326).
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4051,9 +4061,9 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     );
     assert!(
         flat.contains(
-            "the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
+            "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse"
         ),
-        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2)"
+        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at 'One slot is not yet charged:' so a negation flip fails the pin (row 1333)"
     );
 }
 

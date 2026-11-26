@@ -1115,7 +1115,7 @@ stored table is read back from the buffer and the derived set is capped at the
 stored count, so a hostile image whose node references outnumber its edge table
 cannot grow the comparison toward the total-reference bound. The provenance
 projection guard uses the same budget. The canonical proof's decode+encode is
-not in this budget: its decode leg is bounded by `max_decoded_bytes` and its
+not in this budget: its decode leg is bounded by `max_decoded_bytes` plus the node arena and its
 encode leg re-encodes the module, which can spend up to ~64 MiB of retained
 parts and ~80 MiB of key work proving a ~1 MiB image (§6.1) -- not a
 second image of about the input size. The total-byte and

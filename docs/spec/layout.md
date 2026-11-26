@@ -1136,9 +1136,13 @@ an image the default decoder refuses (INF-09). Under
 `max_depth` instead, so the ceiling is the caller's: when the module is
 otherwise valid and no earlier veto fires, and no other ceiling is
 exceeded, a module deeper than the caller's ceiling is refused at
-encode with `infinity/depth`, and a module within the caller's ceiling
+encode with `infinity/depth`, and a module whose post-promotion depth is within the caller's ceiling
 but deeper than 4096 still encodes even though the default decoder
-refuses it. Canonicalization
+refuses it. That still-encodes half has one fixed-budget exception: an
+annotated subject deeper than about 32,768 levels trips the pass's fixed
+render-stack valve (below) and is refused with `infinity/limit` (kind
+"annotation key render stack") even though its depth is inside the
+caller's ceiling. Canonicalization
 may add up to one
 node per interpolated locator part (promotion, §6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
@@ -1162,7 +1166,16 @@ The budget is calibrated (see §6 step 3), not derived from `Limits` --
 points are `encode_with_limits` and `encode_into_with_limits`), and
 `prepare()` uses `Limits::default()` -- so raising `Limits` does not
 raise it, and a module refused under this kind is refused even though
-its strings and total bytes are inside `Limits`.
+its strings and total bytes are inside `Limits`. The pass has a second
+fixed budget besides the work budget: the render-stack valve
+(`MAX_RENDER_STACK`, 65,536 entries) in `render_key_exact`
+(src/canonical.rs). A valid render holds about two stack entries per
+level of depth, so an annotated subject deeper than about 32,768 levels
+trips the valve and is refused with `infinity/limit` (kind "annotation
+key render stack", limit 65,536) however high the caller's `max_depth`
+is -- raising `Limits` does not raise it. A 70,000-deep annotated chain
+under `max_depth: 100,000` is refused this way, while the same chain
+unannotated, and a 30,000-deep annotated chain, both encode.
 
 ---
 

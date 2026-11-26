@@ -5932,7 +5932,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// default path and names the caller ceiling; both halves are pinned here,
 /// exactly once each over the section-11 slice (heading "## 11. Limits" to
 /// the next "\n## 12."), so a reword that drops the scoping fails the
-/// gate. The adjacent node-ceiling sentence (:1141-1148) is row 1308's
+/// gate. The adjacent node-ceiling sentence (:1146-1152) is row 1308's
 /// territory and is not pinned here.
 /// The negative pins below assert the old unscoped sentence (and its
 /// case-sensitive stem) are absent, so re-adding the pre-1313 sentence
@@ -5940,6 +5940,27 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// of CAND-R2-INF-ENC-02-R3-DOC5-R1-F3). The stem is capital-E on
 /// purpose: the live scoped sentence reads "On the default path,
 /// encoding enforces ..." (lowercase), so it must not trip the pin.
+///
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F2 (LOW, row 1366): the "still
+/// encodes" half was still false two ways -- (a) a module AT the
+/// caller's ceiling whose promotion grows past it is refused with
+/// `infinity/depth` (Shape B: input depth 8192, `max_depth` 8192,
+/// encoded depth 8193), so the sentence now says "post-promotion
+/// depth"; (b) the annotation-ordering pass's fixed 65,536-entry
+/// render-stack valve (`MAX_RENDER_STACK`, src/canonical.rs)
+/// refuses an annotated subject deeper than about 32,768 levels
+/// with `infinity/limit` (kind "annotation key render stack") no
+/// matter how high the caller's `max_depth` is -- a 70,000-deep
+/// annotated chain under `max_depth: 100,000` is refused this way
+/// (probe-verified live pre-edit, 5 passed in
+/// scratch/doc1366/probe.log; bisection: 32,769 encodes, 32,770
+/// trips). The stale comment at src/canonical.rs:4023 ("depth is
+/// capped at 4096 by validate") is corrected in the same row; the
+/// valve is NOT scaled to `limits.max_depth` (coordinator
+/// decision: documentation route, no production behaviour change).
+/// The new sentences are pinned below, each exactly once over the
+/// section-11 slice, and the behaviour is pinned in
+/// r2_inf_enc_02_tests.rs.
 ///
 /// CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (LOW, row 1365): the caller-ceiling
 /// half was still unconditional -- a module deeper than the caller's
@@ -5972,11 +5993,43 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     );
     assert_eq!(
         flat.matches(
-            "Under `encode_with_limits`, `prepare_with_limits` passes the caller's `max_depth` instead, so the ceiling is the caller's: when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, a module deeper than the caller's ceiling is refused at encode with `infinity/depth`, and a module within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
+            "Under `encode_with_limits`, `prepare_with_limits` passes the caller's `max_depth` instead, so the ceiling is the caller's: when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, a module deeper than the caller's ceiling is refused at encode with `infinity/depth`, and a module whose post-promotion depth is within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
         )
         .count(),
         1,
-        "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once, qualified per CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (row 1365)"
+        "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once, qualified per CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (row 1365) and CAND-R2-INF-ENC-02-R3-DOC5-R1-F2 (row 1366)"
+    );
+    assert_eq!(
+        flat.matches(
+            "That still-encodes half has one fixed-budget exception: an annotated subject deeper than about 32,768 levels trips the pass's fixed render-stack valve (below) and is refused with `infinity/limit` (kind \"annotation key render stack\") even though its depth is inside the caller's ceiling."
+        )
+        .count(),
+        1,
+        "layout spec section 11 must name the render-stack-valve exception to the still-encodes half exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+    );
+    assert_eq!(
+        flat.matches(
+            "The pass has a second fixed budget besides the work budget: the render-stack valve (`MAX_RENDER_STACK`, 65,536 entries) in `render_key_exact` (src/canonical.rs)."
+        )
+        .count(),
+        1,
+        "layout spec section 11 must document the 65,536-entry render-stack valve exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+    );
+    assert_eq!(
+        flat.matches(
+            "A valid render holds about two stack entries per level of depth, so an annotated subject deeper than about 32,768 levels trips the valve and is refused with `infinity/limit` (kind \"annotation key render stack\", limit 65,536) however high the caller's `max_depth` is -- raising `Limits` does not raise it."
+        )
+        .count(),
+        1,
+        "layout spec section 11 must state the render-stack valve refusal and its independence from Limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+    );
+    assert_eq!(
+        flat.matches(
+            "A 70,000-deep annotated chain under `max_depth: 100,000` is refused this way, while the same chain unannotated, and a 30,000-deep annotated chain, both encode."
+        )
+        .count(),
+        1,
+        "layout spec section 11 must name the 70k/30k render-stack instances exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
     );
     assert!(
         !flat.contains("Encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."),

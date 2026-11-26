@@ -4019,9 +4019,16 @@ fn render_key_exact(
     // validates acyclicity before the order is derived), but a cyclic
     // graph would push forever — the valve turns that into an error
     // instead of an unbounded stack. A valid render holds ~2 entries
-    // per level of depth (a sequence driver plus a pending comma), and
-    // depth is capped at 4096 by validate, so this is 8x headroom over
-    // the largest valid stack.
+    // per level of depth (a sequence driver plus a pending comma), so
+    // the valve admits renders up to about 32,768 levels deep and
+    // refuses deeper ones with `infinity/limit` (kind "annotation key
+    // render stack"). The valve is a fixed cap, not derived from
+    // `Limits`: on the default path depth is capped at 4096 by
+    // validate, so this is 8x headroom over the largest valid stack
+    // there -- but under `encode_with_limits` a caller's `max_depth`
+    // above 4096 admits deeper modules, and an annotated subject past
+    // the valve is refused even though its depth is inside the
+    // caller's ceiling (row 1366).
     const MAX_RENDER_STACK: usize = 65_536;
 
     let mut sink = KeySink::new(budget);

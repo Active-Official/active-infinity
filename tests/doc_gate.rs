@@ -5166,10 +5166,17 @@ fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
         .find("\n## 7.")
         .expect("a section 7 bounds section 6");
     let section = &section[..end];
-    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Strip `*` when flattening so the pin survives emphasis reformats
+    // of the pinned word (one star, two stars, or none); a doc gate must
+    // not false-positive on markup (CAND-R2-INF-ENC-02-R3-DOC4-R1-F3).
+    let flat = section
+        .replace('*', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert_eq!(
         flat.matches(
-            "a module whose *canonical* annotation table is past the caller's `max_annotations` ceiling is refused at encode, not encoded"
+            "a module whose canonical annotation table is past the caller's `max_annotations` ceiling is refused at encode, not encoded"
         )
         .count(),
         1,

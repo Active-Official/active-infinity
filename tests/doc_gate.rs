@@ -5096,8 +5096,16 @@ fn mirror_closure_attribution_is_pinned_in_all_four_locations() {
 /// executable pin is the strict canary
 /// `r2_inf_enc02_mirror1307_strict_canary_encode_refuses`
 /// (tests/decode_budget_tests.rs, landed by row 1307), and this test is
-/// the prose pin. Both sentences are pinned flattened (rustdoc `///`
-/// markers stripped first), exactly once each.
+/// the prose pin. Row 1357 (CAND-R2-INF-ENC-02-R3-PIN1-R1-F3) reworded
+/// the sentence: "refused here" was imprecise for the deferred ceilings
+/// (the emitted-table counts, working bytes and total size are refused
+/// in `encode_prepared_into`, not in `prepare_with_limits`), so the
+/// sentence now says where each ceiling is refused; the corrected
+/// wording is pinned here. (d) Row 1357 also lists the emitted-table
+/// counts as ordering exceptions in the `check_prepared_limits`
+/// enumeration paragraph, pinned here as the third assertion. All three
+/// sentences are pinned flattened (rustdoc `///` markers stripped
+/// first), exactly once each.
 #[test]
 fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
     let canonical =
@@ -5117,11 +5125,19 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
     );
     assert_eq!(
         flat.matches(
-            "a strict-profile encoding is refused here instead of producing an image the strict decoder refuses"
+            "a strict-profile encoding is refused at encode (here, for the prepared ceilings and the decoded budget; in `encode_prepared_into`, for the emitted-table, working-bytes and total-size ceilings) instead of producing an image the strict decoder refuses"
         )
         .count(),
         1,
-        "canonical.rs prepare_with_limits doc must state the strict-refusal sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+        "canonical.rs prepare_with_limits doc must state the corrected strict-refusal sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1-R1-F3)"
+    );
+    assert_eq!(
+        flat.matches(
+            "and the emitted-table counts (`\"children\"`, `\"fields\"`, `\"parts\"`, `\"edges\"`, `\"aux\"`), which the encoder likewise checks only in `check_emitted_limits`, after the prepared ceilings"
+        )
+        .count(),
+        1,
+        "canonical.rs check_prepared_limits doc must list the emitted-table counts as ordering exceptions exactly once (CAND-R2-INF-ENC-02-R3-PIN1-R1-F3)"
     );
 }
 

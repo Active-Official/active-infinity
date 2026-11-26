@@ -2330,3 +2330,65 @@ fn r2_inf_enc02_foreign_nine_node_image_total_bytes_before_nodes() {
         ),
     }
 }
+
+#[test]
+fn r2_inf_enc02_table_fields_vs_string_bytes_first_kind_differs() {
+    // CAND-R2-INF-ENC-02-R3-PIN1-R1-F3 (LOW, row 1357): the documented
+    // "same first kind" contract is false for the deferred ceilings.
+    // A Table with 100 fields and 10 KB of field names under
+    // {max_fields: 50, max_string_bytes: 1000} is refused at encode
+    // with kind "string bytes" -- check_prepared_limits runs in
+    // validate_counts section order and reaches the string-bytes total
+    // (src/canonical.rs) before any emitted-table check runs -- while
+    // the same image decoded under the same limits is refused with
+    // kind "fields" -- validate_counts (src/validate.rs) reaches the
+    // fields count before the strings section. Both refuse
+    // (fail-closed); only the reported first kind differs. The
+    // corrected doc (src/canonical.rs prepare_with_limits +
+    // check_prepared_limits rustdocs) lists the emitted-table counts
+    // (children, fields, parts, edges, aux) and working bytes as
+    // ordering exceptions to the same-first-kind claim; this test pins
+    // that exception with the row's exact shape instead of asserting
+    // first-kind equality. First-kind equality itself is the open rows
+    // 1297/1302's territory (the underlying behaviour mismatch); if
+    // parity ever becomes contractual this test must be updated to
+    // assert equality. The 100 field names are distinct 100-byte names
+    // (10,000 string bytes total, over the 1,000 ceiling), so the
+    // strings count (100) stays under every other ceiling touched here.
+    // Decode uses verify_canonical: false (row-1350 precedent) so the
+    // refusal pinned is the validator's, not the canonical proof's.
+    let mut m = InfinityModule::new();
+    let value = m.push(Inode::Null);
+    let mut fields = Vec::new();
+    for i in 0..100 {
+        let name = format!("f{i:03}{}", "x".repeat(96));
+        fields.push((name, value));
+    }
+    let root = m.push(Inode::Table { fields });
+    m.set_root(Some(root));
+    let bytes = encode(&m).expect("shape must encode under the defaults");
+    assert_eq!(span_count(&bytes, Section::Fields), 100);
+    assert_eq!(span_count(&bytes, Section::Strings), 100);
+    assert_eq!(
+        validate(&bytes).expect("image must validate").string_bytes,
+        10_000
+    );
+    let limits = Limits {
+        max_fields: 50,
+        max_string_bytes: 1000,
+        ..Limits::default()
+    };
+    expect_limit(encode_with_limits(&m, limits), "string bytes", 1000);
+    expect_limit(
+        decode_with(
+            &bytes,
+            DecodeOpts {
+                limits,
+                verify_canonical: false,
+                ..DecodeOpts::default()
+            },
+        ),
+        "fields",
+        50,
+    );
+}

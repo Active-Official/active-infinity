@@ -5934,6 +5934,12 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// the next "\n## 12."), so a reword that drops the scoping fails the
 /// gate. The adjacent node-ceiling sentence (:1141-1148) is row 1308's
 /// territory and is not pinned here.
+/// The negative pins below assert the old unscoped sentence (and its
+/// case-sensitive stem) are absent, so re-adding the pre-1313 sentence
+/// next to the new scoped wording fails this gate (row 1367, first fix
+/// of CAND-R2-INF-ENC-02-R3-DOC5-R1-F3). The stem is capital-E on
+/// purpose: the live scoped sentence reads "On the default path,
+/// encoding enforces ..." (lowercase), so it must not trip the pin.
 ///
 /// CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (LOW, row 1365): the caller-ceiling
 /// half was still unconditional -- a module deeper than the caller's
@@ -5971,6 +5977,14 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
         .count(),
         1,
         "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once, qualified per CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (row 1365)"
+    );
+    assert!(
+        !flat.contains("Encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."),
+        "layout spec section 11 must not restate the old unscoped depth-ceiling sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F3)"
+    );
+    assert!(
+        !flat.contains("Encoding enforces the same depth ceiling the decoder does"),
+        "layout spec section 11 must not restate the old unscoped depth-ceiling stem (CAND-R2-INF-ENC-02-R3-DOC5-R1-F3)"
     );
 }
 

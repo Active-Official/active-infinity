@@ -148,8 +148,11 @@
   therefore `validate_structure(..., 0)` — is now
   `Error::InvalidArgument` ("max_depth must be non-zero"), the same
   message `Limits::check` uses, so one value can never mean two things;
-  `prepare()` passes `Limits::default().max_depth` (4096), so encode
-  refuses what decode refuses, with `infinity/depth` naming the ceiling.
+  On the default path, `prepare()` passes `Limits::default().max_depth`
+  (4096), so encode refuses what the default decoder refuses, with
+  `infinity/depth` naming the ceiling. Under `encode_with_limits`,
+  `prepare_with_limits` passes the caller's `max_depth` instead, so the
+  ceiling is the caller's.
   The `from_active_core` lowering path takes the same ceiling (its own
   256-deep bridge cap still trips first), and `project_root` spells its
   4096 as the same named default instead of a literal. A module at
@@ -170,8 +173,10 @@
   secrets folded to the same constant), so the ordering keeps its
   injectivity up to a Blake3 collision — the same assumption the format
   already makes. There is no depth cap on the key any more; depth is
-  bounded upstream by `prepare()` at `Limits::default().max_depth`
-  (4096). The render is iterative (an explicit action stack) instead of
+  bounded upstream, on the default path, by `prepare()` at
+  `Limits::default().max_depth` (4096); under `encode_with_limits`,
+  `prepare_with_limits` bounds it by the caller's `max_depth` instead.
+  The render is iterative (an explicit action stack) instead of
   recursive, so a legal 4096-deep chain renders without touching the call
   stack — this also removes the debug stack-overflow abort on annotated
   chains deeper than ~150 (INF-15's mechanism; INF-15 stays open until

@@ -2493,3 +2493,161 @@ fn r2_inf_enc02_unpromoted_locator_node_ceiling_proof_refuses_nodes() {
         3,
     );
 }
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F4 (LOW, row 1358): the section-11
+/// node-ceiling sentence used to attribute the refusal to
+/// `check_prepared_limits` whenever no other ceiling was exceeded, but
+/// the earlier vetoes run first: `check_annotation_graph`
+/// (src/canonical.rs:753), `canonical_order` (:766),
+/// `reject_fragments_in_labels` (:898) and `reject_secrets_in_labels`
+/// (:964) all run before `check_prepared_limits` (:1306). This builder
+/// is the row's shape: 3 input nodes (Interpolate + SecretRef + Table)
+/// whose promotion appends one `Secret` per literal part, so the emitted
+/// image holds 5 nodes -- exactly at a `max_nodes` of 5 -- while the
+/// Table field name `label` is stored text the fragment veto can see.
+fn promotion_overflow_module(label: &str) -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let interp = m.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hunter-".to_string()),
+            InterpPart::Literal("2".to_string()),
+        ],
+    });
+    let secret_ref = m.push(Inode::SecretRef { locator: interp });
+    let root = m.push(Inode::Table {
+        fields: vec![(label.to_string(), secret_ref)],
+    });
+    m.set_root(Some(root));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_at_ceiling_promotion_overflow_with_stored_fragment_refused_encode() {
+    // The row's shape: at the node ceiling (5 emitted nodes, max_nodes 5)
+    // with promotion overflow, carrying a stored fragment (the Table field
+    // name holds the promoted fragment "hunter-"). The fragment veto
+    // fires before check_prepared_limits, so the refusal is
+    // infinity/encode, not the "nodes" limit.
+    let m = promotion_overflow_module("hunter-label");
+    assert_eq!(
+        m.node_count(),
+        3,
+        "R2-INF-ENC-02: the growth module must hold 3 input nodes"
+    );
+    // Control: the same shape with a clean label encodes at the ceiling
+    // and emits exactly 5 nodes -- the ceiling itself admits it, so the
+    // refusal below is the fragment veto, not the ceiling.
+    let clean = promotion_overflow_module("plain-label");
+    let admitted = encode_with_limits(
+        &clean,
+        Limits {
+            max_nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: 5 nodes fit a max_nodes of 5");
+    assert_eq!(
+        validate(&admitted).expect("image must validate").nodes,
+        5,
+        "R2-INF-ENC-02: promotion must emit 5 nodes from 3 input nodes"
+    );
+    let error = encode_with_limits(
+        &m,
+        Limits {
+            max_nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: the stored fragment must refuse the at-ceiling encode");
+    assert_eq!(error.code(), "infinity/encode", "{error:?}");
+    assert!(
+        matches!(error, Error::Encode(_)),
+        "R2-INF-ENC-02: the fragment refusal must be Error::Encode, got {error:?}"
+    );
+    // Ordering: even one past the ceiling the fragment veto still wins --
+    // it runs before check_prepared_limits, which would report "nodes".
+    let error = encode_with_limits(
+        &m,
+        Limits {
+            max_nodes: 4,
+            ..Limits::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: the stored fragment must refuse even past the ceiling");
+    assert_eq!(error.code(), "infinity/encode", "{error:?}");
+    // The second caller-limits entry point enforces the same veto, and a
+    // failed encode leaves the buffer empty (INF-L06).
+    let mut out = Vec::new();
+    let error = encode_into_with_limits(
+        &m,
+        &mut out,
+        Limits {
+            max_nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: encode_into_with_limits must refuse the stored fragment too");
+    assert_eq!(error.code(), "infinity/encode", "{error:?}");
+    assert!(
+        out.is_empty(),
+        "R2-INF-ENC-02: a failed encode must leave the buffer empty"
+    );
+}
+
+/// The cycle variant of the row-1358 shape: the at-ceiling
+/// promotion-growth module (3 input nodes, 5 emitted) whose annotation
+/// graph is cyclic -- a Constraint on the Interpolate whose expression is
+/// the Table closes the content loop table -> secret_ref -> interp.
+fn promotion_overflow_cycle_module() -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let interp = m.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hunter-".to_string()),
+            InterpPart::Literal("2".to_string()),
+        ],
+    });
+    let secret_ref = m.push(Inode::SecretRef { locator: interp });
+    let table = m.push(Inode::Table {
+        fields: vec![("x".to_string(), secret_ref)],
+    });
+    m.set_root(Some(table));
+    m.annotate(
+        interp,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: table,
+        },
+    );
+    m
+}
+
+#[test]
+fn r2_inf_enc02_at_ceiling_promotion_overflow_cyclic_refused_cycle() {
+    // The row's cycle shape: at the node ceiling (5 emitted nodes,
+    // max_nodes 5) with promotion overflow, carrying a cycle. The
+    // annotation-graph veto runs before check_prepared_limits, so the
+    // refusal is infinity/cycle, not the "nodes" limit.
+    let m = promotion_overflow_cycle_module();
+    assert_eq!(
+        m.node_count(),
+        3,
+        "R2-INF-ENC-02: the growth module must hold 3 input nodes"
+    );
+    let error = encode_with_limits(
+        &m,
+        Limits {
+            max_nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: the cycle must refuse the at-ceiling encode");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    assert!(
+        matches!(error, Error::Cycle { .. }),
+        "R2-INF-ENC-02: the cycle refusal must be Error::Cycle, got {error:?}"
+    );
+    // Control: the same cycle refuses under the defaults too -- the cycle,
+    // not the ceiling, is the refusal.
+    let error =
+        encode(&m).expect_err("R2-INF-ENC-02: the cycle must refuse under the defaults too");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+}

@@ -4800,9 +4800,20 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
 /// "(promotion, §6 step 2)") could each migrate to another section-11
 /// sentence and stay green, so they are replaced by one whole-sentence pin
 /// on the encode-side sentence (the "Canonicalization may add up to one
-/// node ..." sentence, spec :1137-1143, flattened). The validator-clause pin
+/// node ..." sentence, spec :1137-1146, flattened). The validator-clause pin
 /// and the two negatives are unchanged: the clause already pins a whole
 /// sentence, and the negatives pin absences, not fragments.
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F4 (LOW, row 1358): the whole-sentence
+/// pin above still overreached -- "when no other ceiling is exceeded"
+/// covers only ceilings and the depth sweep, but the earlier non-ceiling
+/// vetoes preempt too: check_annotation_graph (src/canonical.rs:753),
+/// canonical_order (:766), reject_fragments_in_labels (:898) and
+/// reject_secrets_in_labels (:964) all run before check_prepared_limits
+/// (:1306). An at-ceiling, promotion-overflow module carrying a stored
+/// fragment is refused infinity/encode; a cyclic one infinity/cycle
+/// (both pinned behaviourally in tests/r2_inf_enc_02_tests.rs). The
+/// sentence now qualifies with "when the module is otherwise valid and
+/// no earlier veto fires".
 #[test]
 fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4816,8 +4827,8 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let section = &section[..end];
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("Canonicalization may add up to one node per interpolated locator part (promotion, §6 step 2); a module at the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit` (kind \"nodes\"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth` instead."),
-        "layout spec section 11 must state the promotion-ordering node-ceiling refusal as one sentence: the encode-side refusal, its `check_prepared_limits` attribution, the \'when no other ceiling is exceeded\' qualification, and the post-promotion depth sweep running first (CAND-R2-INF-ENC-02-R3-DOC2-R1-RES2, row 1353)"
+        flat.contains("Canonicalization may add up to one node per interpolated locator part (promotion, §6 step 2); a module at the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit` (kind \"nodes\"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth` instead."),
+        "layout spec section 11 must state the promotion-ordering node-ceiling refusal as one sentence: the encode-side refusal, its `check_prepared_limits` attribution, the \'when the module is otherwise valid and no earlier veto fires\' qualification (CAND-R2-INF-ENC-02-R3-PIN1-R1-F4, row 1358), and the post-promotion depth sweep running first (CAND-R2-INF-ENC-02-R3-DOC2-R1-RES2, row 1353)"
     );
     assert!(
         flat.contains("This encoder produces no such image; an otherwise-conforming foreign image with that count is refused by the validator with `infinity/limit` (kind \"nodes\")"),
@@ -4830,6 +4841,35 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     assert!(
         !flat.contains("(promotion, §2 step 2)"),
         "layout spec section 11 must not cite promotion as section 2 step 2 (CAND-R2-INF-ENC-02-R3-DOC2)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F4 (LOW, row 1358): section 11 used to
+/// name `encode_with_limits` alone as "the caller-limits entry point",
+/// but `encode_into_with_limits` (src/encode.rs:162) is public and
+/// enforces the caller's limits too -- the third instance of the point,
+/// already filed at rows 1332 (performance.md) and 1340 (the `Limits`
+/// field doc). The pin below requires the corrected plural naming in
+/// section 11 and fails the old singular back.
+#[test]
+fn layout_spec_states_the_caller_limits_entry_points_in_section_11() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 11. Limits")
+        .expect("layout spec has a section 11");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 12.")
+        .expect("a section 12 bounds section 11");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("the caller-limits entry points are `encode_with_limits` and `encode_into_with_limits`"),
+        "layout spec section 11 must name both encode_with_limits and encode_into_with_limits as the caller-limits entry points (CAND-R2-INF-ENC-02-R3-PIN1-R1-F4, row 1358)"
+    );
+    assert!(
+        !flat.contains("the caller-limits entry point is `encode_with_limits`"),
+        "layout spec section 11 must not name encode_with_limits alone as the caller-limits entry point (CAND-R2-INF-ENC-02-R3-PIN1-R1-F4, row 1358)"
     );
 }
 

@@ -4965,7 +4965,7 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
 /// in docs/spec/layout.md section 6 (:776-780 step 5 and :836-840 prose) named
 /// only `encode_with_limits`; the canonical-proof re-encode also uses the
 /// caller's limits (`encode_into_with_opts_limits` with `validated.limits`,
-/// src/validate.rs:178-194). The proof-naming sentence is pinned here, exactly
+/// src/validate.rs:180-193). The proof-naming sentence is pinned here, exactly
 /// twice over the section-6 slice, so it cannot silently regress; the row-1309
 /// node-ceiling parenthetical pin is untouched (its expected string unchanged).
 /// Row 1359 (CAND-R2-INF-ENC-02-R3-DOC3-R1-F1, LOW) qualified the sentence's
@@ -4974,6 +4974,11 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
 /// that grows (promotion) or exhausts a fixed cap (fragment-scan budget)
 /// still refuses with that ceiling. The qualified sentence is pinned here;
 /// the unconditional absolute is rejected by the companion test below.
+/// Row 1361 (CAND-R2-INF-ENC-02-R3-DOC3-R1-F3, LOW) tightened the cited
+/// range to the call itself (validate.rs:180-193; 178 is a comment, 194
+/// opens the `.map_err`); the exact range text is pinned by this test, and
+/// the companion test below reads src/validate.rs and asserts the call
+/// site, so a move or argument change goes red instead of rotting.
 #[test]
 fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4988,11 +4993,115 @@ fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(
-            "The canonical proof's re-encode uses the caller's limits too: it calls `encode_into_with_opts_limits` with `validated.limits` (src/validate.rs:178-194), so a canonical image admitted under raised ceilings is not refused by its own proof; a non-canonical re-encode that grows or exhausts a fixed cap still refuses with that ceiling."
+            "The canonical proof's re-encode uses the caller's limits too: it calls `encode_into_with_opts_limits` with `validated.limits` (src/validate.rs:180-193), so a canonical image admitted under raised ceilings is not refused by its own proof; a non-canonical re-encode that grows or exhausts a fixed cap still refuses with that ceiling."
         )
         .count(),
         2,
         "layout spec section 6 must name the proof's caller-limits re-encode exactly twice, once per occurrence (CAND-R2-INF-ENC-02-R3-DOC3)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-DOC3-R1-F3 (LOW, row 1361): the pin above checks
+/// the citation only as prose inside layout.md -- it never reads
+/// src/validate.rs, so a rustfmt/refactor move or an argument change would
+/// leave the markdown green while the citation rotted (and the cited range
+/// was already loose: 178 is a comment, 194 opens the `.map_err`; the call
+/// is validate.rs:180-193). This test reads src/validate.rs and asserts the
+/// call site: the range the spec itself cites must contain the call token
+/// `encode_into_with_opts_limits` with the `validated.limits` argument, and
+/// must not contain the old `Limits::default()` proof (review round 1, F1).
+/// The cited range is parsed out of layout.md, not duplicated here, so the
+/// test follows the doc's own claim: if the call moves, or the citation is
+/// edited wrong, this goes red. (The exact range text is pinned by the test
+/// above; this test pins the code the range names.)
+#[test]
+fn layout_spec_proof_reencode_citation_matches_validate_call_site() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 6. Canonical form")
+        .expect("layout spec has a section 6");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 7.")
+        .expect("a section 7 bounds section 6");
+    let section = &section[..end];
+    // Both citations of the call site (step 5 and section 6.1) must name
+    // the same range; parse it out of the first occurrence.
+    let anchor = "(src/validate.rs:";
+    let mut ranges = Vec::new();
+    let mut hay = section;
+    while let Some(at) = hay.find(anchor) {
+        let rest = &hay[at + anchor.len()..];
+        let close = rest.find(')').expect("citation closes");
+        let (lo, hi) = rest[..close]
+            .split_once('-')
+            .expect("citation range is lo-hi");
+        ranges.push((
+            lo.parse::<usize>().expect("citation lo is a line number"),
+            hi.parse::<usize>().expect("citation hi is a line number"),
+        ));
+        hay = &rest[close + 1..];
+    }
+    assert_eq!(
+        ranges.len(),
+        2,
+        "layout spec section 6 must cite the proof re-encode call site exactly twice (step 5 and 6.1)"
+    );
+    assert_eq!(
+        ranges[0], ranges[1],
+        "both citations of the proof re-encode call site must name the same validate.rs range"
+    );
+    let (lo, hi) = ranges[0];
+    assert!(
+        lo >= 1,
+        "cited validate.rs range starts at line {lo}, but line numbers are 1-based"
+    );
+    assert!(
+        lo <= hi,
+        "cited validate.rs range {lo}-{hi} must not be inverted"
+    );
+    let validate =
+        fs::read_to_string(repo_path("src/validate.rs")).expect("src/validate.rs exists");
+    // The call token occurs exactly once in the whole file, so the region
+    // check is unambiguous: this is the one proof re-encode.
+    assert_eq!(
+        validate.matches("encode_into_with_opts_limits").count(),
+        1,
+        "src/validate.rs must call encode_into_with_opts_limits exactly once (the canonical-proof re-encode)"
+    );
+    let vlines: Vec<&str> = validate.lines().collect();
+    assert!(
+        hi <= vlines.len(),
+        "cited validate.rs range {lo}-{hi} must lie inside src/validate.rs ({} lines)",
+        vlines.len()
+    );
+    let region = vlines[lo - 1..hi].join("\n");
+    // The pin itself, as a predicate so the in-tree negative controls below
+    // exercise the same check the live region must pass.
+    let pins_call = |region: &str| {
+        region.contains("encode_into_with_opts_limits") && region.contains("validated.limits")
+    };
+    assert!(
+        pins_call(&region),
+        "cited validate.rs range {lo}-{hi} must contain the proof re-encode call (encode_into_with_opts_limits with validated.limits)"
+    );
+    assert!(
+        !region.contains("Limits::default()"),
+        "cited validate.rs range {lo}-{hi} must not re-encode the proof under Limits::default() (review round 1, F1: the proof runs under the caller's limits)"
+    );
+    // In-tree negative controls over MUTATED region strings: the predicate
+    // must FAIL when the limits argument is the default, or the call is
+    // renamed away. (The live negative controls in the row-1361 record
+    // prove the same against the real file.)
+    let defaulted = region.replacen("validated.limits", "Limits::default()", 1);
+    assert!(
+        !pins_call(&defaulted),
+        "a proof re-encode under Limits::default() must fail the pin"
+    );
+    let renamed = region.replacen("encode_into_with_opts_limits", "encode_into_with_opts", 1);
+    assert!(
+        !pins_call(&renamed),
+        "a renamed/absent re-encode call must fail the pin"
     );
 }
 

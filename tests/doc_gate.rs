@@ -5914,7 +5914,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC5 (LOW, row 1313): the depth-ceiling sentence
-/// in docs/spec/layout.md section 11 (:1123-1127) stated the default-path
+/// in docs/spec/layout.md section 11 (:1130-1134) stated the default-path
 /// behaviour as live fact -- "Encoding enforces the same depth ceiling the
 /// decoder does: `prepare()` passes `Limits::default().max_depth` (4096),
 /// so a module deeper than that is refused at encode" -- but under
@@ -5925,8 +5925,18 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// default path and names the caller ceiling; both halves are pinned here,
 /// exactly once each over the section-11 slice (heading "## 11. Limits" to
 /// the next "\n## 12."), so a reword that drops the scoping fails the
-/// gate. The adjacent node-ceiling sentence (:1134-1139) is row 1308's
+/// gate. The adjacent node-ceiling sentence (:1141-1148) is row 1308's
 /// territory and is not pinned here.
+///
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (LOW, row 1365): the caller-ceiling
+/// half was still unconditional -- a module deeper than the caller's
+/// ceiling is refused with `infinity/depth` only when depth is the first
+/// violated check (`validate_structure` checks `max_nodes` before
+/// `check_depth`, src/ir.rs; reachability and cycles run first). The
+/// sentence now carries the row-1308 qualifier ("when the module is
+/// otherwise valid and no earlier veto fires, and no other ceiling is
+/// exceeded"), and the mixed node+depth / deep-cyclic behaviour is
+/// pinned behaviourally in r2_inf_enc_02_tests.rs.
 #[test]
 fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -5949,11 +5959,11 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     );
     assert_eq!(
         flat.matches(
-            "Under `encode_with_limits`, `prepare_with_limits` passes the caller's `max_depth` instead, so the ceiling is the caller's: a module deeper than the caller's ceiling is refused at encode with `infinity/depth`, and a module within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
+            "Under `encode_with_limits`, `prepare_with_limits` passes the caller's `max_depth` instead, so the ceiling is the caller's: when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, a module deeper than the caller's ceiling is refused at encode with `infinity/depth`, and a module within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
         )
         .count(),
         1,
-        "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5)"
+        "layout spec section 11 must name the caller's max_depth ceiling under encode_with_limits exactly once, qualified per CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (row 1365)"
     );
 }
 

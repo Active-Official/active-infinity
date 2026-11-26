@@ -1133,10 +1133,12 @@ passes `Limits::default().max_depth` (4096), so a module deeper than
 that is refused at encode with `infinity/depth` instead of producing
 an image the default decoder refuses (INF-09). Under
 `encode_with_limits`, `prepare_with_limits` passes the caller's
-`max_depth` instead, so the ceiling is the caller's: a module deeper
-than the caller's ceiling is refused at encode with `infinity/depth`,
-and a module within the caller's ceiling but deeper than 4096 still
-encodes even though the default decoder refuses it. Canonicalization
+`max_depth` instead, so the ceiling is the caller's: when the module is
+otherwise valid and no earlier veto fires, and no other ceiling is
+exceeded, a module deeper than the caller's ceiling is refused at
+encode with `infinity/depth`, and a module within the caller's ceiling
+but deeper than 4096 still encodes even though the default decoder
+refuses it. Canonicalization
 may add up to one
 node per interpolated locator part (promotion, §6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`

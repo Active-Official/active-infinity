@@ -5015,6 +5015,130 @@ fn layout_spec_states_the_node_ceiling_check_prepared_limits_clause() {
     );
 }
 
+/// The four row-1307 attribution sentences, flattened (whitespace-joined,
+/// so the pins are on the words, not the line breaks). Hoisted to consts so
+/// the gate and the row-1355 meta-tests below share one wording.
+const MIRROR_CLOSURE_DOC_B_SENTENCE: &str = "The mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307), which added the Array, Interpolate, and SchemaField type-enum slot arms";
+const MIRROR_CLOSURE_BUDGET_SENTENCE: &str = "(CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)";
+const MIRROR_CLOSURE_ENCODE_SENTENCE: &str = "the mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, which added the Array, Interpolate, and SchemaField type-enum slot arms";
+const MIRROR_CLOSURE_CHANGELOG_SENTENCE: &str = "the decoded-budget mirror is closed (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307), so `check_prepared_decoded_budget` charges the Array-children `NodeId`, Interpolate-part `InterpPart`, and SchemaField type-enum member `String` slots exactly as `decode` does";
+
+/// The three `.rs` item anchors the row-1355 slicer pins on (round 2):
+/// hoisted to consts so the gate and the source-level meta-tests below
+/// share one anchor per item -- a typo in one place cannot silently test
+/// a different item.
+const MIRROR_CLOSURE_DOC_B_ANCHOR: &str =
+    "fn check_prepared_limits(prepared: &Prepared, limits: Limits)";
+const MIRROR_CLOSURE_BUDGET_ANCHOR: &str =
+    "fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits)";
+const MIRROR_CLOSURE_ENCODE_ANCHOR: &str =
+    "pub fn encode_with_limits(module: &InfinityModule, limits: Limits)";
+
+/// Slice the rustdoc block documenting the item at `anchor` out of `src`:
+/// the item declaration, walked back over its contiguous `///` doc lines.
+/// Generalises `max_decoded_bytes_field_doc` (row 1339: anchoring on the
+/// item declaration, not a whole-file `.find` of the doc's opening phrase,
+/// so a duplicate phrase above the item cannot widen the slice). A sentence
+/// moved to a `//` comment, another function's rustdoc, or the sibling doc
+/// block is outside the slice, so it cannot keep the pin green (row 1355).
+fn doc_block_before<'a>(src: &'a str, anchor: &str) -> &'a str {
+    let item_at = src.find(anchor).expect("doc-block anchor exists");
+    let item_line_start = src[..item_at].rfind('\n').map_or(0, |i| i + 1);
+    let mut doc_start = item_line_start;
+    while doc_start > 0 {
+        let prev_line_start = src[..doc_start - 1].rfind('\n').map_or(0, |i| i + 1);
+        if src[prev_line_start..doc_start]
+            .trim_start()
+            .starts_with("///")
+        {
+            doc_start = prev_line_start;
+        } else {
+            break;
+        }
+    }
+    &src[doc_start..item_line_start]
+}
+
+/// Flatten a rustdoc slice the way the pins read it: `///` markers stripped,
+/// whitespace-joined, so the pin is on the words, not the line breaks.
+fn flatten_doc(doc: &str) -> String {
+    doc.replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Build the four location flats the gate pins (row 1355, round 3) from
+/// caller-supplied source text: the three `.rs` doc-block slices plus the
+/// whole-file CHANGELOG.md flatten (the changelog sentence has no rustdoc
+/// block to slice). The live gate and the mutation tests below share this
+/// one builder, so a widening of any single call site -- e.g. replacing
+/// the encode slice with a whole-file flatten -- is visible to the
+/// mutation tests: the mutated source goes through the same code the gate
+/// runs, and the pin must fail.
+fn mirror_closure_attribution_flats_from(
+    canonical: &str,
+    encode: &str,
+    changelog: &str,
+) -> (String, String, String, String) {
+    let doc_b_flat = flatten_doc(doc_block_before(canonical, MIRROR_CLOSURE_DOC_B_ANCHOR));
+    let budget_flat = flatten_doc(doc_block_before(canonical, MIRROR_CLOSURE_BUDGET_ANCHOR));
+    let encode_flat = flatten_doc(doc_block_before(encode, MIRROR_CLOSURE_ENCODE_ANCHOR));
+    let changelog_flat = changelog.split_whitespace().collect::<Vec<_>>().join(" ");
+    (doc_b_flat, budget_flat, encode_flat, changelog_flat)
+}
+
+/// Read the four live location flats the gate pins (row 1355): the live
+/// gate is the thin file-reading wrapper over
+/// `mirror_closure_attribution_flats_from` above.
+fn mirror_closure_attribution_flats() -> (String, String, String, String) {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    mirror_closure_attribution_flats_from(&canonical, &encode, &changelog)
+}
+
+/// Pin the four row-1307 attribution sentences, one per location (row 1355):
+/// each `.rs` sentence is counted inside its own doc-block slice, so a
+/// sentence swapped into the sibling doc block, moved into another
+/// function's rustdoc, or parked in a `//` comment fails its own pin (the
+/// old whole-file flatten counted one occurrence anywhere in the file and
+/// stayed green under all three moves). Hoisted to a helper so the
+/// row-1355 meta-tests below can replay the moves against the same pin
+/// the gate uses.
+fn assert_mirror_closure_attribution_pins(
+    doc_b_flat: &str,
+    budget_flat: &str,
+    encode_flat: &str,
+    changelog_flat: &str,
+) {
+    assert_eq!(
+        doc_b_flat.matches(MIRROR_CLOSURE_DOC_B_SENTENCE).count(),
+        1,
+        "canonical.rs Doc B must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        budget_flat
+            .matches(MIRROR_CLOSURE_BUDGET_SENTENCE)
+            .count(),
+        1,
+        "canonical.rs check_prepared_decoded_budget doc must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        encode_flat.matches(MIRROR_CLOSURE_ENCODE_SENTENCE).count(),
+        1,
+        "src/encode.rs must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        changelog_flat
+            .matches(MIRROR_CLOSURE_CHANGELOG_SENTENCE)
+            .count(),
+        1,
+        "CHANGELOG.md must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (b)): the four
 /// locations that state the decoded-budget mirror is closed must keep
 /// the row-1307 attribution -- the mirror was closed by
@@ -5025,58 +5149,506 @@ fn layout_spec_states_the_node_ceiling_check_prepared_limits_clause() {
 /// three-class exception language, but not the attribution itself: a
 /// reword could drop "row 1307" from a location and the mirror would
 /// still read closed while its provenance was gone. Each location's
-/// exact flattened wording is pinned once (rustdoc `///` markers
-/// stripped first), so a dropped or reworded attribution fails the gate.
+/// exact flattened wording is pinned once inside its own doc-block
+/// slice (`doc_block_before`, row 1355): the old whole-file flatten
+/// counted one occurrence anywhere in the file, so the two
+/// `canonical.rs` sentences could be swapped between the two doc
+/// blocks, and any sentence could move into a `//` comment or another
+/// function's rustdoc, with all assertions staying green. A dropped,
+/// reworded, swapped, or relocated attribution fails the gate.
 #[test]
 fn mirror_closure_attribution_is_pinned_in_all_four_locations() {
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) = mirror_closure_attribution_flats();
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &budget_flat,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355): meta-test for the
+/// Doc B slice. The reviewer proved the old whole-file gate by mutation:
+/// the Doc B sentence moved to a `//` comment kept the whole-file count
+/// at 1, so the gate stayed green. This test replays that move in memory:
+/// the sentence is removed from the Doc B slice -- as if parked in a `//`
+/// comment elsewhere in the file, which is outside the slice, so the words
+/// surviving elsewhere cannot keep the pin green -- and the gate's pin
+/// must fail.
+#[test]
+#[should_panic(expected = "canonical.rs Doc B must attribute the closed mirror")]
+fn mirror_attribution_pin_rejects_doc_b_sentence_moved_to_line_comment() {
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) = mirror_closure_attribution_flats();
+    let mutated_flat = doc_b_flat.replacen(MIRROR_CLOSURE_DOC_B_SENTENCE, "", 1);
+    assert_ne!(
+        mutated_flat, doc_b_flat,
+        "the mutation must remove the Doc B sentence from the Doc B slice"
+    );
+    // The words survive elsewhere in the file: the detached sentence parked
+    // in a `//` comment keeps the whole-file wording intact.
+    let parked_elsewhere = format!("{mutated_flat} // {MIRROR_CLOSURE_DOC_B_SENTENCE}");
+    assert!(
+        parked_elsewhere.contains(MIRROR_CLOSURE_DOC_B_SENTENCE),
+        "the detached Doc B sentence survives elsewhere in the file as a // comment"
+    );
+    // The gate's pin must fail: the sentence is gone from the Doc B slice.
+    assert_mirror_closure_attribution_pins(
+        &mutated_flat,
+        &budget_flat,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355): meta-test for the
+/// `check_prepared_decoded_budget` doc slice. Same shape as the Doc B
+/// meta-test above: the budget sentence moved to a `//` comment kept the
+/// old whole-file count at 1; replayed in memory against the slice, the
+/// gate's pin must fail.
+#[test]
+#[should_panic(
+    expected = "canonical.rs check_prepared_decoded_budget doc must attribute the closed mirror"
+)]
+fn mirror_attribution_pin_rejects_budget_sentence_moved_to_line_comment() {
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) = mirror_closure_attribution_flats();
+    let mutated_flat = budget_flat.replacen(MIRROR_CLOSURE_BUDGET_SENTENCE, "", 1);
+    assert_ne!(
+        mutated_flat, budget_flat,
+        "the mutation must remove the budget sentence from the budget slice"
+    );
+    // The words survive elsewhere in the file: the detached sentence parked
+    // in a `//` comment keeps the whole-file wording intact.
+    let parked_elsewhere = format!("{mutated_flat} // {MIRROR_CLOSURE_BUDGET_SENTENCE}");
+    assert!(
+        parked_elsewhere.contains(MIRROR_CLOSURE_BUDGET_SENTENCE),
+        "the detached budget sentence survives elsewhere in the file as a // comment"
+    );
+    // The gate's pin must fail: the sentence is gone from the budget slice.
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &mutated_flat,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355): meta-test for the
+/// `encode_with_limits` doc slice. Same shape as the Doc B meta-test
+/// above: the encode sentence moved to a `//` comment kept the old
+/// whole-file count at 1; replayed in memory against the slice, the
+/// gate's pin must fail.
+#[test]
+#[should_panic(expected = "src/encode.rs must attribute the closed mirror")]
+fn mirror_attribution_pin_rejects_encode_sentence_moved_to_line_comment() {
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) = mirror_closure_attribution_flats();
+    let mutated_flat = encode_flat.replacen(MIRROR_CLOSURE_ENCODE_SENTENCE, "", 1);
+    assert_ne!(
+        mutated_flat, encode_flat,
+        "the mutation must remove the encode sentence from the encode slice"
+    );
+    // The words survive elsewhere in the file: the detached sentence parked
+    // in a `//` comment keeps the whole-file wording intact.
+    let parked_elsewhere = format!("{mutated_flat} // {MIRROR_CLOSURE_ENCODE_SENTENCE}");
+    assert!(
+        parked_elsewhere.contains(MIRROR_CLOSURE_ENCODE_SENTENCE),
+        "the detached encode sentence survives elsewhere in the file as a // comment"
+    );
+    // The gate's pin must fail: the sentence is gone from the encode slice.
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &budget_flat,
+        &mutated_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355): meta-test for the
+/// two `canonical.rs` slices. The reviewer proved the old whole-file gate
+/// by mutation: the Doc B sentence and the `check_prepared_decoded_budget`
+/// sentence swapped between the two doc blocks kept both whole-file
+/// counts at 1, so the gate stayed green. This test replays that swap in
+/// memory: each slice holds the other's sentence, so each slice lacks its
+/// own -- the words survive in the file, but neither pin sees its sentence
+/// in its own slice, and the gate's pin must fail.
+#[test]
+#[should_panic(expected = "canonical.rs Doc B must attribute the closed mirror")]
+fn mirror_attribution_pin_rejects_swapped_canonical_sentences() {
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) = mirror_closure_attribution_flats();
+    let swapped_b = doc_b_flat.replacen(
+        MIRROR_CLOSURE_DOC_B_SENTENCE,
+        MIRROR_CLOSURE_BUDGET_SENTENCE,
+        1,
+    );
+    let swapped_budget = budget_flat.replacen(
+        MIRROR_CLOSURE_BUDGET_SENTENCE,
+        MIRROR_CLOSURE_DOC_B_SENTENCE,
+        1,
+    );
+    assert!(
+        !swapped_b.contains(MIRROR_CLOSURE_DOC_B_SENTENCE),
+        "the swapped Doc B slice must lack its own sentence"
+    );
+    assert!(
+        !swapped_budget.contains(MIRROR_CLOSURE_BUDGET_SENTENCE),
+        "the swapped budget slice must lack its own sentence"
+    );
+    // The words survive in the file: the swap keeps both whole-file counts
+    // at 1, which is exactly why the old gate stayed green.
+    let whole = format!("{swapped_b} {swapped_budget}");
+    assert_eq!(
+        whole.matches(MIRROR_CLOSURE_DOC_B_SENTENCE).count(),
+        1,
+        "the swapped Doc B sentence survives elsewhere in the file"
+    );
+    assert_eq!(
+        whole.matches(MIRROR_CLOSURE_BUDGET_SENTENCE).count(),
+        1,
+        "the swapped budget sentence survives elsewhere in the file"
+    );
+    // The gate's pin must fail on the Doc B assert first.
+    assert_mirror_closure_attribution_pins(
+        &swapped_b,
+        &swapped_budget,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// Remove the raw (line-wrapped) span of a flattened sentence from `src`
+/// (round 2, review round 1 finding 1 MEDIUM): the sentence as it appears in
+/// the source is wrapped across `///` lines, so the flattened const cannot
+/// match it -- a `replacen` on the flattened wording is a no-op (the
+/// reviewer's own probe found this). Locate the span inside the item's own
+/// doc block -- from `start_marker` to the end of `end_marker` -- and remove
+/// exactly that span from the source with `replacen(RAW_SPAN, "", 1)`. The
+/// markers are asserted unique in the block and the span unique in the file,
+/// so the removal cannot take a different copy.
+fn remove_sentence_span_from_source(
+    src: &str,
+    anchor: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> String {
+    let block = doc_block_before(src, anchor);
+    assert_eq!(
+        block.matches(start_marker).count(),
+        1,
+        "the sentence start marker is unique in the item doc block"
+    );
+    assert_eq!(
+        block.matches(end_marker).count(),
+        1,
+        "the sentence end marker is unique in the item doc block"
+    );
+    let start = block
+        .find(start_marker)
+        .expect("sentence start marker exists in the item doc block");
+    let end = start
+        + block[start..]
+            .find(end_marker)
+            .expect("sentence end marker exists in the item doc block")
+        + end_marker.len();
+    let raw_span = &block[start..end];
+    assert_eq!(
+        src.matches(raw_span).count(),
+        1,
+        "the raw sentence span is unique in the source file"
+    );
+    let mutated = src.replacen(raw_span, "", 1);
+    assert_ne!(
+        mutated, src,
+        "the mutation must remove the sentence from the source"
+    );
+    mutated
+}
+
+/// Flatten a whole source file the way the old gate read it (round 3):
+/// `///` markers stripped, whitespace-joined. Used only by the
+/// whole-file-widening rejection tests below, to prove the moved sentence
+/// survives whole-file (count 1) -- so a slicer that returned the whole
+/// file would keep the pin green, and only the real doc-block slice fails
+/// it.
+fn flatten_whole_file(src: &str) -> String {
+    src.replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Move the sentence span out of its own doc block into a trailing `//`
+/// comment (round 3): remove the raw span from the source with
+/// `remove_sentence_span_from_source`, then append the flattened sentence
+/// as a `//` line at the end of the file. The words survive whole-file --
+/// a whole-file flatten still counts 1 -- but the item's own doc-block
+/// slice no longer contains them, so a slicer that returns the item's
+/// doc block must fail the pin, while a whole-file widening keeps it green.
+fn move_sentence_span_to_line_comment(
+    src: &str,
+    anchor: &str,
+    start_marker: &str,
+    end_marker: &str,
+    sentence: &str,
+) -> String {
+    let mut mutated = remove_sentence_span_from_source(src, anchor, start_marker, end_marker);
+    mutated.push_str(&format!("\n// {sentence}\n"));
+    mutated
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 2): source-level
+/// mutation test for the Doc B slice (review round 1, finding 1 MEDIUM).
+/// The round-1 meta-tests mutated only the flat `String`s returned by
+/// `mirror_closure_attribution_flats()`; none fed mutated source text to
+/// `doc_block_before`, so the slicer itself was untested. This test removes
+/// the sentence from the live source text and re-slices with
+/// `doc_block_before` on the MUTATED source: the pin must see count 0.
+/// NOTE: removal alone does not discriminate the slicer from a whole-file
+/// flatten (both see 0 once the words are gone); the discriminating backstop
+/// is `mirror_attribution_pin_rejects_whole_file_slicer` below, where the
+/// sentence survives as a `//` comment.
+#[test]
+fn mirror_attribution_slicer_sees_doc_b_sentence_removed_from_source() {
     let canonical =
         fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
-    let flat = canonical
-        .replace("///", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    assert_eq!(
-        flat.matches(
-            "The mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01 (row 1307), which added the Array, Interpolate, and SchemaField type-enum slot arms"
-        )
-        .count(),
-        1,
-        "canonical.rs Doc B must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    let mutated = remove_sentence_span_from_source(
+        &canonical,
+        MIRROR_CLOSURE_DOC_B_ANCHOR,
+        "The mirror was",
+        "slot arms",
     );
+    let mutated_flat = flatten_doc(doc_block_before(&mutated, MIRROR_CLOSURE_DOC_B_ANCHOR));
     assert_eq!(
-        flat.matches(
-            "(CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)"
-        )
-        .count(),
-        1,
-        "canonical.rs check_prepared_decoded_budget doc must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+        mutated_flat.matches(MIRROR_CLOSURE_DOC_B_SENTENCE).count(),
+        0,
+        "the Doc B slice of the mutated source must not contain the removed sentence"
     );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 2): source-level
+/// mutation test for the `check_prepared_decoded_budget` slice. Same shape
+/// as the Doc B test above: remove the sentence from the live source text,
+/// re-slice with `doc_block_before` on the MUTATED source, assert count 0.
+#[test]
+fn mirror_attribution_slicer_sees_budget_sentence_removed_from_source() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let mutated = remove_sentence_span_from_source(
+        &canonical,
+        MIRROR_CLOSURE_BUDGET_ANCHOR,
+        "(CAND-R2-INF-ENC-02-R3-MIRROR-01,",
+        "slot arms",
+    );
+    let mutated_flat = flatten_doc(doc_block_before(&mutated, MIRROR_CLOSURE_BUDGET_ANCHOR));
+    assert_eq!(
+        mutated_flat.matches(MIRROR_CLOSURE_BUDGET_SENTENCE).count(),
+        0,
+        "the budget slice of the mutated source must not contain the removed sentence"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 2): source-level
+/// mutation test for the `encode_with_limits` slice. Same shape as the Doc B
+/// test above: remove the sentence from the live source text, re-slice with
+/// `doc_block_before` on the MUTATED source, assert count 0.
+#[test]
+fn mirror_attribution_slicer_sees_encode_sentence_removed_from_source() {
     let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
-    let eflat = encode
-        .replace("///", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mutated = remove_sentence_span_from_source(
+        &encode,
+        MIRROR_CLOSURE_ENCODE_ANCHOR,
+        "the mirror was closed by",
+        "slot arms",
+    );
+    let mutated_flat = flatten_doc(doc_block_before(&mutated, MIRROR_CLOSURE_ENCODE_ANCHOR));
     assert_eq!(
-        eflat
-            .matches(
-                "the mirror was closed by CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, which added the Array, Interpolate, and SchemaField type-enum slot arms"
-            )
+        mutated_flat.matches(MIRROR_CLOSURE_ENCODE_SENTENCE).count(),
+        0,
+        "the encode slice of the mutated source must not contain the removed sentence"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 2): plant test
+/// (review round 1, finding 1 MEDIUM). The Doc B sentence is removed from
+/// its own doc block and planted as a `///` line in the
+/// `check_prepared_decoded_budget` doc block, in mutated source text.
+/// Re-slicing the true item must give count 0 -- the planted copy must not
+/// satisfy the pin -- while the budget slice is asserted to contain the
+/// planted copy, proving the plant took.
+#[test]
+fn mirror_attribution_slicer_rejects_doc_b_sentence_planted_in_budget_doc() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let mut mutated = remove_sentence_span_from_source(
+        &canonical,
+        MIRROR_CLOSURE_DOC_B_ANCHOR,
+        "The mirror was",
+        "slot arms",
+    );
+    let budget_at = mutated
+        .find(MIRROR_CLOSURE_BUDGET_ANCHOR)
+        .expect("budget anchor exists in mutated source");
+    let budget_line_start = mutated[..budget_at].rfind('\n').map_or(0, |i| i + 1);
+    mutated.insert_str(
+        budget_line_start,
+        &format!("/// {MIRROR_CLOSURE_DOC_B_SENTENCE}\n"),
+    );
+    let doc_b_flat = flatten_doc(doc_block_before(&mutated, MIRROR_CLOSURE_DOC_B_ANCHOR));
+    assert_eq!(
+        doc_b_flat.matches(MIRROR_CLOSURE_DOC_B_SENTENCE).count(),
+        0,
+        "the planted Doc B sentence in another item's rustdoc must not satisfy the Doc B pin"
+    );
+    let budget_flat = flatten_doc(doc_block_before(&mutated, MIRROR_CLOSURE_BUDGET_ANCHOR));
+    assert_eq!(
+        budget_flat.matches(MIRROR_CLOSURE_DOC_B_SENTENCE).count(),
+        1,
+        "the planted Doc B sentence must be present in the budget slice (the plant took)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 2):
+/// whole-file-slicer rejection test (review round 1, finding 1 MEDIUM). The
+/// Doc B sentence is moved to a `//` comment in mutated source text. The
+/// whole-file flatten still counts it (asserted: 1), so a slicer that
+/// returned the whole file would keep the pin green; the real slicer
+/// excludes it, so the gate's pin must fail. This test FAILS if
+/// `doc_block_before` is replaced by a whole-file flatten (the pin would see
+/// count 1 and not panic, failing the `#[should_panic]`).
+/// NOTE on the specified form: feeding the whole-file flat itself to the pin
+/// cannot fail it -- the parked sentence keeps the whole-file count at 1, so
+/// the pin passes -- which is exactly the hole. The backstop is therefore
+/// the discriminating form below: assert whole-file survival AND assert the
+/// pin panics on the real slice.
+/// (Round 3: the mutated source now goes through the shared
+/// `mirror_closure_attribution_flats_from` builder the live gate uses,
+/// instead of manually reconstructing the flats -- so a widening of the
+/// live Doc B call site is visible to this test, exactly as the round-2
+/// review required for encode.)
+#[test]
+#[should_panic(expected = "canonical.rs Doc B must attribute the closed mirror")]
+fn mirror_attribution_pin_rejects_whole_file_slicer() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let mutated = move_sentence_span_to_line_comment(
+        &canonical,
+        MIRROR_CLOSURE_DOC_B_ANCHOR,
+        "The mirror was",
+        "slot arms",
+        MIRROR_CLOSURE_DOC_B_SENTENCE,
+    );
+    // The moved sentence survives whole-file: a whole-file flatten still
+    // counts 1, so a whole-file slicer would keep the pin green.
+    assert_eq!(
+        flatten_whole_file(&mutated)
+            .matches(MIRROR_CLOSURE_DOC_B_SENTENCE)
             .count(),
         1,
-        "src/encode.rs must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+        "the moved Doc B sentence survives in a whole-file flatten"
+    );
+    // The mutated source goes through the SAME shared builder the live
+    // gate uses: the real slicer excludes the `//` comment, so the gate's
+    // pin must fail on the Doc B assert first.
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) =
+        mirror_closure_attribution_flats_from(&mutated, &encode, &changelog);
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &budget_flat,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 3): encode
+/// whole-file-widening rejection test -- the review round 2 MEDIUM. The
+/// round-2 tests called `doc_block_before` directly and never exercised
+/// `mirror_closure_attribution_flats`, so replacing only the live encode
+/// call site with a whole-file flatten (`let encode_flat =
+/// flatten_doc(&encode);`) left all 11 mirror tests green: the live encode
+/// call site was untested. This test is the reviewer's specified missing
+/// test: the encode sentence is moved from its rustdoc into a `//`
+/// comment, and the mutated source is passed through the shared builder
+/// the live gate uses. The whole-file flatten still counts the moved
+/// sentence (asserted: 1), so a widened encode call site would keep the
+/// pin green; the real slice excludes the `//` comment, so the encode pin
+/// must fail. This test FAILS if the encode call site is widened to a
+/// whole-file flatten (the pin would see count 1 and not panic, failing
+/// the `#[should_panic]`).
+#[test]
+#[should_panic(expected = "src/encode.rs must attribute the closed mirror")]
+fn mirror_attribution_pin_rejects_encode_whole_file_widening() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let mutated_encode = move_sentence_span_to_line_comment(
+        &encode,
+        MIRROR_CLOSURE_ENCODE_ANCHOR,
+        "the mirror was closed by",
+        "slot arms",
+        MIRROR_CLOSURE_ENCODE_SENTENCE,
+    );
+    // The moved sentence survives whole-file: a whole-file flatten still
+    // counts 1, so a widened encode call site would keep the pin green.
+    assert_eq!(
+        flatten_whole_file(&mutated_encode)
+            .matches(MIRROR_CLOSURE_ENCODE_SENTENCE)
+            .count(),
+        1,
+        "the moved encode sentence survives in a whole-file flatten"
     );
     let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
-    let cflat = changelog.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) =
+        mirror_closure_attribution_flats_from(&canonical, &mutated_encode, &changelog);
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &budget_flat,
+        &encode_flat,
+        &changelog_flat,
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-PIN1-R1-F1 (LOW, row 1355, round 3): budget
+/// whole-file-widening rejection test. Same hole as the encode call site:
+/// the round-2 tests never exercised the live budget call site either, so
+/// widening only the budget flat (`let budget_flat =
+/// flatten_doc(&canonical);`) would also have passed every test. Same
+/// shape as the encode test above: the budget sentence is moved from its
+/// rustdoc into a `//` comment, the mutated source goes through the shared
+/// builder the live gate uses, whole-file survival is asserted (count 1),
+/// and the budget pin must fail. This test FAILS if the budget call site
+/// is widened to a whole-file flatten.
+#[test]
+#[should_panic(
+    expected = "canonical.rs check_prepared_decoded_budget doc must attribute the closed mirror"
+)]
+fn mirror_attribution_pin_rejects_budget_whole_file_widening() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let mutated_canonical = move_sentence_span_to_line_comment(
+        &canonical,
+        MIRROR_CLOSURE_BUDGET_ANCHOR,
+        "(CAND-R2-INF-ENC-02-R3-MIRROR-01,",
+        "slot arms",
+        MIRROR_CLOSURE_BUDGET_SENTENCE,
+    );
+    // The moved sentence survives whole-file: a whole-file flatten still
+    // counts 1, so a widened budget call site would keep the pin green.
     assert_eq!(
-        cflat
-            .matches(
-                "the decoded-budget mirror is closed (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307), so `check_prepared_decoded_budget` charges the Array-children `NodeId`, Interpolate-part `InterpPart`, and SchemaField type-enum member `String` slots exactly as `decode` does"
-            )
+        flatten_whole_file(&mutated_canonical)
+            .matches(MIRROR_CLOSURE_BUDGET_SENTENCE)
             .count(),
         1,
-        "CHANGELOG.md must attribute the closed mirror to row 1307 exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+        "the moved budget sentence survives in a whole-file flatten"
+    );
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("src/encode.rs exists");
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    let (doc_b_flat, budget_flat, encode_flat, changelog_flat) =
+        mirror_closure_attribution_flats_from(&mutated_canonical, &encode, &changelog);
+    assert_mirror_closure_attribution_pins(
+        &doc_b_flat,
+        &budget_flat,
+        &encode_flat,
+        &changelog_flat,
     );
 }
 

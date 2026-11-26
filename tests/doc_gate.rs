@@ -4795,6 +4795,14 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
 /// the node count (`DialectMismatch`, src/validate.rs:70-71; kind
 /// "total bytes", src/validate.rs:74-79, before `validate_counts` at :80).
 /// The pin now requires "otherwise-conforming" in the clause.
+/// CAND-R2-INF-ENC-02-R3-DOC2-R1-RES2 (LOW, row 1353): the three fragment
+/// pins below ("when no other ceiling is exceeded", the depth-sweep clause,
+/// "(promotion, §6 step 2)") could each migrate to another section-11
+/// sentence and stay green, so they are replaced by one whole-sentence pin
+/// on the encode-side sentence (the "Canonicalization may add up to one
+/// node ..." sentence, spec :1137-1143, flattened). The validator-clause pin
+/// and the two negatives are unchanged: the clause already pins a whole
+/// sentence, and the negatives pin absences, not fragments.
 #[test]
 fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4808,20 +4816,12 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let section = &section[..end];
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        flat.contains("when no other ceiling is exceeded"),
-        "layout spec section 11 must qualify the node-ceiling refusal with 'when no other ceiling is exceeded' (CAND-R2-INF-ENC-02-R3-DOC2)"
-    );
-    assert!(
-        flat.contains("the post-promotion depth sweep runs first and may report `infinity/depth`"),
-        "layout spec section 11 must state that the post-promotion depth sweep runs first and may report infinity/depth (CAND-R2-INF-ENC-02-R3-DOC2)"
+        flat.contains("Canonicalization may add up to one node per interpolated locator part (promotion, §6 step 2); a module at the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit` (kind \"nodes\"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth` instead."),
+        "layout spec section 11 must state the promotion-ordering node-ceiling refusal as one sentence: the encode-side refusal, its `check_prepared_limits` attribution, the \'when no other ceiling is exceeded\' qualification, and the post-promotion depth sweep running first (CAND-R2-INF-ENC-02-R3-DOC2-R1-RES2, row 1353)"
     );
     assert!(
         flat.contains("This encoder produces no such image; an otherwise-conforming foreign image with that count is refused by the validator with `infinity/limit` (kind \"nodes\")"),
         "layout spec section 11 must scope the validator clause to otherwise-conforming foreign images (CAND-R2-INF-ENC-02-R3-DOC2-R1-F1, row 1350)"
-    );
-    assert!(
-        flat.contains("(promotion, §6 step 2)"),
-        "layout spec section 11 must cite promotion as section 6 step 2 (CAND-R2-INF-ENC-02-R3-DOC2)"
     );
     assert!(
         !flat.contains("the validator never sees it"),

@@ -4833,19 +4833,26 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     );
 }
 
-/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
-/// caller-limits parentheticals in docs/spec/layout.md section 6 -- the
-/// node ceiling is the default `Limits::max_nodes` on the default path and
-/// `encode_with_limits` enforces the caller's `Limits::max_nodes` instead
-/// -- occur at :771-776 and :827-832. The existing section-6 test pins
-/// only "the default `Limits::max_nodes`", a substring that survives
-/// deleting the parenthetical, so the parenthetical itself was unpinned.
-/// Flattened assertions on the section-6 slice only (heading
-/// "## 6. Canonical form" to the next "## 7."), so the pin fails if the
-/// sentence leaves section 6 even if the words survive elsewhere in the
-/// spec; the count must be exactly 2, so deleting either occurrence
-/// fails the gate. (The companion total-bytes parenthetical is row 1330's
-/// territory and is not pinned here.)
+/// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a); row 1356
+/// anchors the hosts): the caller-limits parentheticals in
+/// docs/spec/layout.md section 6 -- the node ceiling is the default
+/// `Limits::max_nodes` on the default path and `encode_with_limits`
+/// enforces the caller's `Limits::max_nodes` instead -- occur once in
+/// the step-5 sentence (:770-776, "The fragment list is capped too,
+/// and encode is bounded on top of the veto: ...") and once in the
+/// section 6.1 sentence (:829-835, "Encode itself is bounded the same
+/// way: ..."). The old pin counted the bare parenthetical over the
+/// section-6 slice, which is position-blind: deleting the step-5
+/// occurrence and pasting the same phrase under 6.1 or 6.2 still
+/// counted 2 (proven by the row-1356 step-zero probe). The pin now
+/// requires each full host sentence exactly once over section 6, and
+/// requires each host sentence exactly once inside its home slice
+/// (step 5, "5. **Refuse a stored fragment.**" to step 6; section
+/// 6.1, "### 6.1 Proving canonical form" to "### 6.2 Proof
+/// sidecars"), so either half of a relocation fails the gate. The
+/// bare-parenthetical count of exactly 2 over section 6 is kept, so
+/// a third unanchored copy also fails. (The companion total-bytes
+/// parenthetical is row 1330's territory and is not pinned here.)
 #[test]
 fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4858,13 +4865,55 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
         .expect("a section 7 bounds section 6");
     let section = &section[..end];
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    let step5_start = section
+        .find("5. **Refuse a stored fragment.**")
+        .expect("layout spec section 6 has step 5");
+    let step5_end = section[step5_start..]
+        .find("\n6. **Refuse a whole secret")
+        .expect("layout spec section 6 step 6 bounds step 5");
+    let flat_step5 = section[step5_start..step5_start + step5_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let s61_start = section
+        .find("### 6.1 Proving canonical form")
+        .expect("layout spec section 6 has a 6.1");
+    let s61_end = section[s61_start..]
+        .find("\n### 6.2 Proof sidecars")
+        .expect("layout spec section 6.2 bounds 6.1");
+    let flat_s61 = section[s61_start..s61_start + s61_end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let host_step5 = "The fragment list is capped too, and encode is bounded on top of the veto: the node ceiling is the default `Limits::max_nodes` on the default path (`encode_with_limits` enforces the caller\'s `Limits::max_nodes` instead)";
+    let host_s61 = "Encode itself is bounded the same way: the node ceiling is the default `Limits::max_nodes` on the default path (`encode_with_limits` enforces the caller\'s `Limits::max_nodes` instead)";
     assert_eq!(
         flat.matches(
-            "the node ceiling is the default `Limits::max_nodes` on the default path (`encode_with_limits` enforces the caller's `Limits::max_nodes` instead)"
+            "the node ceiling is the default `Limits::max_nodes` on the default path (`encode_with_limits` enforces the caller\'s `Limits::max_nodes` instead)"
         )
         .count(),
         2,
         "layout spec section 6 must state the caller-limits node-ceiling parenthetical exactly twice, once per occurrence (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat.matches(host_step5).count(),
+        1,
+        "layout spec section 6 step 5 must state the node-ceiling parenthetical in its fragment-list host sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat.matches(host_s61).count(),
+        1,
+        "layout spec section 6.1 must state the node-ceiling parenthetical in its encode-bounded host sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat_step5.matches(host_step5).count(),
+        1,
+        "layout spec section 6 step 5 must host the node-ceiling parenthetical in place: the fragment-list host sentence must occur exactly once inside step 5 (CAND-R2-INF-ENC-02-R3-PIN1)"
+    );
+    assert_eq!(
+        flat_s61.matches(host_s61).count(),
+        1,
+        "layout spec section 6.1 must host the node-ceiling parenthetical in place: the encode-bounded host sentence must occur exactly once inside section 6.1 (CAND-R2-INF-ENC-02-R3-PIN1)"
     );
 }
 

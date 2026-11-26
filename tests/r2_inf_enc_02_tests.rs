@@ -2209,9 +2209,13 @@ fn r2_inf_enc02_small_limits_promotion_ordering_depth_before_nodes() {
     // to state unconditionally that a module at the node ceiling whose
     // promotion would exceed it "is therefore refused at encode with
     // infinity/limit (kind "nodes")". That holds only when no other ceiling
-    // is exceeded: check_combined_depth (src/canonical.rs:761) runs BEFORE
-    // check_prepared_limits (src/canonical.rs:1303), so a module violating
-    // both post-promotion depth and node count reports Error::Depth first.
+    // is exceeded: in `prepare_with_limits`, the post-promotion
+    // `check_combined_depth` sweep runs BEFORE `check_prepared_limits`, so a
+    // module violating both post-promotion depth and node count reports
+    // Error::Depth first. The sweep -- not the pre-promotion gate -- is the
+    // refuser here: the fixture's input depth is 4, at the limit, while the
+    // promoted depth is 5. The sweep identity is pinned by
+    // `r2_inf_enc02_depth_promotion_small_limit`.
     // Both fixtures use the same 8-node module; only the profile differs.
     // The emitted image of the unrefused shape holds 9 nodes (8 + 1 promoted
     // Secret), proving the fixture really sits at the ceiling pre-promotion.

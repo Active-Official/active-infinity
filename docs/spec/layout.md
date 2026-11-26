@@ -1140,7 +1140,7 @@ node per interpolated locator part (promotion, §6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
 (kind "nodes"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other
 ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth`
-instead. This encoder produces no such image; a foreign image with that count is refused by the
+instead. This encoder produces no such image; an otherwise-conforming foreign image with that count is refused by the
 validator with `infinity/limit` (kind "nodes").
 
 The annotation ordering pass has its own fixed per-pass work budget

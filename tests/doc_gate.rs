@@ -4790,6 +4790,11 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
 /// the line breaks. The assertions run on the section-11 slice only (heading
 /// "## 11. Limits" to the next "\n## 12."), so the pin fails if the sentence
 /// leaves section 11 even if the words survive elsewhere in the spec.
+/// CAND-R2-INF-ENC-02-R3-DOC2-R1-F1 (LOW, row 1350): the validator clause
+/// pinned below was itself unconditional -- the validator refuses before
+/// the node count (`DialectMismatch`, src/validate.rs:70-71; kind
+/// "total bytes", src/validate.rs:74-79, before `validate_counts` at :80).
+/// The pin now requires "otherwise-conforming" in the clause.
 #[test]
 fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4811,8 +4816,8 @@ fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
         "layout spec section 11 must state that the post-promotion depth sweep runs first and may report infinity/depth (CAND-R2-INF-ENC-02-R3-DOC2)"
     );
     assert!(
-        flat.contains("This encoder produces no such image; a foreign image with that count is refused by the validator with `infinity/limit` (kind \"nodes\")"),
-        "layout spec section 11 must scope the validator clause to foreign images (CAND-R2-INF-ENC-02-R3-DOC2)"
+        flat.contains("This encoder produces no such image; an otherwise-conforming foreign image with that count is refused by the validator with `infinity/limit` (kind \"nodes\")"),
+        "layout spec section 11 must scope the validator clause to otherwise-conforming foreign images (CAND-R2-INF-ENC-02-R3-DOC2-R1-F1, row 1350)"
     );
     assert!(
         flat.contains("(promotion, §6 step 2)"),

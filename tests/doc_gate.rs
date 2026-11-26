@@ -4918,12 +4918,18 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC3 (LOW, row 1311): the two caller-limits sentences
-/// in docs/spec/layout.md section 6 (:770-779 step 5 and :829-838 prose) named
+/// in docs/spec/layout.md section 6 (:776-780 step 5 and :836-840 prose) named
 /// only `encode_with_limits`; the canonical-proof re-encode also uses the
 /// caller's limits (`encode_into_with_opts_limits` with `validated.limits`,
 /// src/validate.rs:178-194). The proof-naming sentence is pinned here, exactly
 /// twice over the section-6 slice, so it cannot silently regress; the row-1309
 /// node-ceiling parenthetical pin is untouched (its expected string unchanged).
+/// Row 1359 (CAND-R2-INF-ENC-02-R3-DOC3-R1-F1, LOW) qualified the sentence's
+/// final clause: the unconditional "an image admitted under raised ceilings
+/// is not refused by its own proof" is false -- a non-canonical re-encode
+/// that grows (promotion) or exhausts a fixed cap (fragment-scan budget)
+/// still refuses with that ceiling. The qualified sentence is pinned here;
+/// the unconditional absolute is rejected by the companion test below.
 #[test]
 fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4938,11 +4944,45 @@ fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(
-            "The canonical proof's re-encode uses the caller's limits too: it calls `encode_into_with_opts_limits` with `validated.limits` (src/validate.rs:178-194), so an image admitted under raised ceilings is not refused by its own proof."
+            "The canonical proof's re-encode uses the caller's limits too: it calls `encode_into_with_opts_limits` with `validated.limits` (src/validate.rs:178-194), so a canonical image admitted under raised ceilings is not refused by its own proof; a non-canonical re-encode that grows or exhausts a fixed cap still refuses with that ceiling."
         )
         .count(),
         2,
         "layout spec section 6 must name the proof's caller-limits re-encode exactly twice, once per occurrence (CAND-R2-INF-ENC-02-R3-DOC3)"
+    );
+}
+
+/// CAND-R2-INF-ENC-02-R3-DOC3-R1-F1 (LOW, row 1359): the negative pin for
+/// the qualified proof sentence above. The unconditional absolute -- "so an
+/// image admitted under raised ceilings is not refused by its own proof" --
+/// is false as written (row 1359 counterexamples: (a) the fragment-scan
+/// budget, a fixed 256 MiB cap outside `Limits`, refuses a structurally
+/// valid image through the proof with `infinity/limit` kind "fragment
+/// scan"; (b) promotion growth appends `Secret` children, so a foreign
+/// unpromoted-locator image admitted under max_nodes=K is refused by the
+/// proof re-encode with `infinity/limit` kind "nodes"). It must not
+/// reappear in section 6: the qualified wording ("so a canonical image
+/// admitted ...; a non-canonical re-encode that grows or exhausts a fixed
+/// cap still refuses with that ceiling") does not contain the unconditional
+/// phrase ("so an image admitted ..."), so this assertion is sound -- it
+/// fails only if the old absolute returns.
+#[test]
+fn layout_spec_rejects_the_unconditional_raised_ceilings_absolute() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let start = spec
+        .find("## 6. Canonical form")
+        .expect("layout spec has a section 6");
+    let section = &spec[start..];
+    let end = section
+        .find("\n## 7.")
+        .expect("a section 7 bounds section 6");
+    let section = &section[..end];
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !flat.contains(
+            "so an image admitted under raised ceilings is not refused by its own proof"
+        ),
+        "layout spec section 6 must not state the unconditional raised-ceilings absolute (CAND-R2-INF-ENC-02-R3-DOC3-R1-F1)"
     );
 }
 

@@ -775,8 +775,9 @@ canonical image reproduces it byte for byte:
    (past the caller's `Limits::max_total_bytes` under
    `encode_with_limits`). The canonical proof's re-encode uses the caller's
    limits too: it calls `encode_into_with_opts_limits` with `validated.limits`
-   (src/validate.rs:178-194), so an image admitted under raised ceilings is
-   not refused by its own proof.
+   (src/validate.rs:178-194), so a canonical image admitted under raised
+   ceilings is not refused by its own proof; a non-canonical re-encode that
+   grows or exhausts a fixed cap still refuses with that ceiling.
 6. **Refuse a whole secret stored as a label.** After the string heap is
    collected, every heap entry is checked against the secrets the image
    actually stores (the `Secret` nodes in the canonical node set): an entry
@@ -834,8 +835,9 @@ past the default `Limits::max_total_bytes` is refused before it
 is allocated (past the caller's `Limits::max_total_bytes` under
 `encode_with_limits`). The canonical proof's re-encode uses the caller's
 limits too: it calls `encode_into_with_opts_limits` with `validated.limits`
-(src/validate.rs:178-194), so an image admitted under raised ceilings is
-not refused by its own proof.
+(src/validate.rs:178-194), so a canonical image admitted under raised
+ceilings is not refused by its own proof; a non-canonical re-encode that
+grows or exhausts a fixed cap still refuses with that ceiling.
 The structural validation underneath the proof is bounded by
 `Limits::max_working_bytes` (INF-06).
 

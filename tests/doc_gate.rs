@@ -4109,6 +4109,44 @@ fn assert_encode_side_refusal_pin(flat: &str) {
     );
 }
 
+/// Slice the cap sentence out of the flattened section-11 text and assert
+/// it mentions the node arena nowhere, in any capitalisation (row 1348,
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2, LOW). The old pin
+/// anchored `cap_start` mid-sentence at "`max_decoded_bytes` (default", so
+/// any "arena" before that marker was unchecked, and its
+/// `contains("arena")` was case-sensitive, so "(Node Arena included)"
+/// passed too. The slice now starts at the sentence start, "`Limits`
+/// additionally bounds decoded output:", and both markers are asserted
+/// exactly once, so a duplicate copy elsewhere in section 11 cannot hide
+/// a doctored sentence. Hoisted to a helper so the row-1348 meta-test can
+/// replay the same pin the gate uses against mutated flats.
+fn assert_cap_sentence_excludes_arena(flat: &str) {
+    assert_eq!(
+        flat.matches("`Limits` additionally bounds decoded output:")
+            .count(),
+        1,
+        "layout spec section 11 must state the decoded-output cap sentence exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2; row 1348)"
+    );
+    assert_eq!(
+        flat.matches("(INF-01, R2-INF-DEC-01).").count(),
+        1,
+        "layout spec section 11 must end the decoded-output cap sentence exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2; row 1348)"
+    );
+    let cap_start = flat
+        .find("`Limits` additionally bounds decoded output:")
+        .expect("layout spec section 11 has the decoded-output cap sentence");
+    let cap_end = flat[cap_start..]
+        .find("(INF-01, R2-INF-DEC-01).")
+        .expect("layout spec section 11 has the cap sentence end marker")
+        + cap_start
+        + "(INF-01, R2-INF-DEC-01).".len();
+    let cap_sentence = &flat[cap_start..cap_end];
+    assert!(
+        !cap_sentence.to_ascii_lowercase().contains("arena"),
+        "layout spec section 11 must not place the node arena inside the max_decoded_bytes cap sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+    );
+}
+
 /// The direction-free bound fragment in the `Limits::max_decoded_bytes`
 /// field doc (row 1441): the decoded-output bound qualified with the
 /// uncharged constraint-enum-item `String` slot, named locally with no
@@ -4265,23 +4303,15 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     // The cap sentence itself must not mention the arena: any "arena" inside
     // it reads as the arena being inside the cap (review round 1, F1). A
     // literal negative pin admitted other placements (review round 2, F3),
-    // so slice the flattened cap sentence -- from its start marker to its
-    // end marker, each occurring exactly once in the section-11 slice -- and
-    // assert the slice contains no "arena" at all. This subsumes the
-    // round-1 literal negative pin, which is removed.
-    let cap_start = flat
-        .find("`max_decoded_bytes` (default")
-        .expect("layout spec section 11 has the max_decoded_bytes sentence");
-    let cap_end = flat[cap_start..]
-        .find("(INF-01, R2-INF-DEC-01).")
-        .expect("layout spec section 11 has the cap sentence end marker")
-        + cap_start
-        + "(INF-01, R2-INF-DEC-01).".len();
-    let cap_sentence = &flat[cap_start..cap_end];
-    assert!(
-        !cap_sentence.contains("arena"),
-        "layout spec section 11 must not place the node arena inside the max_decoded_bytes cap sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
-    );
+    // so slice the flattened cap sentence -- from its sentence-start marker
+    // ("`Limits` additionally bounds decoded output:") to its end marker,
+    // each occurring exactly once in the section-11 slice -- and assert the
+    // slice contains no "arena" in any capitalisation. This subsumes the
+    // round-1 literal negative pin, which is removed. (Row 1348: the old
+    // slice anchored mid-sentence at "`max_decoded_bytes` (default", so an
+    // "arena" before that marker was unchecked, and the check was
+    // case-sensitive; see `assert_cap_sentence_excludes_arena`.)
+    assert_cap_sentence_excludes_arena(&flat);
     assert_eq!(
         flat.matches("(INF-01, R2-INF-DEC-01). The node arena is not part of this charge:")
             .count(),
@@ -4316,6 +4346,60 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         ),
         "layout spec section 11 must keep the carve-out sentence in the same paragraph as the encode-claim sentence, with no blank line between them, so \"the charged slots\" keeps its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2); a blank line between the sentences fails this pin (row 1334)"
     );
+}
+
+/// Row 1348 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2, LOW):
+/// meta-test for the cap-sentence pin. The old pin sliced from the
+/// mid-sentence anchor "`max_decoded_bytes` (default" and checked the slice
+/// with case-sensitive `contains("arena")`, so both mutations below stayed
+/// green: (a) an "arena" mention between the sentence start and the old
+/// anchor, and (b) a capitalised "(Node Arena included)" inside the cap.
+/// This test replays both mutations in memory, on the real spec read from
+/// disk, and runs the gate's actual pin on each mutated flat, expecting it
+/// to panic. With the old pin restored this test FAILS (no panic on either
+/// mutation); with the pin in place it passes. (The row's literal mutation
+/// (a) drops the colon after "output", which also fails the fixed pin --
+/// at the start-marker exactly-once assertion, count 0 -- but the
+/// marker-preserving form below is the precise control: it keeps both
+/// markers exactly once, so the failure lands at the intended arena
+/// assertion.)
+#[test]
+fn cap_sentence_pin_rejects_arena_placements() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // (a) "arena" before the old mid-sentence anchor: the old pin sliced
+    // from "`max_decoded_bytes` (default" and never saw it.
+    let mutated_a = flat.replacen(
+        "`Limits` additionally bounds decoded output: `max_decoded_bytes`",
+        "`Limits` additionally bounds decoded output: including the node arena, `max_decoded_bytes`",
+        1,
+    );
+    assert_ne!(
+        mutated_a, flat,
+        "probe setup: mutation (a) must change the flattened section 11"
+    );
+    // (b) Capitalised "Arena" inside the cap: the old case-sensitive
+    // `contains("arena")` never saw it.
+    let mutated_b = flat.replacen(
+        "caps the bytes `decode_validated`",
+        "caps the bytes (Node Arena included) `decode_validated`",
+        1,
+    );
+    assert_ne!(
+        mutated_b, flat,
+        "probe setup: mutation (b) must change the flattened section 11"
+    );
+    for (label, mutated) in [
+        ("arena before the old anchor", mutated_a),
+        ("capitalised Arena inside the cap", mutated_b),
+    ] {
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let outcome = std::panic::catch_unwind(|| assert_cap_sentence_excludes_arena(&mutated));
+        std::panic::set_hook(previous_hook);
+        assert!(outcome.is_err(), "cap-sentence pin must fail on {label}");
+    }
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2 (LOW, row 1326):

@@ -1544,7 +1544,8 @@ fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
 /// charges 0, exactly as `Validated::unit_name_len` reports it), a
 /// type-enum member's `String` slot plus its text once per `SchemaField`
 /// that names the type, one `NodeId` per `Array` child, one `InterpPart`
-/// per `Interpolate` part, and one record struct per
+/// per `Interpolate` part, a constraint enum item's `String` slot plus its
+/// text per item, and one record struct per
 /// annotation (`Annotation`), provenance entry (`ProvEntry`), table field
 /// (`(String, NodeId)`), binding (24 + 32 bytes on 64-bit) and extension
 /// (`(u64, Vec<u8>)`). The two functions must stay in sync: any
@@ -1622,6 +1623,12 @@ fn check_prepared_decoded_budget(prepared: &Prepared, limits: Limits) -> Result<
             Inode::Constrained { constraint, .. } => match constraint {
                 Constraint::Enum(items) => {
                     for item in items {
+                        // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH): every item
+                        // materialises one `String` in the decoded
+                        // `Vec<String>`, charged per item on top of the item
+                        // text, exactly as `decode::check_decoded_budget`
+                        // charges it (kind 17).
+                        charge(&mut total, std::mem::size_of::<String>() as u64)?;
                         charge(&mut total, item.len() as u64)?;
                     }
                 }

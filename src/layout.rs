@@ -476,19 +476,19 @@ pub struct Limits {
     /// tuple per extension (CAND-R2-INF-DEC-03-R3-F1), one `(String, NodeId)`
     /// tuple per table or schema-table field (CAND-R2-INF-DEC-03-R3-F2), one
     /// `NodeId` per array child (CAND-R2-INF-DEC-03-R3-F2-CHILDREN), one
-    /// `InterpPart` per Interpolate part (CAND-R2-INF-DEC-03-R3-F2-PARTS), one
-    /// `String` slot per type-enum member per referencing `SchemaField`
+    /// `InterpPart` per Interpolate part (CAND-R2-INF-DEC-03-R3-F2-PARTS), the
+    /// `String` slot of each constraint enum item
+    /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1), one `String` slot per type-enum member
+    /// per referencing `SchemaField`
     /// (CAND-R2-INF-DEC-03-R3-F2-R1-F1), and one `(&str, NodeId)` tuple plus one
     /// `(String, NodeId)` tuple per binding (charged at their `size_of`,
     /// CAND-R2-INF-DEC-03-R3-F3): a record with no string payload still
     /// allocates a full struct or tuple on push — a string referenced by N
-    /// nodes is charged N times, and a type-enum member is charged once per
-    /// `SchemaField` that names the type (R2-INF-DEC-01). One slot is not
-    /// yet charged: the `String` slot of each constraint enum item
-    /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).
-    /// The check runs before any cloning, so decoded output, apart from the
-    /// uncharged constraint-enum-item `String` slot (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open),
-    /// is bounded by this ceiling plus the node arena (`max_nodes` entries), never by a
+    /// nodes is charged N times, a type-enum member is charged once per
+    /// `SchemaField` that names the type (R2-INF-DEC-01), and each constraint
+    /// enum item charges one `String` slot.
+    /// The check runs before any cloning, so decoded output is bounded by this
+    /// ceiling plus the node arena (`max_nodes` entries), never by a
     /// multiple of the input size. `validate_with(verify_canonical:false)`
     /// (no materialisation) and the zero-copy view accessors are unaffected;
     /// default `validate()` and `InfinityView::new` run the canonical proof,

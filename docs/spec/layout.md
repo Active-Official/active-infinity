@@ -1081,19 +1081,18 @@ additionally bounds decoded output: `max_decoded_bytes` (default 256 MiB)
 caps the bytes `decode_validated` may materialise as owned data, charged per
 use before any cloning — a string referenced by N nodes is charged N times,
 and a type-enum member is charged once per `SchemaField` that names the type
-(INF-01, R2-INF-DEC-01). The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena
+(INF-01, R2-INF-DEC-01). The node arena is not part of this charge: decoded output is bounded by `max_decoded_bytes` plus the node arena
 (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent). On top of the payload bytes the budget charges one
 `Annotation` struct per annotation, one `ProvEntry` struct per provenance
 entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple
 per table or schema-table field, one `NodeId` per array child, one
-`InterpPart` per Interpolate part, one `String` slot per type-enum member per
-referencing `SchemaField`, and one `(&str, NodeId)` tuple plus one
-`(String, NodeId)` tuple per binding (charged at their `size_of`, so the
-per-binding charge is architecture-dependent) — a record with no string
-payload still
-allocates a full struct or tuple on push. One slot is not yet charged: the
-`String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1,
-open). `encode_with_limits`/`encode` refuse what the same-profile decoder
+`InterpPart` per Interpolate part, the `String` slot of each constraint enum
+item, one `String` slot per type-enum member per referencing `SchemaField`,
+and one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding
+(charged at their `size_of`, so the per-binding charge is
+architecture-dependent) — a record with no string payload still
+allocates a full struct or tuple on push. `encode_with_limits`/`encode`
+refuse what the same-profile decoder
 refuses on `max_decoded_bytes`: the encode side charges the same decoded
 budget over the charged slots (`check_prepared_decoded_budget`,
 CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under

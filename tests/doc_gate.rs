@@ -3134,7 +3134,8 @@ fn layout_spec_states_the_blob_table_key_rule() {
 /// and the `check_decoded_budget` doc still enumerated only
 /// `Annotation`/`ProvEntry`, and the pre-pass doc still claimed "every
 /// byte ... is charged" while the `String` slot of each constraint enum
-/// item is uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). The pins
+/// item was uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1) until row 1234
+/// charged it. The pins
 /// below fail if any location drops the corrected enumeration or reverts
 /// to the unqualified claim; the phrases are pinned exactly, not
 /// paraphrased, and flattened so the pin is on the words, not the line
@@ -3233,19 +3234,21 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4 (row 1342): the
     // boundedness sentence above was unqualified -- it claimed decoded
     // output is bounded by this ceiling plus the node arena while the
-    // `String` slot of each constraint enum item is uncharged
-    // (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open; HIGH row 1234). The field
-    // doc now qualifies it with the uncharged slot, mirroring spec
-    // section 11 (docs/spec/layout.md:1082); the negative pin fails if
-    // the sentence reverts to the unqualified wording.
+    // `String` slot of each constraint enum item was uncharged
+    // (CAND-R2-INF-DEC-03-R3-F1-R1-F1; HIGH row 1234). Row 1234 charged
+    // the slot, so the field doc now states the bound unqualified,
+    // mirroring spec section 11 (docs/spec/layout.md:1084); the pin below
+    // re-pins the closed-state wording (see
+    // `assert_max_decoded_bytes_field_doc_pin`).
     // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1
     // (row 1441): the row-1342 qualification said 'noted below', but the
-    // carve-out sits ABOVE the sentence (:486-488), so the direction
-    // dangled -- and the pin locked the wrong direction in. The sentence
-    // now names the slot locally, with no direction adverb, and the pin
-    // below (assert_max_decoded_bytes_field_doc_pin) re-pins the
-    // direction-free phrase, the carve-out sentence itself, and the
-    // absence of any dangling direction.
+    // carve-out sat ABOVE the sentence (:486-488), so the direction
+    // dangled -- and the pin locked the wrong direction in. Row 1234
+    // removed the carve-out entirely: the bound sentence is now
+    // unqualified, the slot is named in the enumeration above it, and the
+    // pin below (assert_max_decoded_bytes_field_doc_pin) re-pins the
+    // unqualified bound, the slot's enumeration entry, and the absence
+    // of any stale carve-out wording or dangling direction.
     assert_max_decoded_bytes_field_doc_pin(&flat);
     assert!(
         flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
@@ -3270,8 +3273,8 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         "check_decoded_budget must qualify the charge claim to payload bytes"
     );
     assert!(
-        flat.contains("the `String` slot of each constraint enum item is not yet charged"),
-        "check_decoded_budget must name the uncharged constraint enum-item slot"
+        flat.contains("each constraint enum item charges `size_of::<String>()`"),
+        "check_decoded_budget must name the charged constraint enum-item slot"
     );
     assert!(
         !decode
@@ -3898,19 +3901,21 @@ fn arm_has_exact_charge_once(body: &str, arm: &str, charge: &str) -> bool {
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307): the decoded-budget
 /// mirror is CLOSED. `check_prepared_decoded_budget` (`src/canonical.rs`)
-/// must charge the three slot classes `decode::check_decoded_budget`
+/// must charge the four slot classes `decode::check_decoded_budget`
 /// charges -- one `NodeId` per Array child, one `InterpPart` per
 /// Interpolate part, one `String` slot per type-enum member per referencing
-/// `SchemaField` -- each as a `size_of` expression inside the function body,
-/// and the rustdoc must state the unconditional round-trip claim with no
-/// three-class exception left in any of the four places row 1296 added it.
-/// The pin is arm-bound, not a prose substring: each charge statement must
-/// occur exactly once inside its own arm (comments stripped first), so
-/// removing any one arm, moving a charge to another arm, or leaving only a
+/// `SchemaField`, and one `String` slot per constraint enum item -- each as
+/// a `size_of` expression inside the function body, and the rustdoc must
+/// state the unconditional round-trip claim with no three-class exception
+/// left in any of the four places row 1296 added it. The pin is arm-bound,
+/// not a prose substring: each charge statement must occur exactly once
+/// inside its own arm (comments stripped first), so removing any one arm,
+/// moving a charge to another arm, or leaving only a
 /// `// size_of::<...>()` comment fails this gate; the in-tree negative
 /// control and the row-1318 record prove it. The constraint-enum-item
-/// `String` slot stays uncharged on BOTH sides
-/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open) and is deliberately NOT pinned here.
+/// `String` slot is charged on BOTH sides
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234) and IS pinned here as the
+/// fourth arm.
 #[test]
 fn prepared_decoded_budget_mirror_is_closed() {
     let canonical =
@@ -3939,6 +3944,10 @@ fn prepared_decoded_budget_mirror_is_closed() {
         ),
         (
             "Inode::SchemaField(",
+            "charge(&mut total, std::mem::size_of::<String>() as u64)?;",
+        ),
+        (
+            "Inode::Constrained {",
             "charge(&mut total, std::mem::size_of::<String>() as u64)?;",
         ),
     ] {
@@ -4147,17 +4156,20 @@ fn assert_cap_sentence_excludes_arena(flat: &str) {
     );
 }
 
-/// The direction-free bound fragment in the `Limits::max_decoded_bytes`
-/// field doc (row 1441): the decoded-output bound qualified with the
-/// uncharged constraint-enum-item `String` slot, named locally with no
-/// direction adverb -- true whether the carve-out sits above the sentence
-/// (field doc) or below it (spec section 11).
-const MAX_DECODED_BYTES_BOUND_FRAGMENT: &str = "decoded output, apart from the uncharged constraint-enum-item `String` slot (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), is bounded by this ceiling plus the node arena";
+/// The bound fragment in the `Limits::max_decoded_bytes` field doc
+/// (rows 1342/1441, closed by row 1234): the decoded-output bound stated
+/// unqualified -- true now that the constraint-enum-item `String` slot is
+/// charged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234) and no carve-out
+/// qualifies it.
+const MAX_DECODED_BYTES_BOUND_FRAGMENT: &str =
+    "decoded output is bounded by this ceiling plus the node arena";
 
-/// The carve-out sentence in the `Limits::max_decoded_bytes` field doc
-/// (row 1441): the uncharged slot named in place. Hoisted to a const so
-/// the field-doc pin and the row-1441 meta-test share one fragment.
-const MAX_DECODED_BYTES_CARVE_OUT_SENTENCE: &str = "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open).";
+/// The constraint-enum-item slot fragment in the `Limits::max_decoded_bytes`
+/// field doc (row 1234): the slot named in the enumeration, in place.
+/// Hoisted to a const so the field-doc pin and the row-1441 meta-test share
+/// one fragment.
+const MAX_DECODED_BYTES_CONSTRAINT_ENUM_SLOT_FRAGMENT: &str =
+    "the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1)";
 
 /// Slice the `Limits::max_decoded_bytes` field doc out of `src/layout.rs`:
 /// the field declaration, walked back over its contiguous `///` doc lines.
@@ -4184,48 +4196,57 @@ fn max_decoded_bytes_field_doc(layout: &str) -> &str {
     &layout[doc_start..field_line_start]
 }
 
-/// Pin the `Limits::max_decoded_bytes` field-doc bound (rows 1342/1441):
-/// the positive pin on the direction-free qualified fragment, the
-/// negative pin on the unqualified wording (row 1342), the negative pin
-/// on any dangling direction adverb, and the carve-out sentence itself --
-/// the row-1441 gap was that deleting the carve-out left all three
-/// row-1342 pins green. Hoisted to a helper so the row-1441 meta-test can
-/// replay the detachment against the same pin the gate uses.
+/// Pin the `Limits::max_decoded_bytes` field-doc bound (rows 1342/1441,
+/// closed by row 1234): the positive pin on the unqualified bound, the
+/// negative pins on any stale carve-out wording, and the positive pin on
+/// the constraint-enum-item slot's enumeration entry -- the row-1441 gap
+/// was that deleting the carve-out left all three row-1342 pins green.
+/// Hoisted to a helper so the row-1441 meta-test can replay the
+/// detachment against the same pin the gate uses.
 fn assert_max_decoded_bytes_field_doc_pin(flat: &str) {
     assert!(
         flat.contains(MAX_DECODED_BYTES_BOUND_FRAGMENT),
-        "Limits::max_decoded_bytes field doc must qualify the decoded-output bound with the uncharged constraint-enum-item `String` slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
+        "Limits::max_decoded_bytes field doc must state the decoded-output bound unqualified (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234 charged the constraint-enum-item slot, so no carve-out qualifies the bound)"
     );
     assert!(
-        !flat.contains("decoded output is bounded by this ceiling"),
-        "Limits::max_decoded_bytes field doc must not revert to the unqualified decoded-output bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4; row 1342)"
+        !flat.contains("apart from the uncharged"),
+        "Limits::max_decoded_bytes field doc must not keep the stale uncharged-slot qualifier on the decoded-output bound (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234)"
+    );
+    assert!(
+        !flat.contains("not yet charged"),
+        "Limits::max_decoded_bytes field doc must not keep the stale not-yet-charged carve-out sentence (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234)"
     );
     assert!(
         !flat.contains("noted below"),
         "Limits::max_decoded_bytes field doc must not point at the carve-out with a dangling direction: the carve-out sits above the bound sentence, so 'noted below' has no referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
     );
     assert!(
-        flat.contains(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE),
-        "Limits::max_decoded_bytes field doc must name the uncharged constraint-enum-item slot in the carve-out sentence (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1; row 1441)"
+        flat.contains(MAX_DECODED_BYTES_CONSTRAINT_ENUM_SLOT_FRAGMENT),
+        "Limits::max_decoded_bytes field doc must name the constraint-enum-item `String` slot in the enumeration (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234)"
     );
 }
 
-/// The carve-out/encode-claim adjacency fragment in layout.md section 11
-/// (rows 1335/1414): the carve-out sentence immediately followed by the
-/// encode-claim start, flattened (whitespace-joined, so the pin is on the
-/// words, not the line breaks). Hoisted to a const so the exactly-once pin
-/// below and the row-1416 meta-test share one fragment instead of two copies.
-const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). `encode_with_limits`/`encode` refuse";
+/// The enumeration/encode-claim adjacency fragment in layout.md section 11
+/// (rows 1335/1414, closed by row 1234): the slot-enumeration sentence
+/// immediately followed by the encode-claim start, flattened
+/// (whitespace-joined, so the pin is on the words, not the line breaks).
+/// The carve-out sentence it replaces is gone -- row 1234 charged the slot,
+/// so the enumeration itself is now the encode claim's local referent for
+/// "the charged slots". Hoisted to a const so the exactly-once pin below
+/// shares one fragment instead of two copies.
+const SLOT_ENUMERATION_ENCODE_ADJACENCY: &str =
+    "allocates a full struct or tuple on push. `encode_with_limits`/`encode` refuse";
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4 (LOW, row 1320): the normative
 /// spec was not updated for the closed mirror (row 1307): layout.md
 /// section 11 documents the decoder charges but never stated that
 /// `encode_with_limits`/`encode` refuse what the same-profile decoder
 /// refuses on `max_decoded_bytes`. The new section-11 sentence states
-/// the encode-side refusal, scoped to the charged slots so it does not
-/// overclaim past the uncharged constraint-enum-item `String` slot
-/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), named in the preceding
-/// sentence. Flattened assertions, so the pin is on the words, not the
+/// the encode-side refusal, scoped to the charged slots; the slot
+/// enumeration in the preceding sentence names every charged slot,
+/// including the constraint-enum-item `String` slot
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234). Flattened assertions, so
+/// the pin is on the words, not the
 /// line breaks (row 1315: a raw `spec.contains` on a wrap-sensitive
 /// fragment is evadable). The assertions run on the section-11 slice only
 /// (heading "## 11. Limits" to the next "\n## 12."), so the pin fails if
@@ -4249,10 +4270,10 @@ const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slo
 /// the node arena" inside "caps the bytes ... charged per use" reads as the
 /// arena being inside the cap and charged, which is false -- the arena is
 /// allocated after the budget check (`decode_validated`, src/decode.rs:94-96)
-/// and bounded by `max_nodes` alone. The bound clause is qualified by the
-/// open carve-out (review round 2, F1): an absolute "bounded by" would
-/// contradict the uncharged constraint-enum-item slot noted below
-/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). The gate slices the cap sentence
+/// and bounded by `max_nodes` alone. The bound clause was qualified by the
+/// open carve-out (review round 2, F1) while the slot was uncharged; row
+/// 1234 charged it, so the clause is now absolute. The gate slices the cap
+/// sentence
 /// and asserts it contains no "arena" (review round 2, F3: a literal
 /// negative pin admitted other placements), and pins the separation clause
 /// immediately after the cap sentence.
@@ -4266,22 +4287,24 @@ const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slo
 /// the carve-out adjacency fragment used to start at "the `String` slot
 /// ...", so flipping the carve-out sentence to "One slot is now charged:"
 /// kept the gate green while section 11 claimed a charge both
-/// implementations omit (src/decode.rs:330-342 and src/canonical.rs:1615-1621
-/// charge enum-item text, not the `String` slot). The fragment now starts
-/// at "One slot is not yet charged:", so the negation is pinned with the
-/// adjacency; step zero proved the old fragment blind, and the same
-/// mutation fails against the new pin. This extends the assertion the
-/// row-1326 note above calls untouched (it was untouched by 1326).
+/// implementations omitted (src/decode.rs:330-342 and src/canonical.rs:1615-1621
+/// charged enum-item text, not the `String` slot). The fragment then
+/// started at "One slot is not yet charged:", so the negation was pinned
+/// with the adjacency. Row 1234 charged the slot and removed the
+/// carve-out: the adjacency fragment now starts at the enumeration
+/// sentence's tail, so deleting the slot from the enumeration fails the
+/// pin. This extends the assertion the row-1326 note above calls
+/// untouched (it was untouched by 1326).
 /// Row 1334 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2, LOW):
-/// the flattened pin above cannot see a blank line between the carve-out
+/// the flattened pin above cannot see a blank line between the enumeration
 /// sentence and the encode-claim sentence: split_whitespace().join(" ")
-/// collapses it to one space, so the carve-out sentence could move into a
+/// collapses it to one space, so the enumeration sentence could move into a
 /// different paragraph and the pin would stay green, leaving "the charged
 /// slots" without its local referent. The raw-section pin below asserts
-/// the "(open)." end is immediately followed by the encode-claim start on
-/// the same line, with no blank line between them; step zero (blank-line
-/// insertion) proved the flattened pin blind, and the same mutation fails
-/// against the new pin.
+/// the enumeration tail ("on push.") is immediately followed by the
+/// encode-claim start on the same line, with no blank line between them;
+/// step zero (blank-line insertion) proved the flattened pin blind, and
+/// the same mutation fails against the new pin.
 #[test]
 fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -4294,13 +4317,13 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     assert_encode_side_refusal_pin(&flat);
     assert!(
         flat.contains(
-            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
+            "The node arena is not part of this charge: decoded output is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
         ),
-        "layout spec section 11 must state that the node arena is not part of the decoded-budget charge and decoded output is bounded by the ceiling plus the node arena, apart from the uncharged constraint-enum-item slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
+        "layout spec section 11 must state that the node arena is not part of the decoded-budget charge and decoded output is bounded by the ceiling plus the node arena (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3; row 1234 removed the uncharged-slot qualifier)"
     );
     assert_eq!(
         flat.matches(
-            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
+            "The node arena is not part of this charge: decoded output is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
         )
         .count(),
         1,
@@ -4325,32 +4348,36 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
         "layout spec section 11 must keep the node-arena separation clause immediately after the cap sentence, so \"this charge\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
     );
     assert_eq!(
-        flat.matches(CARVE_OUT_ADJACENCY).count(),
+        flat.matches(SLOT_ENUMERATION_ENCODE_ADJACENCY).count(),
         1,
-        "layout spec section 11 must keep the carve-out sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at 'One slot is not yet charged:' so a negation flip fails the pin (row 1333); the fragment must occur exactly once, so a duplicate copy elsewhere in section 11 fails the pin (row 1335)"
+        "layout spec section 11 must keep the slot-enumeration sentence immediately before the encode-claim sentence, so \"the charged slots\" has its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2); the fragment starts at the enumeration tail so deleting the constraint-enum-item slot from the enumeration fails the pin (row 1333, closed by row 1234); the fragment must occur exactly once, so a duplicate copy elsewhere in section 11 fails the pin (row 1335)"
     );
     // Row 1414 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F1-R1-F1,
-    // LOW): the count above defeats the flip alone and the duplicate alone,
-    // but not the combination -- flipping the visible sentence to "One slot
-    // is now charged:" and inserting one unflipped copy elsewhere leaves
-    // exactly one fragment occurrence, so the count pin stays green while
-    // section 11 visibly claims a charge both implementations omit. The
-    // negative pin below is the load-bearing piece against that combination
-    // (step zero A2 + control (ii) prove it: F==1, target test green).
+    // LOW), closed by row 1234: the carve-out sentence the negative pin
+    // guarded is gone -- the slot is charged and named in the enumeration
+    // -- so the pins below guard the closed state instead: no stale
+    // not-yet-charged sentence and no stale open citation may survive in
+    // section 11. (The old combination -- flipping the visible sentence to
+    // "One slot is now charged:" behind a duplicate copy -- is moot: the
+    // sentence it flipped no longer exists.)
     assert!(
-        !flat.contains("One slot is now charged"),
-        "layout spec section 11 must not claim the constraint-enum-item `String` slot is now charged: the slot is uncharged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), so a negation flip hidden behind a duplicate copy of the carve-out fragment fails the pin (row 1414)"
+        !flat.contains("One slot is not yet charged"),
+        "layout spec section 11 must not keep the stale not-yet-charged carve-out sentence: the slot is charged (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234)"
+    );
+    assert!(
+        !flat.contains("(CAND-R2-INF-DEC-03-R3-F1-R1-F1, open)"),
+        "layout spec section 11 must not keep the stale open citation for the charged slot (CAND-R2-INF-DEC-03-R3-F1-R1-F1; row 1234)"
     );
     // Row 1334 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2, LOW):
     // the flattened pin above cannot see a blank line between the two
     // sentences, so assert on the unflattened section slice that the
-    // "(open)." end is immediately followed by the encode-claim start
-    // on the same line, with no blank line between them.
+    // enumeration tail ("on push.") is immediately followed by the
+    // encode-claim start on the same line, with no blank line between them.
     assert!(
         section.contains(
-            "open). `encode_with_limits`/`encode` refuse"
+            "on push. `encode_with_limits`/`encode`"
         ),
-        "layout spec section 11 must keep the carve-out sentence in the same paragraph as the encode-claim sentence, with no blank line between them, so \"the charged slots\" keeps its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2); a blank line between the sentences fails this pin (row 1334)"
+        "layout spec section 11 must keep the slot-enumeration sentence in the same paragraph as the encode-claim sentence, with no blank line between them, so \"the charged slots\" keeps its local referent (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F2); a blank line between the sentences fails this pin (row 1334)"
     );
 }
 
@@ -4472,18 +4499,20 @@ fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4-R1-F4-R1-F1 (LOW,
-/// row 1441): meta-test for the field-doc-scoped carve-out pin. Row 1441
-/// records that deleting the carve-out from the field doc left all three
-/// row-1342 pins green with `noted below` dangling: the positive pin only
-/// checked the bound sentence, the negative pin only the unqualified
-/// wording, and neither checked the carve-out sentence itself. This test
-/// replays that mutation in memory: the carve-out sentence is removed
-/// from the field-doc slice -- as if parked elsewhere in the file, which
-/// is outside the slice, so the words surviving elsewhere cannot keep
-/// the pin green -- the old pins stay green, and the gate's pin must fail.
+/// row 1441), re-pinned by row 1234: meta-test for the field-doc-scoped
+/// slot pin. Row 1441 records that deleting the carve-out from the field
+/// doc left all three row-1342 pins green with `noted below` dangling:
+/// the positive pin only checked the bound sentence, the negative pin
+/// only the unqualified wording, and neither checked the carve-out
+/// sentence itself. Row 1234 removed the carve-out and moved the slot
+/// into the enumeration: this test replays the same shape of mutation
+/// against the new pin -- the slot fragment is removed from the
+/// field-doc slice, as if parked elsewhere in the file, which is outside
+/// the slice, so the words surviving elsewhere cannot keep the pin
+/// green -- the old pins stay green, and the gate's pin must fail.
 #[test]
-#[should_panic(expected = "must name the uncharged constraint-enum-item slot")]
-fn max_decoded_bytes_field_doc_pin_rejects_detached_carve_out() {
+#[should_panic(expected = "must name the constraint-enum-item `String` slot")]
+fn max_decoded_bytes_field_doc_pin_rejects_detached_slot_entry() {
     let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
     let field_doc = max_decoded_bytes_field_doc(&layout);
     let flat = field_doc
@@ -4491,30 +4520,32 @@ fn max_decoded_bytes_field_doc_pin_rejects_detached_carve_out() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let mutated_flat = flat.replacen(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE, "", 1);
+    let mutated_flat = flat.replacen(MAX_DECODED_BYTES_CONSTRAINT_ENUM_SLOT_FRAGMENT, "", 1);
     assert_ne!(
         mutated_flat, flat,
-        "the mutation must remove the carve-out sentence from the field-doc slice"
+        "the mutation must remove the slot fragment from the field-doc slice"
     );
-    // The words survive elsewhere in the file: the detached sentence parked
+    // The words survive elsewhere in the file: the detached fragment parked
     // outside the field doc keeps the whole-file wording intact.
-    let parked_elsewhere = format!("{mutated_flat} {MAX_DECODED_BYTES_CARVE_OUT_SENTENCE}");
+    let parked_elsewhere =
+        format!("{mutated_flat} {MAX_DECODED_BYTES_CONSTRAINT_ENUM_SLOT_FRAGMENT}");
     assert!(
-        parked_elsewhere.contains(MAX_DECODED_BYTES_CARVE_OUT_SENTENCE),
-        "the detached carve-out sentence survives elsewhere in the file"
+        parked_elsewhere.contains(MAX_DECODED_BYTES_CONSTRAINT_ENUM_SLOT_FRAGMENT),
+        "the detached slot fragment survives elsewhere in the file"
     );
-    // The old row-1342 pins stay green on this mutation: the bound sentence
-    // is untouched and the unqualified wording is still absent -- which is
-    // exactly the defect the row records.
+    // The old pins stay green on this mutation: the bound sentence is
+    // untouched and no stale carve-out wording appears -- which is exactly
+    // the defect the row records: the bound pin alone does not check the
+    // slot entry.
     assert!(
         mutated_flat.contains(MAX_DECODED_BYTES_BOUND_FRAGMENT),
         "the mutated slice must still contain the bound fragment (old pin stays green)"
     );
     assert!(
-        !mutated_flat.contains("decoded output is bounded by this ceiling"),
-        "the mutated slice must still lack the unqualified wording (old pin stays green)"
+        !mutated_flat.contains("not yet charged"),
+        "the mutated slice must still lack the stale carve-out wording (old pin stays green)"
     );
-    // The gate's pin must fail: the carve-out sentence is gone from the field doc.
+    // The gate's pin must fail: the slot fragment is gone from the field doc.
     assert_max_decoded_bytes_field_doc_pin(&mutated_flat);
 }
 
@@ -4560,8 +4591,8 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
 /// sentence past the fence fall out of the slice and the gate pins them on
 /// a truncated slice (or fails for a spec-edit reason, not a claim
 /// reason). This test replays that shape in memory: a fenced code block
-/// inside section 11 contains a literal "## 12." line, the carve-out
-/// sentence and the refusal sentence follow the fence, and the real
+/// inside section 11 contains a literal "## 12." line, the slot sentence
+/// and the refusal sentence follow the fence, and the real
 /// "## 12." heading comes after them. With the old end search this test
 /// FAILS (the slice ends at the fenced line and contains neither
 /// sentence); with the fence-skipping search it passes. The no-section-12
@@ -4569,15 +4600,15 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
 #[test]
 fn layout_spec_section_11_slice_skips_fenced_section_12_heading() {
     let spec = format!(
-        "# Layout\n\n## 11. Limits\n\n```\n## 12. Fake inside fence\n```\n\nOne slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). {ENCODE_SIDE_REFUSAL_SENTENCE}\n\n## 12. Next\n\nUnrelated.\n"
+        "# Layout\n\n## 11. Limits\n\n```\n## 12. Fake inside fence\n```\n\nThe `String` slot of each constraint enum item is charged. {ENCODE_SIDE_REFUSAL_SENTENCE}\n\n## 12. Next\n\nUnrelated.\n"
     );
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains(
-            "One slot is not yet charged: the `String` slot of each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open)."
+            "The `String` slot of each constraint enum item is charged."
         ),
-        "the section-11 slice must include the carve-out sentence past the fenced 12-heading line (row 1336)"
+        "the section-11 slice must include the slot sentence past the fenced 12-heading line (row 1336)"
     );
     assert_encode_side_refusal_pin(&flat);
     assert!(
@@ -5866,9 +5897,9 @@ fn mirror_attribution_pin_rejects_budget_whole_file_widening() {
 /// will count" -- was FALSE before row 1307 (the decoder counted three
 /// slot classes the encoder did not check) and is TRUE now that the arms
 /// exist; row 1307's pin covers the term-for-term phrase but not this
-/// sentence. The constraint-enum-item `String` slot stays uncharged on
-/// BOTH sides (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open), so it does not
-/// break the equality. (c) The `prepare_with_limits` rustdoc sentence --
+/// sentence. The constraint-enum-item `String` slot is charged on BOTH
+/// sides (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234), so it does not break
+/// the equality either. (c) The `prepare_with_limits` rustdoc sentence --
 /// "a strict-profile encoding is refused here instead of producing an
 /// image the strict decoder refuses" -- was FALSE before row 1307 (the
 /// round-3 F1 probe encoded Ok under strict) and is TRUE now; its

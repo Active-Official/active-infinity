@@ -5,8 +5,8 @@
 //! payload byte per use plus the record struct and tuple slots listed in
 //! `check_decoded_budget` — a string referenced by N nodes is charged N
 //! times, and a type-enum member is charged once per `SchemaField` that
-//! names the type. (The `String` slot of each constraint enum item is not
-//! yet charged: CAND-R2-INF-DEC-03-R3-F1-R1-F1, open.)
+//! names the type, and the `String` slot of each constraint enum item is
+//! charged per item (CAND-R2-INF-DEC-03-R3-F1-R1-F1).
 //! `validate_with(verify_canonical:false)` (no materialisation) is
 //! unaffected: every image refused here still validates under the lenient
 //! check, while default `validate()` refuses an over-budget bomb with
@@ -17,9 +17,9 @@
 //! accounting ever regresses to counting direct references only.
 
 use active_infinity::{
-    decode, decode_with, encode, encode_with_limits, validate, validate_with, DecodeOpts,
-    InfinityModule, InfinityView, Inode, InterpPart, Limits, NodeId, ProvEntry, ProvValue,
-    Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
+    decode, decode_with, encode, encode_with_limits, validate, validate_with, Constraint,
+    DecodeOpts, InfinityModule, InfinityView, Inode, InterpPart, Limits, NodeId, ProvEntry,
+    ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -1834,8 +1834,10 @@ fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
 // boundary (the charge trips only when the total EXCEEDS the budget), and
 // round-trips the boundary image through `decode_with` under the same
 // budget -- encode and decode charges are equal, not merely both over.
-// The constraint-enum-item `String` slot stays uncharged on BOTH sides
-// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open) and is not pinned here.
+// The constraint-enum-item `String` slot is charged on BOTH sides
+// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234) and is pinned by
+// `r2_inf_enc02_mirror1234_constraint_enum_slots_encode_refuses_tight_budget`
+// below, the same way the three mirror arms are.
 
 /// `Limits` identical to the default except for the decoded-bytes budget.
 fn with_decoded_budget(max_decoded_bytes: u64) -> Limits {
@@ -2190,6 +2192,202 @@ fn r2_inf_enc02_mirror1307_default_profile_enum_fanout_encode_refuses() {
         256 << 20,
         &format!("default encode must refuse {charge} bytes of type-enum member Strings"),
     );
+}
+
+/// One `Constrained` node (kind 17, ENUM) with `items` copies of the
+/// one-byte string `"a"`, targeting one `Null` node, as the root.
+fn constrained_enum_flood_module(items: usize) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let constrained = module.push(Inode::Constrained {
+        target: null,
+        constraint: Constraint::Enum(vec!["a".to_string(); items]),
+    });
+    module.set_root(Some(constrained));
+    module
+}
+
+/// The `constrained_enum_flood_module` image, encoded under the default
+/// budget: the post-fix charge for 1,048,576 items is far under the 256 MiB
+/// default on every target, so plain `encode` builds it.
+fn constrained_enum_flood_image(items: usize) -> Vec<u8> {
+    encode(&constrained_enum_flood_module(items)).expect("encode constrained-enum module")
+}
+
+/// Constraint enum items in a decoded module.
+fn count_constraint_enum_items(module: &InfinityModule) -> usize {
+    let mut items = 0usize;
+    for node in module.nodes() {
+        if let Inode::Constrained {
+            constraint: Constraint::Enum(values),
+            ..
+        } = node
+        {
+            items += values.len();
+        }
+    }
+    items
+}
+
+#[test]
+fn r2_dec03r3_f1r1_f1_constraint_enum_slots_refuse_one_byte_flood() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH, row 1234; review of the 1027 fix,
+    // finding 1): one Constrained node (kind 17, ENUM) with 1,048,576
+    // one-byte enum items. Pre-fix `check_decoded_budget` charged only the
+    // item text -- 1,048,576 bytes, exactly the 1 MiB budget, and the charge
+    // trips only when the total EXCEEDS the budget, so the image decoded
+    // while materialising one `String` slot per item on top of the text.
+    // Post-fix each item charges `size_of::<String>()` on top of its text.
+    //
+    // NOTE on the profile: the node count leg (max_nodes 1<<22) and the aux
+    // count leg (max_aux 1<<24) both admit the fixture, so the plain 1 MiB
+    // profile reaches the decoded-budget leg directly. The fixture charges
+    // nothing else: the Constrained node is the root (no Array children),
+    // the target Null charges 0, and there are no bindings, annotations,
+    // provenance or extensions.
+    let image = constrained_enum_flood_image(1_048_576);
+    assert!(
+        image.len() < 9_000_000,
+        "image must stay small: {}",
+        image.len()
+    );
+    validate(&image).expect("the image is structurally valid");
+    // Flood refusal, lenient path: 1,048,576 x (size_of::<String>() + 1)
+    // bytes under a 1 MiB budget.
+    let err = assert_refuses(
+        decode_with(&image, with_budget(1 << 20)),
+        "a 1 MiB budget must refuse 1,048,576 x (size_of::<String>() + 1) bytes of constraint enum-item Strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // The canonical proof path refuses under the same budget too.
+    let canonical_opts = DecodeOpts {
+        limits: Limits {
+            max_decoded_bytes: 1 << 20,
+            ..Limits::default()
+        },
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    let err = assert_refuses(
+        decode_with(&image, canonical_opts),
+        "a 1 MiB budget with verify_canonical must refuse 1,048,576 x (size_of::<String>() + 1) bytes of constraint enum-item Strings",
+    );
+    assert_limit(&err);
+    assert!(
+        err.to_string().contains("decoded bytes"),
+        "the refusal must name the decoded-bytes budget, got {err}"
+    );
+    // Exact boundary: the charge is derived from size_of, not hard-coded
+    // (row 1319): 1,048,576 x (size_of::<String>() + 1). A budget of exactly
+    // that admits (the charge trips only when the total EXCEEDS the budget);
+    // one byte less refuses.
+    let charge = 1_048_576u64 * (std::mem::size_of::<String>() as u64 + 1);
+    let decoded = decode_with(&image, with_budget(charge)).expect(
+        "a charge-byte budget must admit exactly 1,048,576 x (size_of::<String>() + 1) bytes",
+    );
+    assert_eq!(count_constraint_enum_items(&decoded), 1_048_576);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(charge - 1)),
+        "a charge-minus-one budget must refuse 1,048,576 x (size_of::<String>() + 1) bytes of constraint enum-item Strings",
+    ));
+    // ... and the no-opts/default path still succeeds: the charge is far
+    // under the 256 MiB default budget.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    assert_eq!(count_constraint_enum_items(&decoded), 1_048_576);
+}
+
+#[test]
+fn r2_dec03r3_f1r1_f1_constraint_enum_slots_boundary_pins_slot_charge() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH, row 1234) + row 1443 (LOW): the
+    // boundary test the row-1342 review found missing -- an `Enum`
+    // constraint of N EMPTY items whose accepted charge is exactly the
+    // text-only total (0). Pre-fix the slot was uncharged, so any budget
+    // admitted; post-fix each empty item charges one `String` slot, so the
+    // exact slot charge admits and one byte less refuses, on BOTH sides.
+    // The fixture charges nothing else (root Constrained node, Null target).
+    let items = 1_000usize;
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let constrained = module.push(Inode::Constrained {
+        target: null,
+        constraint: Constraint::Enum(vec![String::new(); items]),
+    });
+    module.set_root(Some(constrained));
+    let charge = items as u64 * std::mem::size_of::<String>() as u64;
+    // Decode side: the exact slot charge admits, one byte less refuses.
+    let image = encode(&module).expect("encode empty-item constrained-enum module");
+    let decoded = decode_with(&image, with_budget(charge)).expect(
+        "a charge-byte budget must admit exactly 1,000 empty enum items x size_of::<String>()",
+    );
+    assert_eq!(count_constraint_enum_items(&decoded), items);
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(charge - 1)),
+        "a charge-minus-one budget must refuse 1,000 empty enum items x size_of::<String>()",
+    ));
+    // Encode side: the same boundary, under the same Limits profile.
+    encode_with_limits(&module, with_decoded_budget(charge)).expect(
+        "a charge-byte budget must admit exactly 1,000 empty enum items x size_of::<String>() at encode",
+    );
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        "a charge-minus-one budget must refuse 1,000 empty enum items x size_of::<String>() at encode",
+    );
+}
+
+#[test]
+fn r2_inf_enc02_mirror1234_constraint_enum_slots_encode_refuses_tight_budget() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH, row 1234): `Inode::Constrained`
+    // charged enum-item text only at encode, so 1,048,576 one-byte items
+    // charged 1,048,576 bytes -- exactly the 1 MiB budget, admitted -- while
+    // `decode_with` post-fix charges one `String` slot per item on top of
+    // the text. Same fixture as
+    // `r2_dec03r3_f1r1_f1_constraint_enum_slots_refuse_one_byte_flood`,
+    // asserted here on the ENCODE side under the SAME 1 MiB profile, plus
+    // the exact boundary and the decode round-trip under the same budget,
+    // so the encode charge is pinned equal to the decode charge, not merely
+    // over. The 1 MiB leg holds on every target: the derived charge is at
+    // least 13 x 1,048,576 bytes (`size_of::<String>()` is at least 12).
+    let module = constrained_enum_flood_module(1_048_576);
+    let charge = 1_048_576u64 * (std::mem::size_of::<String>() as u64 + 1);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(1 << 20)),
+        1 << 20,
+        &format!(
+            "a 1 MiB budget must refuse {charge} bytes of constraint enum-item Strings at encode"
+        ),
+    );
+    // Exact boundary: the derived charge admits, one byte less refuses.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit exactly 1,048,576 x ({} + 1) bytes at encode",
+        std::mem::size_of::<String>()
+    );
+    let image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    let admit_decode_msg = format!(
+        "a {charge}-byte budget must admit exactly 1,048,576 x ({} + 1) bytes at decode",
+        std::mem::size_of::<String>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_decode_msg);
+    assert_eq!(count_constraint_enum_items(&decoded), 1_048_576);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of constraint enum-item Strings at encode",
+            charge - 1
+        ),
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of constraint enum-item Strings at decode",
+            charge - 1
+        ),
+    ));
 }
 
 #[test]

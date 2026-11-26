@@ -2652,3 +2652,101 @@ fn r2_inf_enc02_at_ceiling_promotion_overflow_cyclic_refused_cycle() {
         encode(&m).expect_err("R2-INF-ENC-02: the cycle must refuse under the defaults too");
     assert_eq!(error.code(), "infinity/cycle", "{error:?}");
 }
+
+/// A 150-deep array chain whose leaf Null carries a Constraint annotation
+/// whose expression is the root: the annotation edge leaf -> root closes
+/// the content loop root -> ... -> leaf, so the module is cyclic AND
+/// deeper than any small `max_depth`. 150 nodes, leaf depth 150.
+fn deep_cycle_chain() -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let leaf = m.push(Inode::Null);
+    let mut cur = leaf;
+    for _ in 0..149 {
+        cur = m.push(Inode::Array {
+            elements: vec![cur],
+        });
+    }
+    m.set_root(Some(cur));
+    m.annotate(
+        leaf,
+        AnnotationKind::Constraint {
+            source: "true".to_string(),
+            expr: cur,
+        },
+    );
+    m
+}
+
+#[test]
+fn r2_inf_enc02_first_failing_check_keeps_its_code_mixed_nodes_depth() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (LOW, row 1365): layout.md section
+    // 11 used to state unconditionally that a module deeper than the
+    // caller's ceiling "is refused at encode with `infinity/depth`". That
+    // holds only when depth is the first violated check: in
+    // `validate_structure` (src/ir.rs) the `max_nodes` check runs before
+    // `check_depth`, and reachability (`encode.rs`) and cycles
+    // (`check_acyclic`) run first too. A 101-node chain 101 deep under
+    // Limits { max_nodes: 100, max_depth: 100 } violates BOTH ceilings, so
+    // the refusal is `infinity/limit` (kind "nodes"), not
+    // `infinity/depth` -- the row's exact probe parameters (F2-verified at
+    // row 1313, 2 passed; re-verified live pre-edit, 3 passed in
+    // scratch/doc1365/probe.log). Control: the same chain under
+    // Limits { max_nodes: 1000, max_depth: 100 } violates depth only, so it
+    // IS `infinity/depth` -- proving the fixture really is past the depth
+    // ceiling and the nodes win is the ordering, not the shape.
+    let m = array_chain(100);
+    assert_eq!(
+        m.node_count(),
+        101,
+        "R2-INF-ENC-02: the mixed fixture must hold 101 nodes"
+    );
+    let mixed = Limits {
+        max_nodes: 100,
+        max_depth: 100,
+        ..Default::default()
+    };
+    expect_limit(encode_with_limits(&m, mixed), "nodes", 100);
+    let depth_only = Limits {
+        max_nodes: 1000,
+        max_depth: 100,
+        ..Default::default()
+    };
+    expect_depth(encode_with_limits(&m, depth_only), 100);
+}
+
+#[test]
+fn r2_inf_enc02_first_failing_check_keeps_its_code_deep_cycle() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F1 (LOW, row 1365): the same
+    // first-failing-check rule for cycles -- a 150-deep cyclic chain under
+    // Limits { max_nodes: 1000, max_depth: 100 } violates depth, but the
+    // cycle veto (`check_acyclic`, src/ir.rs) runs before `check_depth` in
+    // `validate_structure`, so the refusal is `infinity/cycle`, not
+    // `infinity/depth`. The helper closes the loop with an annotation edge
+    // (leaf -> root), the same construction as
+    // `promotion_overflow_cycle_module` above. Control: the same cycle
+    // refuses under the defaults too -- the cycle, not the ceiling, is the
+    // refusal.
+    let m = deep_cycle_chain();
+    assert_eq!(
+        m.node_count(),
+        150,
+        "R2-INF-ENC-02: the deep-cycle fixture must hold 150 nodes"
+    );
+    let error = encode_with_limits(
+        &m,
+        Limits {
+            max_nodes: 1000,
+            max_depth: 100,
+            ..Default::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: the deep cyclic chain must refuse");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+    assert!(
+        matches!(error, Error::Cycle { .. }),
+        "R2-INF-ENC-02: the deep-cycle refusal must be Error::Cycle, got {error:?}"
+    );
+    let error =
+        encode(&m).expect_err("R2-INF-ENC-02: the deep cycle must refuse under the defaults too");
+    assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+}

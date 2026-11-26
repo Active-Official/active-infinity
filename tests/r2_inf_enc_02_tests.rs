@@ -51,7 +51,9 @@ use active_infinity::stream::{
 };
 
 /// Assert `result` is the `Limit` refusal for `kind` / `limit`.
-fn expect_limit(result: Result<Vec<u8>, Error>, kind: &str, limit: u64) {
+/// Generic over the `Ok` type: `decode`'s `InfinityModule` is not `Debug`,
+/// so the failure arms print only the `Error`, never the `Ok` value.
+fn expect_limit<T>(result: Result<T, Error>, kind: &str, limit: u64) {
     match result {
         Err(Error::Limit {
             kind: got_kind,
@@ -60,7 +62,8 @@ fn expect_limit(result: Result<Vec<u8>, Error>, kind: &str, limit: u64) {
             assert_eq!(got_kind, kind, "R2-INF-ENC-02: wrong limit kind");
             assert_eq!(got_limit, limit, "R2-INF-ENC-02: wrong limit for kind {kind}");
         }
-        other => panic!("R2-INF-ENC-02: expected Error::Limit {{ kind: {kind:?}, limit: {limit} }}, got {other:?}"),
+        Err(other) => panic!("R2-INF-ENC-02: expected Error::Limit {{ kind: {kind:?}, limit: {limit} }}, got {other:?}"),
+        Ok(_) => panic!("R2-INF-ENC-02: expected Error::Limit {{ kind: {kind:?}, limit: {limit} }}, got Ok"),
     }
 }
 
@@ -2231,6 +2234,17 @@ fn r2_inf_enc02_small_limits_promotion_ordering_depth_before_nodes() {
         "nodes",
         8,
     );
+    // CAND-R2-INF-ENC-02-R3-DOC2-R1-F2 (LOW, row 1351): the documented
+    // sentence's second half -- the same 9-node image must refuse at
+    // decode and at validate under the same shallow limits, with the
+    // same kind/limit, not only at encode. `bytes` is the default-limits
+    // encoding of the ordering module, asserted above to hold 9 nodes.
+    let shallow_opts = DecodeOpts {
+        limits: shallow,
+        ..Default::default()
+    };
+    expect_limit(decode_with(&bytes, shallow_opts), "nodes", 8);
+    expect_limit(validate_with(&bytes, shallow_opts), "nodes", 8);
     // Deep: BOTH ceilings are exceeded (9 nodes > 8, depth 5 > 4), so the
     // post-promotion depth sweep fires first with Error::Depth, not kind
     // "nodes" -- the row's exact counterexample parameters.

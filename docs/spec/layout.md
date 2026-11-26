@@ -1138,10 +1138,12 @@ encodes even though the default decoder refuses it. Canonicalization
 may add up to one
 node per interpolated locator part (promotion, §6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
-(kind "nodes"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when no other
-ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth`
-instead. This encoder produces no such image; an otherwise-conforming foreign image with that count is refused by the
-validator with `infinity/limit` (kind "nodes").
+(kind "nodes"), by `check_prepared_limits` on the prepared counts
+(R2-INF-ENC-02) -- when the module is otherwise valid and no earlier veto
+fires, and no other ceiling is exceeded, since the post-promotion depth
+sweep runs first and may report `infinity/depth` instead. This encoder
+produces no such image; an otherwise-conforming foreign image with that
+count is refused by the validator with `infinity/limit` (kind "nodes").
 
 The annotation ordering pass has its own fixed per-pass work budget
 (`MAX_KEY_WORK_BYTES`, 80 MiB, refused with `infinity/limit` under the
@@ -1153,10 +1155,10 @@ across walks through a pass memo capped at 1 MiB of stored digests
 un-memoised nodes, charged to the same budget (rework 4 finding #3).
 The budget is calibrated (see §6 step 3), not derived from `Limits` --
 `encode` takes `EncodeOpts`, not `Limits` (the caller-limits entry
-point is `encode_with_limits`), and `prepare()` uses
-`Limits::default()` -- so raising `Limits` does not raise it, and a
-module refused under this kind is refused even though its strings
-and total bytes are inside `Limits`.
+points are `encode_with_limits` and `encode_into_with_limits`), and
+`prepare()` uses `Limits::default()` -- so raising `Limits` does not
+raise it, and a module refused under this kind is refused even though
+its strings and total bytes are inside `Limits`.
 
 ---
 

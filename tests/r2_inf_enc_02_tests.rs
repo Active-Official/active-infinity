@@ -783,6 +783,7 @@ fn r2_inf_enc02_duplicate_annotations_deduped_before_max_annotations() {
     // therefore encode `Ok` with a 1-entry emitted table; a decoded
     // image can never carry duplicates, so this pins a local-caller-cost
     // property only.
+    assert!(Limits::strict().max_annotations < 5000);
     let mut m = InfinityModule::new();
     let node = m.push(Inode::Null);
     m.set_root(Some(node));

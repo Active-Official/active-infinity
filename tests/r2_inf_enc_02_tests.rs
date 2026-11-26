@@ -39,6 +39,7 @@
 //! fails loudly at the count assertion, not at a confusing limit
 //! assertion.
 
+use active_infinity::layout::{Header, DIALECT_HASH_GOLDEN, FORMAT_MAJOR, FORMAT_MINOR};
 use active_infinity::{
     decode, decode_with, encode, encode_into_with_limits, encode_with_limits, hash_image, validate,
     validate_with, AnnotationKind, Constraint, DecodeOpts, Error, InfinityModule, Inode,
@@ -2390,5 +2391,105 @@ fn r2_inf_enc02_table_fields_vs_string_bytes_first_kind_differs() {
         ),
         "fields",
         50,
+    );
+}
+
+/// The row-1359 fixture: a current-format, current-dialect image of the
+/// 3-node promotion-growth module (`promotion_growth_module` above:
+/// Interpolate + SecretRef + Array root) stored UNPROMOTED, built with the
+/// promotion-disabled derivative encoder (same method as the Shape B fixture
+/// in tests/dialect_version_tests.rs and the fragment-scan proof fixture in
+/// tests/r2_inf_canon03_nf_r1_f1_r1_l6_tests.rs). Content hash pinned; any
+/// byte change to the fixture fails here first.
+const UNPROMOTED_NODES_FIXTURE: &[u8] =
+    include_bytes!("fixtures/enc02-r3-doc3-r1-f1-unpromoted-nodes.ainf");
+
+#[test]
+fn r2_inf_enc02_unpromoted_locator_node_ceiling_proof_refuses_nodes() {
+    // CAND-R2-INF-ENC-02-R3-DOC3-R1-F1 (LOW, row 1359): layout.md section 6
+    // used to state unconditionally that "an image admitted under raised
+    // ceilings is not refused by its own proof". Counterexample (b): a
+    // foreign unpromoted-locator image with K nodes is admitted under
+    // max_nodes=K, but prepare() appends Secret children and the proof
+    // re-encode is refused by check_prepared_limits with "nodes"
+    // (src/canonical.rs:1370-1383). The fixture holds exactly 3 stored
+    // nodes -- asserted through the lenient decode first, so a wrong-shape
+    // fixture fails loudly at the count assertion, not at a confusing limit
+    // assertion -- and promotion appends 2 Secret nodes (one per literal
+    // part), so the prepared module holds 5.
+    let header = Header::parse(UNPROMOTED_NODES_FIXTURE).expect("the fixture header parses");
+    assert_eq!(
+        (header.major, header.minor),
+        (FORMAT_MAJOR, FORMAT_MINOR),
+        "the fixture is the current format"
+    );
+    assert_eq!(
+        header.dialect_hash, DIALECT_HASH_GOLDEN,
+        "the fixture carries the current dialect"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(UNPROMOTED_NODES_FIXTURE).expect("hash the fixture")
+        ),
+        "df040789a35bd12d105cb2927322d1b541f63b9eed44ce0273b6108f3956c5cc",
+        "the fixture bytes hash to the pinned content hash"
+    );
+    // Growth proven on the current encoder: the same module encodes to
+    // 5 nodes (3 + 2 promoted Secrets), so the proof's refusal is the
+    // promotion growth, not the stored shape.
+    let promoted =
+        encode(&promotion_growth_module()).expect("the growth module fits the default limits");
+    assert_eq!(
+        span_count(&promoted, Section::Nodes),
+        5,
+        "the growth module must emit 5 nodes (3 + 2 promoted Secrets)"
+    );
+    // Admitted: lenient validation and decode under max_nodes=3 accept
+    // the 3-node image (structure only; the proof is off).
+    let admitted = Limits {
+        max_nodes: 3,
+        ..Limits::default()
+    };
+    validate_with(
+        UNPROMOTED_NODES_FIXTURE,
+        DecodeOpts {
+            limits: admitted,
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("lenient validation must admit the 3-node unpromoted image under max_nodes=3");
+    let decoded = decode_with(
+        UNPROMOTED_NODES_FIXTURE,
+        DecodeOpts {
+            limits: admitted,
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("lenient decode must admit the 3-node unpromoted image under max_nodes=3");
+    assert_eq!(
+        decoded.node_count(),
+        3,
+        "the fixture holds the 3-node unpromoted module"
+    );
+    // Refused by its own proof: the proof re-encodes under the same
+    // max_nodes=3, promotion appends 2 Secret nodes (5 > 3), and
+    // check_prepared_limits refuses kind "nodes" -- propagated as
+    // infinity/limit by the proof (src/validate.rs:194-203), never
+    // infinity/not-canonical.
+    let proof_opts = DecodeOpts {
+        limits: admitted,
+        ..DecodeOpts::default()
+    };
+    expect_limit(
+        validate_with(UNPROMOTED_NODES_FIXTURE, proof_opts),
+        "nodes",
+        3,
+    );
+    expect_limit(
+        decode_with(UNPROMOTED_NODES_FIXTURE, proof_opts),
+        "nodes",
+        3,
     );
 }

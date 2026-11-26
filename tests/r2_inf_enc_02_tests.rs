@@ -150,6 +150,48 @@ fn shape_b_small_module() -> InfinityModule {
     module
 }
 
+/// A chain of `arrays` nested `Array` nodes ending in one `Null` leaf,
+/// with the root annotated: `arrays + 1` nodes, leaf depth `arrays + 1`.
+/// The annotation makes the ordering pass render the root subject's
+/// content key -- the fixture for the render-stack valve (row 1366).
+fn annotated_array_chain(arrays: usize) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut cur = module.push(Inode::Null);
+    for _ in 0..arrays {
+        cur = module.push(Inode::Array {
+            elements: vec![cur],
+        });
+    }
+    module.set_root(Some(cur));
+    module.annotate(cur, AnnotationKind::Intent("row 1366".to_string()));
+    module
+}
+
+/// Shape B at full scale: a chain whose deepest node is a `SecretRef`
+/// to a literal-only `Interpolate`. Input depth `depth`; promotion
+/// grows a `Secret` child under the `Interpolate`, so the encoded
+/// depth is `depth + 1`.
+fn shape_b_chain(depth: usize) -> InfinityModule {
+    assert!(
+        depth >= 2,
+        "R2-INF-ENC-02: Shape B needs at least the SecretRef and the Interpolate"
+    );
+    let mut module = InfinityModule::new();
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("hunter-2".to_string())],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let mut cur = secret_ref;
+    for _ in 0..depth - 2 {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    module
+}
+
 // ---- The finding's vectors, at their real default ceilings -----------
 
 #[test]
@@ -2749,4 +2791,97 @@ fn r2_inf_enc02_first_failing_check_keeps_its_code_deep_cycle() {
     let error =
         encode(&m).expect_err("R2-INF-ENC-02: the deep cycle must refuse under the defaults too");
     assert_eq!(error.code(), "infinity/cycle", "{error:?}");
+}
+
+#[test]
+fn r2_inf_enc02_annotated_70k_chain_at_raised_ceiling_hits_render_stack_valve() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F2 (LOW, row 1366): the "still
+    // encodes" sentence is false for in-profile modules -- a 70,000-deep
+    // nested Array chain annotated at the root, under `max_depth:
+    // 100,000`, is inside the caller's ceiling, but the
+    // annotation-ordering pass renders the root subject's content key
+    // and the fixed 65,536-entry render-stack valve trips, so the
+    // encode is refused with `infinity/limit` (kind "annotation key
+    // render stack", limit 65,536). The valve is NOT scaled to
+    // `limits.max_depth` (coordinator decision: documentation route).
+    // Controls: the same chain unannotated encodes under the same
+    // ceiling (the refusal is the annotation-key render, not depth),
+    // and a 30,000-deep annotated chain encodes (about two stack
+    // entries per level, ~60,000 < 65,536 -- below the valve).
+    let m = annotated_array_chain(69_999);
+    assert_eq!(
+        m.node_count(),
+        70_000,
+        "R2-INF-ENC-02: the annotated fixture must hold 70,000 nodes"
+    );
+    expect_limit(
+        encode_with_limits(
+            &m,
+            Limits {
+                max_depth: 100_000,
+                ..Limits::default()
+            },
+        ),
+        "annotation key render stack",
+        65_536,
+    );
+    let m = array_chain(69_999);
+    encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 100_000,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: the unannotated 70k chain fits max_depth 100,000");
+    let m = annotated_array_chain(29_999);
+    assert_eq!(
+        m.node_count(),
+        30_000,
+        "R2-INF-ENC-02: the annotated control must hold 30,000 nodes"
+    );
+    encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 100_000,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: the annotated 30k chain fits the render-stack valve");
+}
+
+#[test]
+fn r2_inf_enc02_shape_b_at_raised_ceiling_refused_depth() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F2 (LOW, row 1366): Shape B at the
+    // ceiling -- input depth 8192, `max_depth: 8192`. Promotion adds a
+    // Secret child under the Interpolate, so the encoded depth is 8193
+    // and the encode is refused with `infinity/depth` limit 8192, even
+    // though the INPUT depth is within the caller's ceiling: the
+    // ceiling binds the post-promotion depth. Control: the same shape
+    // fits `max_depth: 8193`, so the refusal is the +1 promotion
+    // growth, not the shape itself.
+    let m = shape_b_chain(8192);
+    assert_eq!(
+        m.node_count(),
+        8192,
+        "R2-INF-ENC-02: the Shape B fixture must hold 8192 nodes"
+    );
+    expect_depth(
+        encode_with_limits(
+            &m,
+            Limits {
+                max_depth: 8192,
+                ..Limits::default()
+            },
+        ),
+        8192,
+    );
+    encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 8193,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: Shape B at 8192 fits max_depth 8193");
 }

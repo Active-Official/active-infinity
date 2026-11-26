@@ -5152,6 +5152,9 @@ fn layout_spec_rejects_the_unconditional_raised_ceilings_absolute() {
 /// untouched: its two substrings survive the reword byte-identical.
 /// (The 128-edge-cap and total-bytes wordings in the same paragraph are
 /// other rows' territory and are not pinned here.)
+/// The negative pin below asserts the old sentence's stem is absent, so
+/// re-adding the old sentence next to the new wording fails this gate
+/// (row 1363, first fix of CAND-R2-INF-ENC-02-R3-DOC4-R1-F2).
 #[test]
 fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -5171,6 +5174,10 @@ fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
         .count(),
         1,
         "layout spec section 6 must state that the max_annotations ceiling applies to the canonical annotation table (CAND-R2-INF-ENC-02-R3-DOC4)"
+    );
+    assert!(
+        !flat.contains("a module past the caller's `max_annotations` ceiling"),
+        "layout spec section 6 must not restate the old sentence that a module past the caller's `max_annotations` ceiling is refused at encode (CAND-R2-INF-ENC-02-R3-DOC4-R1-F2)"
     );
 }
 

@@ -4878,10 +4878,14 @@ fn layout_spec_states_the_caller_limits_entry_points_in_section_11() {
 /// docs/spec/layout.md section 6 -- the node ceiling is the default
 /// `Limits::max_nodes` on the default path and `encode_with_limits`
 /// enforces the caller's `Limits::max_nodes` instead -- occur once in
-/// the step-5 sentence (:770-776, "The fragment list is capped too,
-/// and encode is bounded on top of the veto: ...") and once in the
-/// section 6.1 sentence (:829-835, "Encode itself is bounded the same
-/// way: ..."). The old pin counted the bare parenthetical over the
+/// the step-5 host sentence ("The fragment list is capped too, and
+/// encode is bounded on top of the veto: ...", step 5 slice) and once
+/// in the section 6.1 host sentence ("Encode itself is bounded the
+/// same way: ...", section 6.1 slice). Line numbers are deliberately
+/// not cited: they rot on every spec re-wrap (row 1360 -- the range
+/// row 1356 wrote for the 6.1 sentence went stale when row 1359
+/// re-wrapped the proof sentence). The old pin counted the bare
+/// parenthetical over the
 /// section-6 slice, which is position-blind: deleting the step-5
 /// occurrence and pasting the same phrase under 6.1 or 6.2 still
 /// counted 2 (proven by the row-1356 step-zero probe). The pin now

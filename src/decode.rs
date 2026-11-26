@@ -145,9 +145,9 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 ///
 /// Every payload byte `decode_validated` is about to clone as owned data is
 /// charged here, per use, before any cloning happens, and every record struct
-/// or tuple slot listed below is charged on top of its payload — with one
-/// exception: the `String` slot of each constraint enum item is not yet
-/// charged (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). A string referenced by N
+/// or tuple slot listed below is charged on top of its payload, including the
+/// `String` slot of each constraint enum item, charged per item
+/// (CAND-R2-INF-DEC-03-R3-F1-R1-F1). A string referenced by N
 /// nodes is charged N times, a blob payload once per `Blob` node that carries
 /// it, a named unit once per `Quantity` node, a type-enum member once per
 /// `SchemaField` that names the type (the type table is an indirection the
@@ -163,7 +163,8 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// `size_of::<String>()` per referencing `SchemaField`, each binding
 /// charges `size_of::<(&str, NodeId)>()` plus `size_of::<(String, NodeId)>()`,
 /// and each Interpolate part charges `size_of::<InterpPart>()` on top of its
-/// literal text: a
+/// literal text, and each constraint enum item charges `size_of::<String>()`
+/// on top of its text: a
 /// record with no string payload (`AiImmutable`, `Int`/`Flag`/`Hash`, an
 /// empty extension payload, an empty field name, an empty enum member)
 /// still allocates a full
@@ -183,7 +184,9 @@ pub fn decode_validated(validated: &Validated<'_>) -> Result<InfinityModule> {
 /// 0-byte charge) the same until CAND-R2-INF-DEC-03-R3-F2-CHILDREN,
 /// and one Interpolate node with 65,536 `Expr` parts (1,572,864 bytes of
 /// parts Vec on 64-bit under a 0-byte charge) the same until
-/// CAND-R2-INF-DEC-03-R3-F2-PARTS.
+/// CAND-R2-INF-DEC-03-R3-F2-PARTS, and one Constrained node with 1,048,576
+/// one-byte enum items (one `String` slot per item on top of a one-byte
+/// per-item text charge) the same until CAND-R2-INF-DEC-03-R3-F1-R1-F1.
 /// This intentionally diverges from
 /// `InfinityModule::decoded_payload_bytes` (`src/ir.rs`), which counts
 /// payload bytes only: the budget bounds materialised memory including
@@ -336,6 +339,18 @@ fn check_decoded_budget(validated: &Validated<'_>) -> Result<()> {
                         || tag == crate::layout::AUX_CONSTRAINT_PATTERN
                         || tag == crate::layout::AUX_CONSTRAINT_CUSTOM
                     {
+                        // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH): every enum
+                        // item materialises one `String` in the `Vec<String>`
+                        // `decode_constraint` builds, charged at
+                        // `size_of::<String>()` per item on top of the item
+                        // text. Charging only the text let one Constrained
+                        // node with 1,048,576 one-byte items pass a 1 MiB
+                        // budget while materialising one `String` slot per
+                        // item. Pattern/custom payloads are single `String`s,
+                        // not Vec elements, so they carry no slot charge.
+                        if tag == crate::layout::AUX_CONSTRAINT_ENUM_ITEM {
+                            charge(&mut total, size_of::<String>() as u64)?;
+                        }
                         charge(&mut total, validated.string(value)?.len() as u64)?;
                     }
                 }
@@ -622,7 +637,17 @@ fn decode_constraint(
 ) -> Result<Constraint> {
     let mut min = None;
     let mut max = None;
-    let mut items = Vec::new();
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH) + CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R1-RES2
+    // (LOW, row 1347): reserve exactly the aux count, so the allocation
+    // matches the per-item slot charge in `check_decoded_budget` one-for-one.
+    // For an ENUM constraint every aux record is an enum item (the validator
+    // refuses any other tag for that kind, src/validate.rs), so capacity ==
+    // item count exactly; for the other kinds `items` stays empty and the
+    // reservation is at most the aux count. `len` is bounded by the aux
+    // table, so the reservation cannot exceed `max_aux` entries. Without the
+    // reservation, doubling growth retains capacity up to ~2x the item count
+    // on top of the charged text.
+    let mut items = Vec::with_capacity(len as usize);
     let mut pattern = None;
     let mut custom = None;
     let end = node_range_end(start, len, id.0)?;

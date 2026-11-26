@@ -2752,15 +2752,14 @@ impl InfinityModule {
     /// provenance entry (R2-INF-DEC-03 rework 2, F1), one `(u64, Vec<u8>)`
     /// tuple per extension, one `(String, NodeId)` tuple per table or
     /// schema-table field, one `NodeId` per array child, one `InterpPart` per
-    /// Interpolate part, one `String` slot per type-enum member per referencing
-    /// `SchemaField`, and one `(&str, NodeId)` tuple plus one `(String, NodeId)`
-    /// tuple per binding (charged at their `size_of`) — a record
-    /// with no string payload still allocates a full struct or tuple, so the
-    /// budget bounds materialised memory and this function measures payload.
-    /// One slot is not yet charged by the budget either: the `String` slot of
-    /// each constraint enum item (CAND-R2-INF-DEC-03-R3-F1-R1-F1, open). Do not
-    /// "fix" the difference by adding struct costs here: the stream delta
-    /// charge needs a pure length sum.
+    /// Interpolate part, the `String` slot of each constraint enum item
+    /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1), one `String` slot per type-enum
+    /// member per referencing `SchemaField`, and one `(&str, NodeId)` tuple
+    /// plus one `(String, NodeId)` tuple per binding (charged at their
+    /// `size_of`) — a record with no string payload still allocates a full
+    /// struct or tuple, so the budget bounds materialised memory and this
+    /// function measures payload. Do not "fix" the difference by adding
+    /// struct costs here: the stream delta charge needs a pure length sum.
     ///
     /// The string-carrying arms mirror `Inode::strings` plus the cases it
     /// does not cover (`Quantity` units, `Secret` bytes, `Blob` payloads,

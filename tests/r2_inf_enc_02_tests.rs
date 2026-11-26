@@ -2241,3 +2241,74 @@ fn r2_inf_enc02_small_limits_promotion_ordering_depth_before_nodes() {
     };
     expect_depth(encode_with_limits(&promotion_ordering_module(), deep), 4);
 }
+
+#[test]
+fn r2_inf_enc02_foreign_nine_node_image_total_bytes_before_nodes() {
+    // CAND-R2-INF-ENC-02-R3-DOC2-R1-F1 (LOW, row 1350): layout.md section 11
+    // used to state unconditionally that "a foreign image with that count is
+    // refused by the validator with `infinity/limit` (kind "nodes")". The
+    // validator refuses before the node count in other cases:
+    // `Validated::new` returns `DialectMismatch` (src/validate.rs:70-71)
+    // before anything else, and the total-byte ceiling returns kind
+    // "total bytes" (src/validate.rs:74-79) before `validate_counts`
+    // (src/validate.rs:80, nodes first at :3127-3128). The corrected
+    // wording scopes the claim to an otherwise-conforming foreign image.
+    // Both halves are pinned here on the row-1308 9-node image, decoded
+    // with `verify_canonical: false` so the refusal under test is the
+    // validator's, not the canonical proof's.
+    let bytes = encode_with_limits(&promotion_ordering_module(), Limits::default())
+        .expect("the ordering module fits the default limits");
+    assert_eq!(
+        span_count(&bytes, Section::Nodes),
+        9,
+        "the ordering module must emit 9 nodes (8 + 1 promoted Secret)"
+    );
+    // Otherwise-conforming: only the node count is exceeded (9 nodes > 8),
+    // so the refusal is kind "nodes".
+    let nodes_only = Limits {
+        max_nodes: 8,
+        ..Limits::default()
+    };
+    match decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: nodes_only,
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    ) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "nodes");
+            assert_eq!(limit, 8);
+        }
+        other => panic!(
+            "R2-INF-ENC-02: the otherwise-conforming 9-node image must refuse with nodes/8, got {other:?}"
+        ),
+    }
+    // The same image under the same max_nodes 8, but with the buffer one
+    // byte past the total-byte ceiling, is refused with kind "total bytes"
+    // -- the total-byte check (src/validate.rs:74-79) runs before
+    // `validate_counts` (src/validate.rs:80).
+    let total_bytes = Limits {
+        max_nodes: 8,
+        max_total_bytes: (bytes.len() - 1) as u64,
+        ..Limits::default()
+    };
+    match decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: total_bytes,
+            verify_canonical: false,
+            ..DecodeOpts::default()
+        },
+    ) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "total bytes");
+            assert_eq!(limit, (bytes.len() - 1) as u64);
+        }
+        other => panic!(
+            "R2-INF-ENC-02: the 9-node image one byte past max_total_bytes must refuse with total bytes/{}, got {other:?}",
+            bytes.len() - 1
+        ),
+    }
+}

@@ -4205,8 +4205,8 @@ const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slo
 /// The node-arena caveat is pinned the same way
 /// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3, row 1323): the
 /// `max_decoded_bytes` sentence must state the bound is the ceiling plus
-/// the node arena, so a peer reading only section 11 does not overestimate
-/// the anti-amplification bound. The caveat is a separate sentence, not an
+/// the node arena, so a peer reading only section 11 does not underestimate
+/// the memory bound. The caveat is a separate sentence, not an
 /// insertion into the cap sentence: review round 1 showed appending "plus
 /// the node arena" inside "caps the bytes ... charged per use" reads as the
 /// arena being inside the cap and charged, which is false -- the arena is
@@ -4218,6 +4218,12 @@ const CARVE_OUT_ADJACENCY: &str = "One slot is not yet charged: the `String` slo
 /// and asserts it contains no "arena" (review round 2, F3: a literal
 /// negative pin admitted other placements), and pins the separation clause
 /// immediately after the cap sentence.
+/// Row 1349 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F3, LOW):
+/// the caveat used to give the arena only as "`max_nodes` entries", so a
+/// peer could not compute the bound in bytes; the sentence now states the
+/// per-entry `size_of::<Inode>()` (104 B on 64-bit, architecture-dependent).
+/// The rationale above said "overestimate"; adding the arena enlarges the
+/// bound, so the reader without the caveat underestimates the memory bound.
 /// Row 1333 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F1, LOW):
 /// the carve-out adjacency fragment used to start at "the `String` slot
 /// ...", so flipping the carve-out sentence to "One slot is now charged:"
@@ -4250,13 +4256,13 @@ fn layout_spec_states_the_encode_side_decoded_budget_refusal() {
     assert_encode_side_refusal_pin(&flat);
     assert!(
         flat.contains(
-            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries)"
+            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
         ),
         "layout spec section 11 must state that the node arena is not part of the decoded-budget charge and decoded output is bounded by the ceiling plus the node arena, apart from the uncharged constraint-enum-item slot (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3)"
     );
     assert_eq!(
         flat.matches(
-            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries)"
+            "The node arena is not part of this charge: decoded output, apart from the uncharged constraint-enum-item slot noted below, is bounded by `max_decoded_bytes` plus the node arena (`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent)"
         )
         .count(),
         1,

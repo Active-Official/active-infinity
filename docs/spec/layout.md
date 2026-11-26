@@ -929,7 +929,7 @@ first failure:
 10. annotation depth (`infinity/limit`, kind `annotation depth`);
 11. depth (`infinity/depth`);
 12. content hash (`infinity/hash-mismatch`);
-13. optional canonical re-encode (`infinity/not-canonical`).
+13. optional canonical re-encode (`infinity/not-canonical`, unless the re-encode refuses with `infinity/limit` or `infinity/depth`, which are propagated as-is).
 
 Traversal is iterative: a 4-million-node chain must not overflow the stack.
 Allocation is bounded by the validated counts, never by header claims.

@@ -573,14 +573,17 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
 ///
 /// The default path (`prepare`, and therefore `encode`) uses
 /// `Limits::default()`; `encode_with_limits` passes the caller's
-/// profile through, so a strict-profile encoding is refused here instead
-/// of producing an image the strict decoder refuses. The limits bound
-/// the input arena first (`validate_structure`), the post-promotion
-/// depth (`check_combined_depth`), and -- at the end, on the finished
-/// tables -- every prepared count and byte total
-/// (`check_prepared_limits`); the table counts that need the built node
-/// tables (children, fields, parts, aux, edges) and the working-bytes
-/// bound are checked in `encode_prepared_into` (`src/encode.rs`).
+/// profile through, so a strict-profile encoding is refused at encode
+/// (here, for the prepared ceilings and the decoded budget; in
+/// `encode_prepared_into`, for the emitted-table, working-bytes and
+/// total-size ceilings) instead of producing an image the strict
+/// decoder refuses. The limits bound the input arena first
+/// (`validate_structure`), the post-promotion depth
+/// (`check_combined_depth`), and -- at the end, on the finished tables
+/// -- every prepared count and byte total (`check_prepared_limits`);
+/// the table counts that need the built node tables (children, fields,
+/// parts, aux, edges) and the working-bytes bound are checked in
+/// `encode_prepared_into` (`src/encode.rs`).
 pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Result<Prepared> {
     // A zero anywhere is an argument error, not a limit the encoder
     // discovers later (the same rule `Limits::check` enforces for the
@@ -1344,10 +1347,15 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
 /// violates several ceilings reports the same first kind the decoder
 /// would -- except for `"total bytes"`, which the decoder checks before
 /// the counts but the encoder can only compute once the node tables are
-/// built (`exact_image_size`), and `"working bytes"`, which the encoder
-/// checks with the tables in `check_emitted_limits` (`src/encode.rs`).
-/// Both still refuse; only the reported first kind can differ when a
-/// module violates several ceilings at once.
+/// built (`exact_image_size`); `"working bytes"`, which the encoder
+/// checks with the tables in `check_emitted_limits` (`src/encode.rs`);
+/// and the emitted-table counts (`"children"`, `"fields"`, `"parts"`,
+/// `"edges"`, `"aux"`), which the encoder likewise checks only in
+/// `check_emitted_limits`, after the prepared ceilings -- so a module
+/// over both a prepared ceiling and an emitted-table ceiling reports
+/// the prepared kind on encode and the emitted kind on decode (see the
+/// next paragraph). All still refuse; only the reported first kind can
+/// differ when a module violates several ceilings at once.
 ///
 /// Counts the emitted tables do not carry are NOT checked here:
 /// children, fields, parts, aux and edges need the built node tables,

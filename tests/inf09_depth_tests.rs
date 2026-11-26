@@ -18,7 +18,8 @@
 //! before any Kahn pass allocates.
 
 use active_infinity::{
-    decode, encode, validate, validate_with, DecodeOpts, Error, InfinityModule, Inode, Limits, UnOp,
+    decode, decode_with, encode, encode_with_limits, hash_image, validate, validate_with,
+    DecodeOpts, Error, InfinityModule, Inode, Limits, UnOp,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -193,5 +194,72 @@ fn try_structurally_eq_reports_the_depth_refusal() {
             .try_structurally_eq(&shallow.clone())
             .expect("a shallow module prepares"),
         "a shallow module still compares canonically"
+    );
+}
+
+#[test]
+fn raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F4 (LOW, row 1368): the only record of
+    // raised-depth encode was the deleted TEMP probe tests/stepzero_doc1313.rs
+    // (row 1313 step zero). This pins the behaviour executably, so a future
+    // hard-4096 cap or emission-depth regression cannot ship silently with
+    // doc_gate green: a 5001-deep chain encodes under a caller max_depth of
+    // 8192, the default decoder still refuses it at 4096, and the raised
+    // decoder accepts it.
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    // Boundary pins, both measured live (row-1368 step zero, two runs):
+    // the reviewer-measured 200,264-byte image (row 1313) and its content
+    // hash (no hash was recorded in the row-1313 records, so this hex is
+    // this row's own live measurement, verified deterministic across runs).
+    assert_eq!(
+        bytes.len(),
+        200_264,
+        "the 5001-deep chain image is 200,264 bytes"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(&hash_image(&bytes).expect("the 5001-deep image must hash")),
+        "957d64d3cbde6290af652649415d7bf99712cd4a52f79f300a6147d62983170d",
+        "the 5001-deep chain image hashes to the pinned content hash"
+    );
+    // The default path still refuses what it refused before: the image is
+    // past the default ceiling, so default decode reports Depth at 4096.
+    let error = decode(&bytes).expect_err("default decode must refuse depth 5001");
+    assert_depth_refusal(&error);
+    // The raised path accepts it -- and the round-trip is proved by
+    // re-encode, not by `==`: `==` prepares at the default 4096 ceiling
+    // (INF-07 fallback), so a past-ceiling module can never compare equal
+    // to its own round-trip through `==` (probe 2: eq false,
+    // try_structurally_eq Err(Depth { limit: 4096 })). The canonical
+    // encoding is deterministic, so identical content re-encodes to
+    // identical bytes -- that is the round-trip proof.
+    let raised_opts = DecodeOpts {
+        limits: raised,
+        ..DecodeOpts::default()
+    };
+    let decoded =
+        decode_with(&bytes, raised_opts).expect("a 5001-deep image decodes at a raised ceiling");
+    assert_eq!(decoded.node_count(), 5001);
+    assert!(
+        decoded.root().is_some(),
+        "the round-tripped module keeps a root"
+    );
+    let reencoded = encode_with_limits(&decoded, raised)
+        .expect("the decoded module re-encodes at the raised ceiling");
+    assert_eq!(
+        reencoded, bytes,
+        "re-encoding the raised decode reproduces the exact image bytes"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(&reencoded).expect("the re-encoded image must hash")
+        ),
+        "957d64d3cbde6290af652649415d7bf99712cd4a52f79f300a6147d62983170d",
+        "the re-encoded image hashes to the same pinned content hash"
     );
 }

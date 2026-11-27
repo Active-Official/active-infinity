@@ -5952,7 +5952,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC5 (LOW, row 1313): the depth-ceiling sentence
-/// in docs/spec/layout.md section 11 (:1130-1134) stated the default-path
+/// in docs/spec/layout.md section 11 (:1129-1135) stated the default-path
 /// behaviour as live fact -- "Encoding enforces the same depth ceiling the
 /// decoder does: `prepare()` passes `Limits::default().max_depth` (4096),
 /// so a module deeper than that is refused at encode" -- but under
@@ -5963,7 +5963,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// default path and names the caller ceiling; both halves are pinned here,
 /// exactly once each over the section-11 slice (heading "## 11. Limits" to
 /// the next "\n## 12."), so a reword that drops the scoping fails the
-/// gate. The adjacent node-ceiling sentence (:1146-1152) is row 1308's
+/// gate. The adjacent node-ceiling sentence (:1146-1155) is row 1308's
 /// territory and is not pinned here.
 /// The negative pins below assert the old unscoped sentence (and its
 /// case-sensitive stem) are absent, so re-adding the pre-1313 sentence
@@ -6002,6 +6002,18 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// otherwise valid and no earlier veto fires, and no other ceiling is
 /// exceeded"), and the mixed node+depth / deep-cyclic behaviour is
 /// pinned behaviourally in r2_inf_enc_02_tests.rs.
+///
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F1-R1-F1 (LOW, row 1497): the
+/// default-path half was still unconditional -- a module deeper than the
+/// default ceiling is refused with `infinity/depth` only when depth is the
+/// first violated check (`validate_structure` checks `max_nodes` before
+/// `check_depth`, src/ir.rs; the default path is no exception). The
+/// sentence now carries the row-1308 qualifier too, and the mixed
+/// node+depth behaviour under the defaults is pinned behaviourally in
+/// r2_inf_enc_02_tests.rs. (The row as filed carried 4096 as the default
+/// node ceiling; live it is 4,194,304 -- `Limits::default().max_nodes`,
+/// src/layout.rs -- 4096 is the `strict()` value. The behavioural test
+/// uses the live 4,194,304.)
 #[test]
 fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -6016,11 +6028,11 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(
-            "On the default path, encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."
+            "On the default path, encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."
         )
         .count(),
         1,
-        "layout spec section 11 must scope the depth-ceiling sentence to the default path exactly once (CAND-R2-INF-ENC-02-R3-DOC5)"
+        "layout spec section 11 must scope the depth-ceiling sentence to the default path exactly once, qualified per CAND-R2-INF-ENC-02-R3-DOC5-R1-F1-R1-F1 (row 1497)"
     );
     assert_eq!(
         flat.matches(

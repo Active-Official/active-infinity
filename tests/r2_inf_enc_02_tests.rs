@@ -2885,3 +2885,62 @@ fn r2_inf_enc02_shape_b_at_raised_ceiling_refused_depth() {
     )
     .expect("R2-INF-ENC-02: Shape B at 8192 fits max_depth 8193");
 }
+
+/// A module that is BOTH past the default depth ceiling (4096) and past
+/// the default node ceiling (4,194,304): a 4097-deep array chain hung
+/// under a wide root array holding 4,190,207 extra Null siblings, for
+/// 4,194,305 nodes total and leaf depth 4098. The wide root keeps the
+/// fixture cheap to build (one 4.19M-element Vec, no per-node allocation
+/// beyond the arena pushes); a pure 4.19M-deep chain would cost one
+/// allocation per node. All nodes are reachable from the root, the module
+/// is acyclic and unannotated, so the nodes ceiling is the first violated
+/// check.
+fn default_path_mixed_nodes_depth_module() -> InfinityModule {
+    let mut m = InfinityModule::new();
+    let mut cur = m.push(Inode::Null);
+    for _ in 0..4096 {
+        cur = m.push(Inode::Array {
+            elements: vec![cur],
+        });
+    }
+    let chain_root = cur;
+    let mut elements = Vec::with_capacity(4_190_208);
+    elements.push(chain_root);
+    for _ in 0..4_190_207 {
+        elements.push(m.push(Inode::Null));
+    }
+    let root = m.push(Inode::Array { elements });
+    m.set_root(Some(root));
+    m
+}
+
+#[test]
+fn r2_inf_enc02_first_failing_check_keeps_its_code_default_path_mixed_nodes_depth() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F1-R1-F1 (LOW, row 1497): the
+    // default-path half of the depth-ceiling sentence in layout.md section
+    // 11 was still unconditional -- "a module deeper than [4096] is refused
+    // at encode with `infinity/depth`" -- but in `validate_structure`
+    // (src/ir.rs) the `max_nodes` check runs before `check_depth`, and the
+    // default path (`prepare()` -> `prepare_with_limits` with
+    // `Limits::default()`, src/canonical.rs) is no exception. The default
+    // node ceiling is 4,194,304 (`Limits::default().max_nodes`,
+    // src/layout.rs -- NOT 4096, which is the `strict()` value the row as
+    // filed carried; corrected live, see the checks log), so the fixture
+    // holds 4,194,305 nodes at leaf depth 4098 and violates BOTH ceilings:
+    // the refusal is `infinity/limit` (kind "nodes", limit 4194304), not
+    // `infinity/depth` (probe-verified pre-edit, 1 passed in
+    // scratch/doc1497/probe.log; fixture builds in ~0.6s). Control: the
+    // bare 4097-deep chain (4097 nodes, inside the node ceiling) IS
+    // `infinity/depth` -- proving the fixture really is past the depth
+    // ceiling and the nodes win is the ordering, not the shape.
+    let m = default_path_mixed_nodes_depth_module();
+    assert_eq!(
+        m.node_count(),
+        4_194_305,
+        "R2-INF-ENC-02: the default-path mixed fixture must hold 4194305 nodes"
+    );
+    expect_limit(encode(&m), "nodes", 4_194_304);
+    let error = encode(&m).expect_err("R2-INF-ENC-02: the mixed fixture must refuse at encode");
+    assert_eq!(error.code(), "infinity/limit", "{error:?}");
+    expect_depth(encode(&array_chain(4096)), 4096);
+}

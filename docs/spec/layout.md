@@ -1128,9 +1128,11 @@ real modules (millions of nodes) and refuse bombs; `Limits::strict()` is the
 profile for adversarial surfaces. There is no unlimited mode: `0` in a ceiling
 is rejected with `infinity/invalid-argument`. On the default path,
 encoding enforces the same depth ceiling the decoder does: `prepare()`
-passes `Limits::default().max_depth` (4096), so a module deeper than
-that is refused at encode with `infinity/depth` instead of producing
-an image the default decoder refuses (INF-09). Under
+passes `Limits::default().max_depth` (4096), so when the module is
+otherwise valid and no earlier veto fires, and no other ceiling is
+exceeded, a module deeper than that is refused at encode with
+`infinity/depth` instead of producing an image the default decoder
+refuses (INF-09). Under
 `encode_with_limits`, `prepare_with_limits` passes the caller's
 `max_depth` instead, so the ceiling is the caller's: when the module is
 otherwise valid and no earlier veto fires, and no other ceiling is

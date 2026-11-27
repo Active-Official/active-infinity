@@ -6077,7 +6077,7 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
 /// encode and to every untrusted buffer." -- was filed as needing a
 /// qualification ("the decoded-bytes mirror has three documented
 /// omissions") because, pre-1307, the encode-side mirror omitted three
-/// slot classes. Row 1307 has since landed (main c62a717): the mirror is
+/// slot classes. Row 1307 has since landed (main d9ea76e): the mirror is
 /// closed by the Array, Interpolate, and SchemaField type-enum slot arms
 /// (`src/canonical.rs:1581-1587`, `:1602-1610`, `:1634-1647`), and the
 /// row's own condition ("when row 1307 lands, REMOVE the qualification")

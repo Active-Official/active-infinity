@@ -6170,6 +6170,99 @@ fn changelog_inf09_block_scopes_the_4096_4097_boundary_to_the_default_path() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2 (LOW, row 1500): the
+/// `content_key_with` paragraph (src/canonical.rs, doc block above
+/// `fn content_key_with`) said depth is bounded by `prepare()` at
+/// `Limits::default().max_depth` (4096) and "the key never sees a
+/// deeper subtree" -- but `content_key_with` is also reached through
+/// `prepare_with_limits`, which passes the caller's ceiling
+/// (`prepare_with_limits`, src/canonical.rs:587; the combined-depth
+/// check at :764; `encode_with_limits` calls it at
+/// src/encode.rs:195), and the 70,000-deep annotated `Unary` chain
+/// encodes under `max_depth: 100,000` (row 1499,
+/// `r2_inf_enc02_annotated_unary_70k_chain_at_raised_ceiling_encodes`),
+/// so the key does see a subtree far deeper than 4096 there. The
+/// paragraph now qualifies the 4096 bound as the default path, states
+/// the caller's ceiling under `prepare_with_limits`, and names the
+/// separate shape-dependent render-stack valve. Line drift since the
+/// row was filed: the stale paragraph was live at :3461-3470 pre-edit
+/// (the row said :3454-3457, which then held the historical old-key
+/// sentence), and the corrected render comment was live at :4025-4044
+/// pre-edit (the row said :4026-4031); this edit adds 8 lines to the
+/// paragraph, so sites after it shift +8. The pin slices the
+/// contiguous `///` block immediately preceding `fn content_key_with`
+/// (row-1373 pattern), so a moved or re-qualified copy elsewhere
+/// cannot satisfy it.
+#[test]
+fn content_key_with_paragraph_scopes_the_4096_depth_bound_to_the_default_path() {
+    let canonical =
+        fs::read_to_string(repo_path("src/canonical.rs")).expect("src/canonical.rs exists");
+    let lines: Vec<&str> = canonical.lines().collect();
+    let fn_idx = lines
+        .iter()
+        .position(|line| line.trim_start() == "fn content_key_with(")
+        .expect("src/canonical.rs has a `fn content_key_with`");
+    let mut block_end = fn_idx;
+    while block_end > 0 && lines[block_end - 1].trim_start().starts_with("#[") {
+        block_end -= 1;
+    }
+    let mut block_start = block_end;
+    while block_start > 0 && lines[block_start - 1].trim_start().starts_with("///") {
+        block_start -= 1;
+    }
+    let block = lines[block_start..block_end].join("\n");
+    let bflat = block
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        bflat.matches(
+            "On the default path, depth is bounded upstream by `prepare()`, which validates the module at `Limits::default().max_depth` (4096, INF-09) before the order is derived, so on that path the key never sees a deeper subtree"
+        )
+        .count(),
+        1,
+        "the `content_key_with` doc block must scope the 4096 depth bound to the default path exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+    assert_eq!(
+        bflat.matches(
+            "but under `prepare_with_limits` the ceiling is the caller's `max_depth` (R2-INF-ENC-02), so the key does see deeper subtrees there: a 70,000-deep annotated `Unary` chain encodes under `max_depth: 100,000` (rows 1499, 1500)."
+        )
+        .count(),
+        1,
+        "the `content_key_with` doc block must state the caller's max_depth ceiling under prepare_with_limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+    assert_eq!(
+        bflat.matches(
+            "A deeper subject is still refused by the separate shape-dependent render-stack valve (`MAX_RENDER_STACK`, `render_key_exact`): an annotated single-element `Array` chain trips it past about 32,768 levels however high the caller's `max_depth` is."
+        )
+        .count(),
+        1,
+        "the `content_key_with` doc block must name the shape-dependent render-stack valve refusal exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+    assert!(
+        !bflat.contains("derived, so the key never sees a deeper subtree"),
+        "the `content_key_with` doc block must not restate the old unqualified depth-bound sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+    let cflat = canonical
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        cflat.matches(
+            "On the default path, depth is bounded upstream by `prepare()`, which validates the module at `Limits::default().max_depth` (4096, INF-09) before the order is derived, so on that path the key never sees a deeper subtree"
+        )
+        .count(),
+        1,
+        "src/canonical.rs must state the default-path-scoped 4096 depth bound exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+    assert!(
+        !cflat.contains("derived, so the key never sees a deeper subtree"),
+        "src/canonical.rs must not restate the old unqualified depth-bound sentence anywhere (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F2; row 1500)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC6 (LOW, row 1314): the `Limits` summary line
 /// in `src/layout.rs:436` -- "Shared encode/decode limits, applied at
 /// encode and to every untrusted buffer." -- was filed as needing a

@@ -6448,7 +6448,7 @@ fn inf15_header_scopes_the_depth_counting_boundaries_to_the_default_path() {
 /// as written. This pin asserts the sentence exactly once (flattened,
 /// `///` markers stripped, same pattern as the row-1309 canonical.rs
 /// pins) and, in the same test, that the mirror-closure sentence at
-/// `src/canonical.rs:1530-1533` is present, so the pin's truth-condition
+/// `src/canonical.rs:1538-1541` is present, so the pin's truth-condition
 /// (the closed mirror) is visible in the test, not just prose. The three
 /// arms themselves are NOT re-pinned here: row 1309's
 /// `prepared_decoded_budget_mirror_is_closed` already pins them.

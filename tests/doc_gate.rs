@@ -5220,7 +5220,7 @@ fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
 }
 
 /// CAND-R2-INF-ENC-02-R3-PIN1 (LOW, row 1309, re-scoped (a)): the
-/// node-ceiling sentence in docs/spec/layout.md section 11 (:1121-1127)
+/// node-ceiling sentence in docs/spec/layout.md section 11 (:1144-1151)
 /// attributes the refusal to `check_prepared_limits` on the prepared
 /// counts with kind "nodes". Row 1308's pin
 /// (`layout_spec_states_the_promotion_ordering_node_ceiling_refusal`)

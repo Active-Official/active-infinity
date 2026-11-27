@@ -6115,6 +6115,14 @@ fn layout_rs_limits_summary_line_is_exactly_true_post_1307() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    // Belt-and-braces, deliberate (CAND-R2-INF-ENC-02-R3-DOC6-R1-F3, row 1375):
+    // this full sentence duplicates the row-1309 pins by design -- its prefix
+    // is pinned by `prepared_decoded_budget_mirror_is_closed` (:4004-4009) and
+    // its parenthetical by `mirror_closure_attribution_is_pinned_in_all_four_locations`
+    // via MIRROR_CLOSURE_BUDGET_SENTENCE (:5260, :5359-5365) -- so the pin's
+    // truth-condition (the closed mirror) stays visible in this test. The one
+    // property asserted here and nowhere else is that the two halves stand
+    // adjacent in a single sentence in the `check_prepared_limits` doc block.
     assert!(
         cflat.contains(
             "is mirrored here over `Prepared`, term for term with `decode::check_decoded_budget` (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)"

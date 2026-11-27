@@ -642,12 +642,18 @@ fn decode_constraint(
     // matches the per-item slot charge in `check_decoded_budget` one-for-one.
     // For an ENUM constraint every aux record is an enum item (the validator
     // refuses any other tag for that kind, src/validate.rs), so capacity ==
-    // item count exactly; for the other kinds `items` stays empty and the
-    // reservation is at most the aux count. `len` is bounded by the aux
-    // table, so the reservation cannot exceed `max_aux` entries. Without the
+    // item count exactly. For the other kinds `items` stays empty, so
+    // reserving for them would hold uncharged `String` slots that are dropped
+    // on return (row 1502, CAND-R2-INF-DEC-03-R3-F1-R1-F1-R1-F1, LOW):
+    // reserve only for ENUM. `len` is bounded by the aux table, so the
+    // reservation cannot exceed `max_aux` entries. Without the ENUM
     // reservation, doubling growth retains capacity up to ~2x the item count
     // on top of the charged text.
-    let mut items = Vec::with_capacity(len as usize);
+    let mut items = if kind == crate::layout::CONSTRAINT_KIND_ENUM {
+        Vec::with_capacity(len as usize)
+    } else {
+        Vec::new()
+    };
     let mut pattern = None;
     let mut custom = None;
     let end = node_range_end(start, len, id.0)?;

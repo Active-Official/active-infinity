@@ -2340,6 +2340,42 @@ fn r2_dec03r3_f1r1_f1_constraint_enum_slots_boundary_pins_slot_charge() {
 }
 
 #[test]
+fn r2_dec03r3_f1r1_f1_r1_f1_enum_capacity_exact_for_non_power_of_two_count() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1-R1-F1 (LOW, row 1502; row 1234 formal
+    // review, finding 1): `decode_constraint` used to reserve
+    // `Vec::with_capacity(len)` for EVERY constraint kind, so Pattern/Custom
+    // held one uncharged `String` slot and MinMax up to two, dropped on
+    // return. The fix reserves only for ENUM. This test pins the ENUM side:
+    // decode a non-power-of-two ENUM item count (5 -- not a power of two, so
+    // exact reservation is distinguished from doubling growth, which would
+    // retain capacity 8) and assert `values.capacity() == values.len()`.
+    // The fixture charges nothing else (root Constrained node, Null target).
+    let items = 5usize;
+    let image = constrained_enum_flood_image(items);
+    let decoded = decode(&image).expect("decode 5-item constrained-enum module");
+    let mut saw_enum = false;
+    for node in decoded.nodes() {
+        if let Inode::Constrained {
+            constraint: Constraint::Enum(values),
+            ..
+        } = node
+        {
+            assert_eq!(values.len(), items);
+            assert_eq!(
+                values.capacity(),
+                values.len(),
+                "ENUM values must reserve exactly the item count (5, non-power-of-two)"
+            );
+            saw_enum = true;
+        }
+    }
+    assert!(
+        saw_enum,
+        "the decoded module must contain the ENUM constraint"
+    );
+}
+
+#[test]
 fn r2_inf_enc02_mirror1234_constraint_enum_slots_encode_refuses_tight_budget() {
     // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH, row 1234): `Inode::Constrained`
     // charged enum-item text only at encode, so 1,048,576 one-byte items

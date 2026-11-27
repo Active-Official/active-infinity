@@ -5963,7 +5963,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// default path and names the caller ceiling; both halves are pinned here,
 /// exactly once each over the section-11 slice (heading "## 11. Limits" to
 /// the next "\n## 12."), so a reword that drops the scoping fails the
-/// gate. The adjacent node-ceiling sentence (:1146-1155) is row 1308's
+/// gate. The adjacent node-ceiling sentence (:1150-1157) is row 1308's
 /// territory and is not pinned here.
 /// The negative pins below assert the old unscoped sentence (and its
 /// case-sensitive stem) are absent, so re-adding the pre-1313 sentence

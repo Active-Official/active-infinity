@@ -4025,11 +4025,17 @@ fn render_key_exact(
     // Defence-in-depth: a cycle cannot reach here (`prepare()`
     // validates acyclicity before the order is derived), but a cyclic
     // graph would push forever — the valve turns that into an error
-    // instead of an unbounded stack. A valid render holds ~2 entries
-    // per level of depth (a sequence driver plus a pending comma), so
-    // the valve admits renders up to about 32,768 levels deep and
-    // refuses deeper ones with `infinity/limit` (kind "annotation key
-    // render stack"). The valve is a fixed cap, not derived from
+    // instead of an unbounded stack. The valve caps retained
+    // `RenderAction` entries (65,536), not levels of depth, so what
+    // it admits depends on the subject's shape: a nested
+    // single-element `Array` chain retains ~2 entries per level of
+    // depth (a sequence driver plus a pending comma), so the valve
+    // admits such chains up to about 32,768 levels deep and refuses
+    // deeper ones with `infinity/limit` (kind "annotation key
+    // render stack"), while a `Unary` chain retains almost nothing
+    // per level (each `Unary` pushes only a `Visit` for its operand,
+    // popped before the length check) and does not trip the valve at
+    // these depths (row 1499). The valve is a fixed cap, not derived from
     // `Limits`: on the default path depth is capped at 4096 by
     // validate, so this is 8x headroom over the largest valid stack
     // there -- but under `encode_with_limits` a caller's `max_depth`

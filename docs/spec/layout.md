@@ -1139,11 +1139,15 @@ otherwise valid and no earlier veto fires, and no other ceiling is
 exceeded, a module deeper than the caller's ceiling is refused at
 encode with `infinity/depth`, and a module whose post-promotion depth is within the caller's ceiling
 but deeper than 4096 still encodes even though the default decoder
-refuses it. That still-encodes half has one fixed-budget exception: an
-annotated subject deeper than about 32,768 levels trips the pass's fixed
-render-stack valve (below) and is refused with `infinity/limit` (kind
-"annotation key render stack") even though its depth is inside the
-caller's ceiling. Canonicalization
+refuses it. That still-encodes half has one fixed-budget exception: the
+pass's fixed render-stack valve (below) caps retained `RenderAction`
+entries, not levels of depth, so whether an annotated subject trips it
+depends on the subject's shape -- a nested single-element `Array` chain
+retains about two entries per level and trips the valve past about
+32,768 levels (a 32,769-level chain encodes, a 32,770-level chain
+trips), and is refused with `infinity/limit` (kind "annotation key
+render stack") even though its depth is inside the caller's ceiling.
+Canonicalization
 may add up to one
 node per interpolated locator part (promotion, §6 step 2); a module at
 the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
@@ -1170,13 +1174,18 @@ raise it, and a module refused under this kind is refused even though
 its strings and total bytes are inside `Limits`. The pass has a second
 fixed budget besides the work budget: the render-stack valve
 (`MAX_RENDER_STACK`, 65,536 entries) in `render_key_exact`
-(src/canonical.rs). A valid render holds about two stack entries per
-level of depth, so an annotated subject deeper than about 32,768 levels
-trips the valve and is refused with `infinity/limit` (kind "annotation
-key render stack", limit 65,536) however high the caller's `max_depth`
-is -- raising `Limits` does not raise it. A 70,000-deep annotated chain
-under `max_depth: 100,000` is refused this way, while the same chain
-unannotated, and a 30,000-deep annotated chain, both encode.
+(src/canonical.rs). The valve refuses a render whose retained stack
+passes 65,536 entries: a nested single-element `Array` chain retains
+about two entries per level of depth, so such a chain deeper than about
+32,768 levels trips the valve and is refused with `infinity/limit`
+(kind "annotation key render stack", limit 65,536) however high the
+caller's `max_depth` is -- raising `Limits` does not raise it. A
+`Unary` chain, by contrast, retains almost no entries per level -- each
+`Unary` pushes only a `Visit` for its operand, popped before the length
+check -- so a 70,000-deep annotated `Unary` chain encodes under the
+same ceiling. A 70,000-deep annotated `Array` chain under `max_depth:
+100,000` is refused this way, while the same chain unannotated, and a
+30,000-deep annotated `Array` chain, both encode.
 
 ---
 

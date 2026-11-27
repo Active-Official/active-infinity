@@ -43,7 +43,10 @@
 //! total) so the sweep below is the probe verbatim. INF-09's
 //! `chain(depth)` counts nodes instead (leaf plus `depth - 1` unaries),
 //! so audit-depth 4095 here is INF-09's depth-4096 chain — the last
-//! depth the ceiling allows — and audit-depth 4096 is the first refusal.
+//! depth the default ceiling allows — and audit-depth 4096 is the first
+//! refusal on the default path. Under `encode_with_limits` the caller's
+//! `max_depth` is the ceiling instead, so neither boundary holds there
+//! (row 1368: a 5001-deep chain encodes at `max_depth: 8192`).
 
 use active_infinity::{
     decode, encode, validate, AnnotationKind, Error, InfinityModule, Inode, Limits, UnOp,

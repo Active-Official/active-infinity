@@ -263,3 +263,97 @@ fn raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode(
         "the re-encoded image hashes to the same pinned content hash"
     );
 }
+
+#[test]
+fn raised_depth_round_trip_compares_equal_with_raised_limits() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1 (LOW, row 1498): the row-1368
+    // test proves the raised round-trip by re-encode because no with-limits
+    // comparison existed -- `==` prepares at the default 4096 ceiling, so
+    // a past-ceiling module can never compare equal to its own round-trip
+    // through `==` (probe 2, reproduced live in the row-1498 step zero:
+    // `decoded == deep` false under both verify_canonical settings, roots
+    // NodeId(5000) vs NodeId(0), try_structurally_eq Err(Depth { limit:
+    // 4096 })). `structurally_eq_with_limits` /
+    // `try_structurally_eq_with_limits` close that gap: both sides prepare
+    // at the caller limits.
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    for verify_canonical in [false, true] {
+        let opts = DecodeOpts {
+            limits: raised,
+            verify_canonical,
+            ..DecodeOpts::default()
+        };
+        let decoded =
+            decode_with(&bytes, opts).expect("a 5001-deep image decodes at a raised ceiling");
+        assert!(
+            decoded.structurally_eq_with_limits(&deep, raised),
+            "a past-ceiling module must equal its own raised round-trip at the caller limits (verify_canonical={verify_canonical})"
+        );
+        assert_eq!(
+            decoded.try_structurally_eq_with_limits(&deep, raised),
+            Ok(true),
+            "the tri-state form must answer Ok(true) for the raised round-trip (verify_canonical={verify_canonical})"
+        );
+        // The default-ceiling forms are unchanged: `==` still cannot compare
+        // past the ceiling, and the tri-state form still reports the refusal.
+        assert!(
+            decoded != deep,
+            "`==` stays default-ceiling-only: the raised round-trip does not compare equal through `==` (verify_canonical={verify_canonical})"
+        );
+        assert_eq!(
+            decoded.try_structurally_eq(&deep),
+            Err(Error::Depth { limit: 4096 }),
+            "try_structurally_eq at the default ceiling still reports Depth 4096"
+        );
+    }
+    // The new API distinguishes, not just agrees: a different past-ceiling
+    // chain is not equal, and the raised API with default limits reproduces
+    // the old behaviour -- the limits value, not the method, changes the answer.
+    let decoded = decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: raised,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("a 5001-deep image decodes at a raised ceiling");
+    assert!(
+        !decoded.structurally_eq_with_limits(&chain(5000), raised),
+        "a 5000-deep chain is a different module, not the 5001-deep round-trip"
+    );
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(&deep, Limits::default()),
+        Err(Error::Depth { limit: 4096 }),
+        "the raised API with default limits still refuses depth 5001"
+    );
+    // A zero ceiling is an argument error, surfaced by the tri-state form.
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(
+            &deep,
+            Limits {
+                max_depth: 0,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::InvalidArgument("max_depth must be non-zero")),
+        "a zero max_depth is an argument error, not a limit"
+    );
+    // Control: at the default ceiling the new API agrees with `==`.
+    let at_ceiling = chain(4096);
+    let bytes4096 = encode(&at_ceiling).expect("a 4096-deep chain encodes at default");
+    let dec4096 = decode(&bytes4096).expect("a 4096-deep image decodes at default");
+    assert!(
+        dec4096.structurally_eq_with_limits(&at_ceiling, Limits::default()),
+        "at the default ceiling the raised API agrees with `==`"
+    );
+    assert!(
+        dec4096 == at_ceiling,
+        "control: the 4096-deep round-trip compares TRUE"
+    );
+}

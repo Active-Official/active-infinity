@@ -155,9 +155,12 @@
   ceiling is the caller's.
   The `from_active_core` lowering path takes the same ceiling (its own
   256-deep bridge cap still trips first), and `project_root` spells its
-  4096 as the same named default instead of a literal. A module at
-  depth 4096 still encodes, validates and decodes; depth 4097 is the
-  first refusal. Not hash-affecting for any module that decoded before:
+  4096 as the same named default instead of a literal. On the default
+  path, a module at depth 4096 still encodes, validates and decodes;
+  depth 4097 is the first refusal. Under `encode_with_limits`, a module
+  whose post-promotion depth is within the caller's ceiling but deeper
+  than 4096 still encodes even though the default decoder refuses it.
+  Not hash-affecting for any module that decoded before:
   only modules past the ceiling change behaviour, and those never
   round-tripped at default limits.
 

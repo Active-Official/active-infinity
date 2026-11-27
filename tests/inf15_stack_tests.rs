@@ -31,8 +31,12 @@
 //! *legal* module and encodes `Ok`. The 256-deep refusal was INF-10's
 //! target, not INF-15's. The finding's "returns `Err` instead of
 //! aborting" property therefore lives where an `Err` is actually correct
-//! today — at the real ceiling: a chain past 4096 nodes is refused
-//! cleanly with `infinity/depth`, in debug, instead of aborting.
+//! on the default path — at the default ceiling: a chain past 4096 nodes
+//! is refused cleanly with `infinity/depth`, in debug, instead of
+//! aborting. Under `encode_with_limits` the ceiling is the caller's
+//! `max_depth`, so a chain past 4096 is not refused for depth when the
+//! caller's ceiling admits it (row 1368: `encode_with_limits(chain(5001),
+//! `max_depth: 8192)` returns Ok).
 //!
 //! Depth counting: these tests keep the audit probe's `chain(depth)`
 //! (a leaf `Int` plus `depth` `Unary` nodes, so `depth + 1` nodes in

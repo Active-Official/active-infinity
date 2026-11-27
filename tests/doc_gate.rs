@@ -6343,6 +6343,98 @@ fn inf15_header_scopes_the_4096_refusal_to_the_default_path() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2 (LOW, row 1504): the inf15
+/// header "Depth counting" paragraph (tests/inf15_stack_tests.rs:45-49)
+/// stated "the ceiling" / "the first refusal" without default-path scope
+/// -- "so audit-depth 4095 here is INF-09's depth-4096 chain -- the last
+/// depth the ceiling allows -- and audit-depth 4096 is the first refusal".
+/// As a universal claim both halves are false: row 1368's regression test
+/// (tests/inf09_depth_tests.rs:200-265,
+/// `raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode`,
+/// fn :201, chain(5001) :209, max_depth 8192 :211) proves
+/// `encode_with_limits(chain(5001), max_depth 8192)` returns Ok, so under a
+/// raised caller ceiling audit-depth 4095 is not the last depth allowed and
+/// audit-depth 4096 is not the first refusal. The sentences are now scoped
+/// the same way as rows 1370/1371/1500/1501/1503 (default ceiling + default
+/// path, caller ceiling under `encode_with_limits`), and both halves are
+/// pinned here, exactly once each over the header `//!` block (file top to
+/// the first non-`//!` line) and once over the whole file, so a reword that
+/// drops the scoping fails the gate. The negative pins below are
+/// header-block-only, deliberately: the test-body comments at
+/// tests/inf15_stack_tests.rs:110 ("the last depth the ceiling allows
+/// (INF-09)") and :122 ("the first depth past the ceiling") keep the old
+/// unscoped phrasing and are out of scope for this row (header prose only);
+/// a whole-file negative pin would trip on them. No production-code
+/// behaviour change: header prose + this pin only; the behaviour is already
+/// pinned by the row-1368 regression test (raised encode) and
+/// `annotated_chain_past_the_ceiling_is_refused_cleanly`
+/// (default-path refusal, tests/inf15_stack_tests.rs:121-129).
+#[test]
+fn inf15_header_scopes_the_depth_counting_boundaries_to_the_default_path() {
+    let inf15 = fs::read_to_string(repo_path("tests/inf15_stack_tests.rs"))
+        .expect("tests/inf15_stack_tests.rs exists");
+    let lines: Vec<&str> = inf15.lines().collect();
+    let mut block_end = 0;
+    while block_end < lines.len() && lines[block_end].trim_start().starts_with("//!") {
+        block_end += 1;
+    }
+    assert!(
+        block_end > 0,
+        "tests/inf15_stack_tests.rs must open with a `//!` header block"
+    );
+    let block = lines[..block_end].join("\n");
+    let bflat = block
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        bflat.matches(
+            "so audit-depth 4095 here is INF-09's depth-4096 chain \u{2014} the last depth the default ceiling allows \u{2014} and audit-depth 4096 is the first refusal on the default path."
+        )
+        .count(),
+        1,
+        "the inf15 header must scope the depth-counting last-allowed depth to the default ceiling exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+    assert_eq!(
+        bflat.matches(
+            "Under `encode_with_limits` the caller's `max_depth` is the ceiling instead, so neither boundary holds there (row 1368: a 5001-deep chain encodes at `max_depth: 8192`)."
+        )
+        .count(),
+        1,
+        "the inf15 header must name the caller ceiling under encode_with_limits in the depth-counting paragraph exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+    assert!(
+        !bflat.contains("the last depth the ceiling allows"),
+        "the inf15 header must not restate the old unscoped last-depth sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+    assert!(
+        !bflat.contains("is the first refusal."),
+        "the inf15 header must not restate the old unscoped first-refusal sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+    let cflat = inf15
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        cflat.matches(
+            "so audit-depth 4095 here is INF-09's depth-4096 chain \u{2014} the last depth the default ceiling allows \u{2014} and audit-depth 4096 is the first refusal on the default path."
+        )
+        .count(),
+        1,
+        "tests/inf15_stack_tests.rs must state the default-path-scoped depth-counting boundaries exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+    assert_eq!(
+        cflat.matches(
+            "Under `encode_with_limits` the caller's `max_depth` is the ceiling instead, so neither boundary holds there (row 1368: a 5001-deep chain encodes at `max_depth: 8192`)."
+        )
+        .count(),
+        1,
+        "tests/inf15_stack_tests.rs must state the caller ceiling in the depth-counting paragraph exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F2; row 1504)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC6 (LOW, row 1314): the `Limits` summary line
 /// in `src/layout.rs:436` -- "Shared encode/decode limits, applied at
 /// encode and to every untrusted buffer." -- was filed as needing a

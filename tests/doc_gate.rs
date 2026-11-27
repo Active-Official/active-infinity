@@ -6263,6 +6263,86 @@ fn content_key_with_paragraph_scopes_the_4096_depth_bound_to_the_default_path() 
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1 (LOW, row 1503): the inf15
+/// header prose (tests/inf15_stack_tests.rs:34-35) stated 4096 as THE
+/// ceiling without default-path scope -- "at the real ceiling: a chain
+/// past 4096 nodes is refused cleanly with `infinity/depth`, in debug,
+/// instead of aborting". As a universal claim it is false: row 1368's
+/// regression test (tests/inf09_depth_tests.rs:200-265,
+/// `raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode`)
+/// proves `encode_with_limits(chain(5001), max_depth 8192)` returns Ok,
+/// so a chain past 4096 is not refused for depth when the caller's
+/// ceiling admits it. The sentence is now scoped the same way as rows
+/// 1370/1371/1500/1501 (default path + caller ceiling under
+/// `encode_with_limits`), and both halves are pinned here, exactly once
+/// each over the header `//!` block (file top to the first non-`//!`
+/// line), so a reword that drops the scoping fails the gate. The
+/// negative pin below asserts the old unscoped stem is absent; its "at
+/// the real ceiling" stem is deliberate -- the live scoped sentence
+/// uses the em-dash ("on the default path" + em-dash + "at the default
+/// ceiling: ...", written as `\u{2014}` in the asserts below), so it
+/// must not trip the pin. No production-code behaviour change: header prose + this pin
+/// only; the behaviour is already pinned by the row-1368 regression
+/// test (raised encode) and `annotated_chain_past_the_ceiling_is_refused_cleanly`
+/// (default-path refusal, tests/inf15_stack_tests.rs:113-122).
+#[test]
+fn inf15_header_scopes_the_4096_refusal_to_the_default_path() {
+    let inf15 = fs::read_to_string(repo_path("tests/inf15_stack_tests.rs"))
+        .expect("tests/inf15_stack_tests.rs exists");
+    let lines: Vec<&str> = inf15.lines().collect();
+    let mut block_end = 0;
+    while block_end < lines.len() && lines[block_end].trim_start().starts_with("//!") {
+        block_end += 1;
+    }
+    assert!(
+        block_end > 0,
+        "tests/inf15_stack_tests.rs must open with a `//!` header block"
+    );
+    let block = lines[..block_end].join("\n");
+    let bflat = block
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        bflat.matches(
+            "on the default path \u{2014} at the default ceiling: a chain past 4096 nodes is refused cleanly with `infinity/depth`, in debug, instead of aborting."
+        )
+        .count(),
+        1,
+        "the inf15 header must scope the 4096 refusal to the default path exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1; row 1503)"
+    );
+    assert_eq!(
+        bflat.matches(
+            "Under `encode_with_limits` the ceiling is the caller's `max_depth`, so a chain past 4096 is not refused for depth when the caller's ceiling admits it (row 1368: `encode_with_limits(chain(5001), `max_depth: 8192)` returns Ok)."
+        )
+        .count(),
+        1,
+        "the inf15 header must name the caller ceiling under encode_with_limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1; row 1503)"
+    );
+    assert!(
+        !bflat.contains("at the real ceiling: a chain past 4096 nodes is refused"),
+        "the inf15 header must not restate the old unscoped 4096 refusal sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1; row 1503)"
+    );
+    let cflat = inf15
+        .replace("//!", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        cflat.matches(
+            "on the default path \u{2014} at the default ceiling: a chain past 4096 nodes is refused cleanly with `infinity/depth`, in debug, instead of aborting."
+        )
+        .count(),
+        1,
+        "tests/inf15_stack_tests.rs must state the default-path-scoped 4096 refusal exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1; row 1503)"
+    );
+    assert!(
+        !cflat.contains("at the real ceiling: a chain past 4096 nodes is refused"),
+        "tests/inf15_stack_tests.rs must not restate the old unscoped 4096 refusal sentence anywhere (CAND-R2-INF-ENC-02-R3-DOC5-R1-F6-R1-F1; row 1503)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC6 (LOW, row 1314): the `Limits` summary line
 /// in `src/layout.rs:436` -- "Shared encode/decode limits, applied at
 /// encode and to every untrusted buffer." -- was filed as needing a

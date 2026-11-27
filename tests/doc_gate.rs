@@ -6485,12 +6485,31 @@ fn layout_rs_limits_summary_line_is_exactly_true_post_1307() {
     // via MIRROR_CLOSURE_BUDGET_SENTENCE (:5260, :5359-5365) -- so the pin's
     // truth-condition (the closed mirror) stays visible in this test. The one
     // property asserted here and nowhere else is that the two halves stand
-    // adjacent in a single sentence in the `check_prepared_limits` doc block.
+    // adjacent in a single sentence somewhere in the flattened whole file
+    // `src/canonical.rs` (the `cflat` search below), not inside any doc
+    // block. The doc-block location is pinned separately by the
+    // doc-block-sliced assertion below it (row 1507): the sentence lives in
+    // the `check_prepared_decoded_budget` doc block.
     assert!(
         cflat.contains(
             "is mirrored here over `Prepared`, term for term with `decode::check_decoded_budget` (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)"
         ),
         "src/canonical.rs must state the closed-mirror sentence that makes the Limits summary line exactly true (CAND-R2-INF-ENC-02-R3-DOC6)"
+    );
+    // Row 1507 (CAND-R2-INF-ENC-02-R3-DOC6-R1-F3-R1-F1, LOW): the `cflat`
+    // pin above proves adjacency somewhere in the flattened file, so a
+    // maintainer could move the complete sentence elsewhere while leaving a
+    // standalone parenthetical in this doc block and every pin above would
+    // stay green. Pin the full sentence, prefix and parenthetical adjacent,
+    // inside the `check_prepared_decoded_budget` doc-block slice, so that
+    // move fails this test.
+    let budget_flat = flatten_doc(doc_block_before(&canonical, MIRROR_CLOSURE_BUDGET_ANCHOR));
+    assert_eq!(
+        budget_flat
+            .matches("is mirrored here over `Prepared`, term for term with `decode::check_decoded_budget` (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307, closed the mirror by adding the Array, Interpolate, and SchemaField type-enum slot arms)")
+            .count(),
+        1,
+        "src/canonical.rs must state the closed-mirror sentence, prefix and parenthetical adjacent, inside the `check_prepared_decoded_budget` doc block exactly once (CAND-R2-INF-ENC-02-R3-DOC6-R1-F3, row 1375; row 1507)"
     );
     // Row 1373 (CAND-R2-INF-ENC-02-R3-DOC6-R1-F1, LOW): the whole-file count
     // above stays 1 when the summary sentence is qualified inside the `Limits`

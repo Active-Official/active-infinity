@@ -5979,13 +5979,17 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// encoded depth 8193), so the sentence now says "post-promotion
 /// depth"; (b) the annotation-ordering pass's fixed 65,536-entry
 /// render-stack valve (`MAX_RENDER_STACK`, src/canonical.rs)
-/// refuses an annotated subject deeper than about 32,768 levels
-/// with `infinity/limit` (kind "annotation key render stack") no
-/// matter how high the caller's `max_depth` is -- a 70,000-deep
-/// annotated chain under `max_depth: 100,000` is refused this way
-/// (probe-verified live pre-edit, 5 passed in
+/// refuses a nested single-element `Array` chain deeper than about
+/// 32,768 levels with `infinity/limit` (kind "annotation key render
+/// stack") no matter how high the caller's `max_depth` is -- a
+/// 70,000-deep annotated `Array` chain under `max_depth: 100,000`
+/// is refused this way (probe-verified live pre-edit, 5 passed in
 /// scratch/doc1366/probe.log; bisection: 32,769 encodes, 32,770
-/// trips). The stale comment at src/canonical.rs:4023 ("depth is
+/// trips). The valve caps retained `RenderAction` entries, not
+/// levels, so the threshold is shape-specific (row 1499): a
+/// 70,000-deep annotated `Unary` chain encodes under the same
+/// ceiling, and the sentences below are scoped to the `Array`
+/// fixture. The stale comment at src/canonical.rs:4023 ("depth is
 /// capped at 4096 by validate") is corrected in the same row; the
 /// valve is NOT scaled to `limits.max_depth` (coordinator
 /// decision: documentation route, no production behaviour change).
@@ -6014,6 +6018,32 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// node ceiling; live it is 4,194,304 -- `Limits::default().max_nodes`,
 /// src/layout.rs -- 4096 is the `strict()` value. The behavioural test
 /// uses the live 4,194,304.)
+///
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1 (LOW, row 1499): the
+/// render-stack sentences above (and in layout.md section 11 and
+/// src/canonical.rs `render_key_exact`) stated the ~32,768-level
+/// threshold and the 70k/30k instances as a universal annotated-subject
+/// limit, but the valve caps retained `RenderAction` entries
+/// (src/canonical.rs:4048, `stack.len() > MAX_RENDER_STACK`), so the
+/// threshold is shape-dependent: a nested single-element `Array` chain
+/// retains `Seq` + `Comma` per level (render_key_seq_item,
+/// src/canonical.rs:4387-4389) and trips past 32,769 levels (32,769
+/// encode, 32,770 trip -- probe-verified live pre-edit, 1 passed in
+/// scratch/doc1499/probe.log), while a `Unary` chain pushes only a
+/// `Visit` per level (src/canonical.rs:4223, popped before the check)
+/// and a 70,000-node annotated `Unary` chain encodes under
+/// `max_depth: 100,000` (same probe run). The row as filed carried
+/// src/canonical.rs:4216/:4040-4042/:4380-4382; live the Unary push
+/// is :4223, the length check is :4048, and the Array push is
+/// :4387-4389 (line drift since the row was filed; behaviour
+/// unchanged). The doc, the src comment, and the pins below now scope
+/// the threshold and the 70k/30k instances to the `Array` fixture and
+/// name the `Unary` counter-instance; the boundary and the Unary
+/// encode are pinned behaviourally in r2_inf_enc_02_tests.rs. (The
+/// 70,000-node annotated `Unary` encode emits 2,800,264 bytes; the
+/// row's "sub-1-MiB" is the rendered key, which fits the 1 MiB
+/// `KEY_BYTES` render budget, src/canonical.rs:3499-3501 -- not the
+/// image.)
 #[test]
 fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
@@ -6044,11 +6074,11 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     );
     assert_eq!(
         flat.matches(
-            "That still-encodes half has one fixed-budget exception: an annotated subject deeper than about 32,768 levels trips the pass's fixed render-stack valve (below) and is refused with `infinity/limit` (kind \"annotation key render stack\") even though its depth is inside the caller's ceiling."
+            "That still-encodes half has one fixed-budget exception: the pass's fixed render-stack valve (below) caps retained `RenderAction` entries, not levels of depth, so whether an annotated subject trips it depends on the subject's shape -- a nested single-element `Array` chain retains about two entries per level and trips the valve past about 32,768 levels (a 32,769-level chain encodes, a 32,770-level chain trips), and is refused with `infinity/limit` (kind \"annotation key render stack\") even though its depth is inside the caller's ceiling."
         )
         .count(),
         1,
-        "layout spec section 11 must name the render-stack-valve exception to the still-encodes half exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+        "layout spec section 11 must name the render-stack-valve exception to the still-encodes half exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366; scoped to the Array fixture per CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1, row 1499)"
     );
     assert_eq!(
         flat.matches(
@@ -6060,19 +6090,19 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     );
     assert_eq!(
         flat.matches(
-            "A valid render holds about two stack entries per level of depth, so an annotated subject deeper than about 32,768 levels trips the valve and is refused with `infinity/limit` (kind \"annotation key render stack\", limit 65,536) however high the caller's `max_depth` is -- raising `Limits` does not raise it."
+            "The valve refuses a render whose retained stack passes 65,536 entries: a nested single-element `Array` chain retains about two entries per level of depth, so such a chain deeper than about 32,768 levels trips the valve and is refused with `infinity/limit` (kind \"annotation key render stack\", limit 65,536) however high the caller's `max_depth` is -- raising `Limits` does not raise it. A `Unary` chain, by contrast, retains almost no entries per level -- each `Unary` pushes only a `Visit` for its operand, popped before the length check -- so a 70,000-deep annotated `Unary` chain encodes under the same ceiling."
         )
         .count(),
         1,
-        "layout spec section 11 must state the render-stack valve refusal and its independence from Limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+        "layout spec section 11 must state the render-stack valve refusal and its independence from Limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366; scoped to the Array fixture per CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1, row 1499)"
     );
     assert_eq!(
         flat.matches(
-            "A 70,000-deep annotated chain under `max_depth: 100,000` is refused this way, while the same chain unannotated, and a 30,000-deep annotated chain, both encode."
+            "A 70,000-deep annotated `Array` chain under `max_depth: 100,000` is refused this way, while the same chain unannotated, and a 30,000-deep annotated `Array` chain, both encode."
         )
         .count(),
         1,
-        "layout spec section 11 must name the 70k/30k render-stack instances exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366)"
+        "layout spec section 11 must name the 70k/30k render-stack instances exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F2, row 1366; scoped to the Array fixture per CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1, row 1499)"
     );
     assert!(
         !flat.contains("Encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."),

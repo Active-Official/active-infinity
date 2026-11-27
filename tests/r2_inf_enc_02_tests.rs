@@ -2944,3 +2944,113 @@ fn r2_inf_enc02_first_failing_check_keeps_its_code_default_path_mixed_nodes_dept
     assert_eq!(error.code(), "infinity/limit", "{error:?}");
     expect_depth(encode(&array_chain(4096)), 4096);
 }
+
+/// A chain of `unaries` nested `Unary` (`Neg`) nodes ending in one `Null`
+/// leaf, with the root annotated: `unaries + 1` nodes, leaf depth
+/// `unaries + 1`. The annotation makes the ordering pass render the root
+/// subject's content key, like `annotated_array_chain` -- but a `Unary`
+/// pushes only a `Visit` for its operand (src/canonical.rs), popped
+/// before the render-stack length check, so the chain retains almost no
+/// stack entries per level: the fixture for the shape-dependence of the
+/// render-stack valve (row 1499).
+fn annotated_unary_chain(unaries: usize) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut cur = module.push(Inode::Null);
+    for _ in 0..unaries {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    module.annotate(cur, AnnotationKind::Intent("row 1499".to_string()));
+    module
+}
+
+#[test]
+fn r2_inf_enc02_annotated_unary_70k_chain_at_raised_ceiling_encodes() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1 (LOW, row 1499): the
+    // ~32,768-level render-stack threshold is shape-dependent, not a
+    // universal annotated-subject limit. A 70,000-node annotated `Unary`
+    // chain under `max_depth: 100,000` is inside the caller's ceiling
+    // and encodes: each `Unary` pushes only a `Visit` for its operand
+    // (src/canonical.rs:4223), popped before the stack-length check
+    // (:4048), so the render retains about one entry in total and the
+    // valve never trips -- unlike the nested single-element `Array`
+    // chain of the same depth, which retains `Seq` + `Comma` per level
+    // and trips (see the boundary test below). Probe-verified live
+    // pre-edit (1 passed in scratch/doc1499/probe.log; the encode
+    // emits 2,800,264 bytes -- the row's "sub-1-MiB" is the rendered
+    // key, which fits the 1 MiB `KEY_BYTES` render budget).
+    let m = annotated_unary_chain(69_999);
+    assert_eq!(
+        m.node_count(),
+        70_000,
+        "R2-INF-ENC-02: the annotated Unary fixture must hold 70,000 nodes"
+    );
+    encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 100_000,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: the annotated Unary 70k chain encodes under max_depth 100,000");
+}
+
+#[test]
+fn r2_inf_enc02_annotated_array_chain_render_stack_boundary() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F1 (LOW, row 1499): pin the
+    // render-stack boundary directly, for the nested single-element
+    // `Array` fixture the ~32,768 threshold is scoped to. The valve
+    // checks `stack.len() > MAX_RENDER_STACK` (65,536) after each pop
+    // (src/canonical.rs:4048), and an `Array` level retains `Seq` +
+    // `Comma` (render_key_seq_item, :4387-4389), so a chain of A arrays
+    // retains 2A entries at the leaf `Visit` pop: A = 32,768 (32,769
+    // nodes) peaks at exactly 65,536 and encodes, A = 32,769 (32,770
+    // nodes) pops at 65,538 and is refused with `infinity/limit`
+    // (kind "annotation key render stack", limit 65,536). Bisection
+    // probe-verified live pre-edit (1 passed in
+    // scratch/doc1499/probe.log); the row-1366 bisection said the same
+    // (32,769 encodes, 32,770 trips).
+    let m = annotated_array_chain(32_768);
+    assert_eq!(
+        m.node_count(),
+        32_769,
+        "R2-INF-ENC-02: the boundary fixture must hold 32,769 nodes"
+    );
+    encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 100_000,
+            ..Limits::default()
+        },
+    )
+    .expect("R2-INF-ENC-02: the 32,769-node annotated Array chain encodes under max_depth 100,000");
+    let m = annotated_array_chain(32_769);
+    assert_eq!(
+        m.node_count(),
+        32_770,
+        "R2-INF-ENC-02: the boundary fixture must hold 32,770 nodes"
+    );
+    expect_limit(
+        encode_with_limits(
+            &m,
+            Limits {
+                max_depth: 100_000,
+                ..Limits::default()
+            },
+        ),
+        "annotation key render stack",
+        65_536,
+    );
+    let error = encode_with_limits(
+        &m,
+        Limits {
+            max_depth: 100_000,
+            ..Limits::default()
+        },
+    )
+    .expect_err("R2-INF-ENC-02: the 32,770-node annotated Array chain must refuse");
+    assert_eq!(error.code(), "infinity/limit", "{error:?}");
+}

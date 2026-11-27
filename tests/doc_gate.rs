@@ -6114,6 +6114,62 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     );
 }
 
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1 (LOW, row 1501): the CHANGELOG
+/// INF-09 bullet stated the 4096/4097 depth boundary without path scope --
+/// "A module at depth 4096 still encodes, validates and decodes; depth
+/// 4097 is the first refusal." As a universal claim it is false: row
+/// 1368's regression test (tests/inf09_depth_tests.rs:200-265,
+/// `raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode`)
+/// proves `encode_with_limits(chain(5001), max_depth 8192)` returns Ok,
+/// so "depth 4097 is the first refusal" holds only on the default path.
+/// The sentence sits in a paragraph the row-1369 site 1 opens with "On
+/// the default path", so scope may be inherited, but the sentence itself
+/// carried no qualifier. It is now scoped the same way as row 1369
+/// (default path + caller ceiling under `encode_with_limits`), and both
+/// halves are pinned here, exactly once each over the INF-09 changelog
+/// block (the bullet "- **Encode refuses modules deeper than the
+/// decoder's ceiling (INF-09).**" to the next "- **" bullet), so a reword
+/// that drops the scoping fails the gate. The negative pin below asserts
+/// the old unscoped sentence is absent; its capital-A stem is deliberate
+/// -- the live scoped sentence reads "On the default path, a module at
+/// ..." (lowercase), so it must not trip the pin. No production-code
+/// behaviour change: CHANGELOG wording + this pin only; the behaviour is
+/// already pinned by the row-1368 regression test.
+#[test]
+fn changelog_inf09_block_scopes_the_4096_4097_boundary_to_the_default_path() {
+    let changelog = fs::read_to_string(repo_path("CHANGELOG.md")).expect("CHANGELOG.md exists");
+    let start = changelog
+        .find("- **Encode refuses modules deeper than the decoder's ceiling (INF-09).**")
+        .expect("changelog must carry the INF-09 bullet");
+    let block = &changelog[start..];
+    let end = block[1..]
+        .find("\n- **")
+        .map(|i| i + 1)
+        .expect("an INF-10 bullet bounds the INF-09 block");
+    let block = &block[..end];
+    let flat = block.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "On the default path, a module at depth 4096 still encodes, validates and decodes; depth 4097 is the first refusal."
+        )
+        .count(),
+        1,
+        "CHANGELOG INF-09 block must scope the 4096/4097 boundary sentence to the default path exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1, row 1501)"
+    );
+    assert_eq!(
+        flat.matches(
+            "Under `encode_with_limits`, a module whose post-promotion depth is within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
+        )
+        .count(),
+        1,
+        "CHANGELOG INF-09 block must name the caller-ceiling half under encode_with_limits exactly once (CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1, row 1501)"
+    );
+    assert!(
+        !flat.contains("A module at depth 4096 still encodes, validates and decodes; depth 4097 is the first refusal."),
+        "CHANGELOG INF-09 block must not restate the old unscoped 4096/4097 boundary sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1, row 1501)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-DOC6 (LOW, row 1314): the `Limits` summary line
 /// in `src/layout.rs:436` -- "Shared encode/decode limits, applied at
 /// encode and to every untrusted buffer." -- was filed as needing a

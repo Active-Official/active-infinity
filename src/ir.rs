@@ -1339,10 +1339,12 @@ impl PartialEq for InfinityModule {
     /// two secret values.
     ///
     /// When either module cannot be prepared (dangling reference, duplicate
-    /// binding, cycle, …), [`InfinityModule::structurally_eq`] falls back to
-    /// a raw-arena comparison so `==` stays reflexive; use
+    /// binding, cycle, over a limit, …), [`InfinityModule::structurally_eq`]
+    /// falls back to a raw-arena comparison so `==` stays reflexive; use
     /// [`InfinityModule::try_structurally_eq`] when you need to distinguish
-    /// "different" from "unpreparable" (INF-07).
+    /// "different" from "unpreparable" (INF-07). The comparison always uses
+    /// the default ceilings; for a caller ceiling use
+    /// [`InfinityModule::structurally_eq_with_limits`].
     fn eq(&self, other: &Self) -> bool {
         self.structurally_eq(other)
     }
@@ -1705,7 +1707,9 @@ impl InfinityModule {
     /// and two unpreparable modules compare by their actual content. The
     /// fallback never treats "invalid" as "different". Use
     /// [`Self::try_structurally_eq`] when you need to distinguish
-    /// "different" from "unpreparable" (INF-07).
+    /// "different" from "unpreparable" (INF-07). This always prepares at the
+    /// default ceilings; for a caller ceiling use
+    /// [`Self::structurally_eq_with_limits`].
     pub fn structurally_eq(&self, other: &Self) -> bool {
         match self.try_structurally_eq(other) {
             Ok(equal) => equal,
@@ -1723,6 +1727,52 @@ impl InfinityModule {
     pub fn try_structurally_eq(&self, other: &Self) -> Result<bool, super::Error> {
         let left = crate::canonical::prepare(self)?;
         let right = crate::canonical::prepare(other)?;
+        Ok(Self::prepared_eq(
+            self.nodes.len(),
+            &left,
+            other.nodes.len(),
+            &right,
+        ))
+    }
+
+    /// Canonical structural equality under the caller's `limits`.
+    ///
+    /// The with-limits form of [`Self::structurally_eq`]: both modules are
+    /// prepared with `prepare_with_limits` instead of the default ceilings,
+    /// so a module past the default depth (or any other default ceiling)
+    /// can still be compared canonically against its own round-trip -- the
+    /// raised-ceiling counterpart of [`crate::encode_with_limits`] and
+    /// [`crate::decode_with`]. When either module cannot be prepared at the
+    /// caller limits this falls back to the raw-arena comparison (`raw_eq`),
+    /// exactly like [`Self::structurally_eq`] (INF-07) -- including a zero
+    /// ceiling, which is an argument error and therefore a prepare failure
+    /// here. Use [`Self::try_structurally_eq_with_limits`] when you need to
+    /// distinguish "different" from "unpreparable"; it surfaces the error
+    /// instead.
+    pub fn structurally_eq_with_limits(&self, other: &Self, limits: crate::layout::Limits) -> bool {
+        match self.try_structurally_eq_with_limits(other, limits) {
+            Ok(equal) => equal,
+            Err(_) => self.raw_eq(other),
+        }
+    }
+
+    /// Canonical structural equality under the caller's `limits`, or the
+    /// reason it cannot be decided.
+    ///
+    /// Returns `Ok(true)` / `Ok(false)` when both modules prepare at the
+    /// caller limits, and `Err` when `prepare_with_limits` fails on either
+    /// side -- the caller then knows the modules are unpreparable at those
+    /// limits rather than merely different. This is the tri-state form of
+    /// [`Self::structurally_eq_with_limits`]: the bool form answers with
+    /// the raw-arena fallback where this answers with the error (INF-07).
+    /// A zero ceiling is an argument error (`Error::InvalidArgument`).
+    pub fn try_structurally_eq_with_limits(
+        &self,
+        other: &Self,
+        limits: crate::layout::Limits,
+    ) -> Result<bool, super::Error> {
+        let left = crate::canonical::prepare_with_limits(self, limits)?;
+        let right = crate::canonical::prepare_with_limits(other, limits)?;
         Ok(Self::prepared_eq(
             self.nodes.len(),
             &left,

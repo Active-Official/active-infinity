@@ -3458,10 +3458,18 @@ fn key_index(
 /// collision, the same assumption the format already makes for content
 /// addressing).
 ///
-/// There is no depth cap on the key any more. Depth is bounded upstream
-/// by `prepare()`, which validates the module at
-/// `Limits::default().max_depth` (4096, INF-09) before the order is
-/// derived, so the key never sees a deeper subtree — and the render is
+/// There is no depth cap on the key any more. On the default path,
+/// depth is bounded upstream by `prepare()`, which validates the
+/// module at `Limits::default().max_depth` (4096, INF-09) before the
+/// order is derived, so on that path the key never sees a deeper
+/// subtree -- but under `prepare_with_limits` the ceiling is the
+/// caller's `max_depth` (R2-INF-ENC-02), so the key does see deeper
+/// subtrees there: a 70,000-deep annotated `Unary` chain encodes
+/// under `max_depth: 100,000` (rows 1499, 1500). A deeper subject is
+/// still refused by the separate shape-dependent render-stack valve
+/// (`MAX_RENDER_STACK`, `render_key_exact`): an annotated
+/// single-element `Array` chain trips it past about 32,768 levels
+/// however high the caller's `max_depth` is. The render is
 /// iterative (an explicit action stack, `render_key_exact`), because a
 /// recursive render aborted the process with a stack overflow in debug
 /// on chains deeper than ~150 (INF-15) and a legal 4096-deep chain must

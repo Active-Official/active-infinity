@@ -18,11 +18,13 @@
 //! fits in 1 MiB, produced by `render_key_exact` — an explicit action
 //! stack (`src/canonical.rs`) — and a Blake3 tree-hash digest past it
 //! (`subtree_digest`, likewise iterative). There is no depth cap on the
-//! key itself any more: depth is bounded upstream by `prepare()` at
-//! `Limits::default().max_depth` (4096, INF-09). The recursive render
-//! that aborted is gone — no `render()` remains in `canonical.rs` — so
-//! INF-15 needed no source change of its own. This file pins that, so
-//! the abort can never come back silently.
+//! key itself any more: depth is bounded upstream, on the default path,
+//! by `prepare()` at `Limits::default().max_depth` (4096, INF-09);
+//! under `encode_with_limits`, `prepare_with_limits` bounds it by the
+//! caller's `max_depth` instead. The recursive render that aborted is
+//! gone — no `render()` remains in `canonical.rs` — so INF-15 needed
+//! no source change of its own. This file pins that, so the abort can
+//! never come back silently.
 //!
 //! One expectation changed with INF-10 and is pinned as the new correct
 //! behaviour, not as a regression: a 200-deep annotated chain is now a

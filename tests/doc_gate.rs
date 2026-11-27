@@ -6121,6 +6121,54 @@ fn layout_rs_limits_summary_line_is_exactly_true_post_1307() {
         ),
         "src/canonical.rs must state the closed-mirror sentence that makes the Limits summary line exactly true (CAND-R2-INF-ENC-02-R3-DOC6)"
     );
+    // Row 1373 (CAND-R2-INF-ENC-02-R3-DOC6-R1-F1, LOW): the whole-file count
+    // above stays 1 when the summary sentence is qualified inside the `Limits`
+    // doc or moved into a `//` comment elsewhere, so it cannot pin the doc
+    // itself. Slice the contiguous `///` block immediately preceding
+    // `pub struct Limits` and pin the sentence inside that block.
+    let layout_lines: Vec<&str> = layout.lines().collect();
+    let limits_idx = layout_lines
+        .iter()
+        .position(|line| line.trim_start() == "pub struct Limits {")
+        .expect("src/layout.rs has a `pub struct Limits`");
+    // Walk back over attribute lines (`#[derive(...)]`) to the doc block.
+    let mut block_end = limits_idx;
+    while block_end > 0 && layout_lines[block_end - 1].trim_start().starts_with("#[") {
+        block_end -= 1;
+    }
+    let mut block_start = block_end;
+    while block_start > 0
+        && layout_lines[block_start - 1]
+            .trim_start()
+            .starts_with("///")
+    {
+        block_start -= 1;
+    }
+    let block = layout_lines[block_start..block_end].join("\n");
+    let bflat = block
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        bflat.matches(
+            "Shared encode/decode limits, applied at encode and to every untrusted buffer."
+        )
+        .count(),
+        1,
+        "the Limits doc block itself (src/layout.rs, immediately above `pub struct Limits`) must state the summary line exactly once (CAND-R2-INF-ENC-02-R3-DOC6-R1-F1)"
+    );
+    for forbidden in [
+        "three documented omissions",
+        "except for three slot classes",
+        "closing the mirror is a follow-up",
+    ] {
+        assert!(
+            !bflat.contains(forbidden),
+            "the Limits doc block must not carry the qualification {:?} (CAND-R2-INF-ENC-02-R3-DOC6-R1-F1)",
+            forbidden
+        );
+    }
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R2-F2 (row 1346, LOW):

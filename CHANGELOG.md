@@ -159,7 +159,7 @@
   path, a module at depth 4096 still encodes, validates and decodes;
   depth 4097 is the first refusal. Under `encode_with_limits`, a module
   whose post-promotion depth is within the caller's ceiling but deeper
-  than 4096 still encodes even though the default decoder refuses it.
+  than 4096 can still encode even though the default decoder refuses it.
   Not hash-affecting for any module that decoded before:
   only modules past the ceiling change behaviour, and those never
   round-tripped at default limits.

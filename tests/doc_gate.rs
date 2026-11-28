@@ -4405,26 +4405,43 @@ fn prepared_decoded_budget_mirror_is_closed() {
 }
 
 /// Slice section 11 (heading "## 11. Limits" to the next "\n## 12.") out of
-/// a spec string. The start marker is newline-anchored
-/// (`spec.find("\n## 11. Limits")`, skipping the newline), so a quoted
-/// heading, an inline-code mention, or a TOC-like line earlier in the spec
-/// cannot move the slice start (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1,
-/// row 1325). The end marker is fence-aware
+/// a spec string. The start marker matches the EXACT heading line
+/// (`"\n## 11. Limits\n"`, skipping the newline), and must occur exactly
+/// once, so a quoted heading, an inline-code mention, or a TOC-like line
+/// earlier in the spec cannot move the slice start
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1, row 1325), and neither can
+/// a line-start duplicate: a duplicated heading, a "## 11. Limits (draft)"
+/// line, or the same line inside an HTML comment or fence earlier in the spec
+/// used to win the first-match search and move the slice start
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F1, row 1394 -- the
+/// trailing "\n" rules out the suffixed forms, the single-occurrence assert
+/// fails closed on a true duplicate). The end marker is fence-aware
 /// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4, row 1336): a
 /// "## 12." line inside a fenced code block in section 11 does not end the
 /// slice -- only the first "## 12." at a line start outside a fence does.
 fn section_11(spec: &str) -> &str {
-    let start = spec
-        .find("\n## 11. Limits")
-        .map(|i| i + 1)
-        .expect("layout spec has a section 11");
+    // Row 1394: exact heading line, single occurrence. `match_indices`
+    // returns the index of the leading '\n', so `first + 1` lands at the
+    // '#', exactly as the old `find("\n## 11. Limits")` + 1 did; the
+    // trailing "\n" is what makes the match exact-line. A duplicate heading
+    // panics here on an explicit assert (not the missing-heading `.expect`
+    // below it), so the two failure modes stay distinguishable.
+    let marker = "\n## 11. Limits\n";
+    let mut hits = spec.match_indices(marker);
+    let (first, _) = hits.next().expect("layout spec has a section 11");
+    assert!(
+        hits.next().is_none(),
+        "layout spec must have exactly one section 11 heading (row 1394: a duplicate line-start heading would let a fake section 11 win the slice)"
+    );
+    let start = first + 1;
     let section = &spec[start..];
     // The end search skips "## 12." lines inside fenced code blocks
     // (row 1336): a fenced example earlier in section 11 would otherwise
     // end the slice early. Track ``` fence opens/closes while scanning
     // line starts; the first "## 12." at a line start OUTSIDE a fence ends
     // the slice. The `.expect` keeps the row-1397/1401 no-section-12
-    // behavior (fail-closed); the start search is untouched (row 1325).
+    // behavior (fail-closed); the start search is the row-1325 anchor as
+    // hardened by row 1394 (exact heading line, single occurrence).
     let mut in_fence = false;
     let mut offset: usize = 0;
     let mut end: Option<usize> = None;
@@ -4933,6 +4950,64 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
         ),
         "the section-11 slice must not contain the claim parked under the fake heading in section 10"
     );
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F1 (LOW, row 1394):
+/// meta-test for the section-11 slice START boundary. The row-1325 anchor
+/// defeats only non-line-start occurrences: a line-start fake heading still
+/// wins, because `section_11` took the first line-start match. This test
+/// replays F2's exploit shape in memory, on the real spec read from disk: a
+/// line-start duplicate `## 11. Limits` heading at the end of section 10
+/// carrying the claim, the claim deleted from the real section 11, and the
+/// slot-enumeration tail moved with the claim -- the live equivalent of the
+/// row-1325 carve-out sentence, which row 1234 removed ("One slot is not yet
+/// charged"), and the shape that kept all ten legs of the Limits-claims gate
+/// green against the old helper (pre-fix replay: variant B tuple (true, true,
+/// true, true)). With the fixed helper this test PASSES (`section_11` panics
+/// on the duplicate heading); with the old helper it FAILS (no panic -- the
+/// slice starts at the fake heading). The claim text is the gate's actual pin
+/// (`ENCODE_SIDE_REFUSAL_SENTENCE`), not a copy, and the fixture asserts its
+/// own shape (exactly two exact headings, claim deleted from the real section
+/// 11) so it cannot pass vacuously.
+#[test]
+#[should_panic(expected = "exactly one section 11")]
+fn layout_spec_section_11_slice_rejects_duplicate_line_start_heading() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let claim_anchor = "`encode_with_limits`/`encode`\nrefuse what the same-profile decoder";
+    assert_eq!(
+        spec.matches(claim_anchor).count(),
+        1,
+        "fixture precondition: claim sentence start unique in the live spec"
+    );
+    let claim_start = spec.find(claim_anchor).expect("claim sentence start");
+    let claim_end_rel = spec[claim_start..]
+        .find("decodes under `decode_with` with the same `limits`.")
+        .expect("claim sentence end");
+    let claim_end =
+        claim_start + claim_end_rel + "decodes under `decode_with` with the same `limits`.".len();
+    let without_claim = format!("{}{}", &spec[..claim_start], &spec[claim_end..]);
+    assert!(
+        !without_claim.contains(claim_anchor),
+        "fixture precondition: claim deleted from the real section 11"
+    );
+    // Line-start duplicate heading at the end of section 10, carrying the
+    // claim with its scope and the slot-enumeration tail (the adjacency
+    // context the claim needs to keep the gate green).
+    let fake = format!(
+        "## 11. Limits\n\nallocates a full struct or tuple on push. {}\n",
+        ENCODE_SIDE_REFUSAL_SENTENCE
+    );
+    let mutated = without_claim.replacen(
+        "\n## 11. Limits\n",
+        &format!("\n{}\n## 11. Limits\n", fake),
+        1,
+    );
+    assert_eq!(
+        mutated.matches("\n## 11. Limits\n").count(),
+        2,
+        "fixture precondition: exactly two exact section-11 headings"
+    );
+    let _ = section_11(&mutated);
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4 (LOW, row 1336):

@@ -5989,7 +5989,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// levels, so the threshold is shape-specific (row 1499): a
 /// 70,000-deep annotated `Unary` chain encodes under the same
 /// ceiling, and the sentences below are scoped to the `Array`
-/// fixture. The stale comment at src/canonical.rs:4023 ("depth is
+/// fixture. The stale comment in src/canonical.rs `render_key_exact` ("depth is
 /// capped at 4096 by validate") is corrected in the same row; the
 /// valve is NOT scaled to `limits.max_depth` (coordinator
 /// decision: documentation route, no production behaviour change).

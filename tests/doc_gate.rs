@@ -7059,3 +7059,119 @@ fn layout_spec_states_the_proof_encode_leg_builds_a_second_image_bounded_by_max_
         "layout spec section 11 must keep the point that the canonical proof's decode+encode is not in the `max_working_bytes` budget (CAND-R2-INF-ENC-02-R3-DOC7-R1-F2; row 1382)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F3-R1-F3 (row 1393, LOW): the seven
+/// charge-relative admission branches in `tests/decode_budget_tests.rs`
+/// (`if charge > (1 << 20) { ... } else { ... }`, one per 1 MiB leg) execute
+/// their `else` (admission) arm only on 32-bit targets: the derived charges
+/// (1,572,864 / 1,572,868 on 64-bit) never fit 1 MiB there, and CI runs no
+/// i686 job (zero `i686` lines in `.github/workflows/ci.yml`) and no
+/// `cargo test` on wasm32 (the wasm job builds the library only). The
+/// branches are therefore covered on 64-bit only by the manual
+/// forced-predicate experiment of the commit that added them -- and a later
+/// re-hard-code of the size (e.g. `size_of::<String>()` replaced by 24, or
+/// 24 replaced by 12) keeps 64-bit CI green. This pin makes CI fail on a
+/// re-hard-code: for EACH of the seven live sites it asserts that the
+/// `let charge = ...` derivation feeding the site is derived from
+/// `size_of` and contains no hard-coded size literal. The pin is on the
+/// derivation STATEMENT (not the surrounding prose): the comments around
+/// these sites legitimately spell out the 64-bit/32-bit numbers
+/// (1,572,864, 786,432, ...) and the count literals, so a whole-region
+/// "no digits" assert would false-positive. The derivation statements
+/// themselves contain exactly one numeric literal -- the fixture count
+/// `65_536u64` -- and the size components carry no digits at all, so after
+/// stripping the `size_of::<...>()` calls, the `as u64` casts and the count
+/// literal, no ASCII digit may remain. A re-hard-code (`24u64`, `24`, `12`,
+/// ...) leaves a digit behind and fails this pin at the digit assert.
+/// The count literal itself is pinned to `65_536u64`: a fixture re-counted
+/// to another count fails this pin loudly and must update it here. The site
+/// count (7) and the enclosing test fn per site are pinned too: a new
+/// eighth site, or a site moved to another test, must be reviewed here
+/// rather than silently escaping the pin. Row 1391's branches are
+/// preserved (option (b) of the row; the re-scale option (c) would have
+/// deleted them and the i686-job option (a) is blocked by the gated
+/// `ci.yml` and by row 1538's wasm32 `wait-timeout` E0433).
+#[test]
+fn decode_budget_charge_relative_legs_derive_from_size_of() {
+    let tests = fs::read_to_string(repo_path("tests/decode_budget_tests.rs"))
+        .expect("decode_budget_tests.rs exists");
+    let needle = "if charge > (1 << 20) {";
+    let sites: Vec<usize> = tests.match_indices(needle).map(|(i, _)| i).collect();
+    assert_eq!(
+        sites.len(),
+        7,
+        "expected exactly seven charge-relative admission branches in decode_budget_tests.rs (row 1393 pins all seven); a new site must be pinned here, a removed site must drop its pin -- got {}",
+        sites.len()
+    );
+    // Enclosing test fn per site, in file order: the enum-String test feeds
+    // two sites (lenient + canonical legs), the Interpolate Expr test feeds
+    // two (lenient + canonical), then one each for the Interpolate Literal
+    // decode test and the two encode-mirror tests.
+    let expected_fns = [
+        "r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood",
+        "r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood",
+        "r2_dec03r2_interpolate_parts_refuse_expr_flood",
+        "r2_dec03r2_interpolate_parts_refuse_expr_flood",
+        "r2_dec03r2_interpolate_parts_refuse_empty_literal_flood",
+        "r2_inf_enc02_mirror1307_interpolate_parts_encode_refuses_tight_budget",
+        "r2_inf_enc02_mirror1307_type_enum_slots_encode_refuses_tight_budget",
+    ];
+    for (n, site) in sites.iter().enumerate() {
+        let before = &tests[..*site];
+        let fn_pos = before
+            .rfind("\nfn ")
+            .expect("each charge-relative site must sit inside a test fn");
+        let name_start = fn_pos + 4;
+        let name_end = before[name_start..]
+            .find('(')
+            .expect("the enclosing test fn name must be followed by `(`");
+        let enclosing = &before[name_start..name_start + name_end];
+        assert_eq!(
+            enclosing, expected_fns[n],
+            "charge-relative site {} must sit in its expected test fn (a move must be reviewed in this pin)",
+            n + 1
+        );
+        let let_pos = before.rfind("let charge =").expect(
+            "each charge-relative site must be fed by a `let charge =` derivation above it",
+        );
+        let stmt = &tests[let_pos..];
+        let semi = stmt
+            .find(';')
+            .expect("the charge derivation must terminate with `;`");
+        let derivation = &stmt[..=semi];
+        assert!(
+            derivation.contains("size_of::<"),
+            "charge derivation feeding site {} (in {enclosing}) must derive from size_of, not a hard-coded size: {derivation}",
+            n + 1
+        );
+        // No hard-coded size literal: strip the size_of calls, the `as u64`
+        // casts and the one legitimate numeric literal (the fixture count
+        // `65_536u64` -- a count, not a size); a digit left behind is a
+        // hard-coded size (24, 12, 32, 16, 40, 20, 64, 56, ...).
+        let mut stripped = strip_size_of_calls(derivation);
+        stripped = stripped.replace(" as u64", "");
+        stripped = stripped.replace("65_536u64", "");
+        assert!(
+            !stripped.chars().any(|c| c.is_ascii_digit()),
+            "charge derivation feeding site {} (in {enclosing}) must not contain a hard-coded size literal (re-hard-coding size_of::<String>() to 24, or 24 to 12, must fail this pin): stripped derivation still contains a digit: {stripped:?} (full derivation: {derivation})",
+            n + 1
+        );
+    }
+}
+
+/// Remove every `size_of::<T>()` call from `s` (row 1393 pin helper).
+/// The span runs from `size_of::<` through the closing `>()`.
+fn strip_size_of_calls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("size_of::<") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let close = after
+            .find(">()")
+            .expect("every size_of::<...> call must close with `>()`");
+        rest = &after[close + 3..];
+    }
+    out.push_str(rest);
+    out
+}

@@ -2187,6 +2187,103 @@ fn r2_inf_enc02_mirror1307_type_enum_slots_encode_refuses_tight_budget() {
 }
 
 #[test]
+fn r2_inf_enc02_mirror1389_table_field_tuple_encode_decode_boundary() {
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F2-R1-F2 (LOW, row 1389): the
+    // mirror test's Table assertion proved only that the bare
+    // `size_of::<NodeId>()` form is ABSENT from the Table arm -- deleting
+    // the tuple charge from the Table/SchemaTable arm, or the whole arm,
+    // left the gate green (the row-1389 probe proves it live), while the
+    // encode side then under-charges by 32 B per field: encode `Ok`,
+    // same-profile decode `Limit`. This test is the Table arm's
+    // exact-boundary encode/decode pin, the analogue of the three row-1307
+    // exact-boundary encode tests above (Array children, Interpolate parts,
+    // type-enum member slots): one Table root with N distinct one-char
+    // fields, all pointing at one shared Null. The charge is derived from
+    // size_of, not hard-coded (row 1319): N x
+    // (size_of::<(String, NodeId)>() + 1) -- 52 x 33 = 1,716 on this
+    // 64-bit host. The fixture charges nothing else: Null nodes cost 0,
+    // the Table is the root so there is no Array-children charge, and there
+    // are no bindings, annotations, provenance or extensions -- so the
+    // boundary pins the field-tuple charge in isolation, not a sum. (Field
+    // names need only be distinct -- DuplicateField is the only name rule
+    // -- so 52 distinct one-char ASCII names fit one Table.)
+    let names: Vec<String> = ('a'..='z')
+        .chain('A'..='Z')
+        .map(|c| c.to_string())
+        .collect();
+    let count = names.len() as u64;
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let fields: Vec<(String, NodeId)> = names.into_iter().map(|name| (name, null)).collect();
+    let root = module.push(Inode::Table { fields });
+    module.set_root(Some(root));
+    // The charge is derived from size_of, not hard-coded (row 1319):
+    // count x (size_of::<(String, NodeId)>() + 1) -- 52 x 33 = 1,716 on
+    // this 64-bit host.
+    let charge = count * (std::mem::size_of::<(String, NodeId)>() as u64 + 1);
+    // Exact boundary: the derived charge admits at encode (the charge
+    // trips only when the total EXCEEDS the budget), one byte less refuses;
+    // the decode round-trip under the same budget pins encode==decode.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit exactly {count} x {} bytes at encode",
+        std::mem::size_of::<(String, NodeId)>() + 1
+    );
+    let image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    let admit_decode_msg = format!(
+        "a {charge}-byte budget must admit exactly {count} x {} bytes at decode",
+        std::mem::size_of::<(String, NodeId)>() + 1
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_decode_msg);
+    let (tables, fields, schema_tables, schema_fields) = count_table_fields(&decoded);
+    assert_eq!(tables, 1);
+    assert_eq!(fields, count as usize);
+    assert_eq!(schema_tables, 0);
+    assert_eq!(schema_fields, 0);
+    assert!(
+        decoded
+            .nodes()
+            .iter()
+            .filter_map(|node| match node {
+                Inode::Table { fields } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.iter().map(|(name, _)| name.len()))
+            .all(|len| len == 1),
+        "every boundary field name must be one char"
+    );
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Table field tuples at encode",
+            charge - 1
+        ),
+    );
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Table field tuples at decode",
+            charge - 1
+        ),
+    ));
+    // Names-only budget: without the tuple charge the fixture would cost
+    // count x 1 bytes and admit here -- this leg pins that the tuple charge
+    // is present at all, not just its exact size.
+    assert_limit(&assert_refuses(
+        decode_with(&image, with_budget(count)),
+        "a names-only budget must refuse the Table field tuples at decode",
+    ));
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(count)),
+        count,
+        "a names-only budget must refuse the Table field tuples at encode",
+    );
+    // ... and the default path still succeeds.
+    let decoded = decode(&image).expect("default decode still succeeds");
+    assert_eq!(count_table_fields(&decoded).1, count as usize);
+}
+
+#[test]
 fn r2_inf_enc02_mirror1307_strict_canary_encode_refuses() {
     // CAND-R2-INF-ENC-02-R3-MIRROR-01 (HIGH, row 1307) -- the strict canary
     // from the row-1296 round-3 review (F1), re-scoped by row 1319: 15,000

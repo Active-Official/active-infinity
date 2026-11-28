@@ -6172,7 +6172,7 @@ fn changelog_inf09_block_scopes_the_4096_4097_boundary_to_the_default_path() {
     );
     assert_eq!(
         flat.matches(
-            "Under `encode_with_limits`, a module whose post-promotion depth is within the caller's ceiling but deeper than 4096 still encodes even though the default decoder refuses it."
+            "Under `encode_with_limits`, a module whose post-promotion depth is within the caller's ceiling but deeper than 4096 can still encode even though the default decoder refuses it."
         )
         .count(),
         1,
@@ -6181,6 +6181,10 @@ fn changelog_inf09_block_scopes_the_4096_4097_boundary_to_the_default_path() {
     assert!(
         !flat.contains("A module at depth 4096 still encodes, validates and decodes; depth 4097 is the first refusal."),
         "CHANGELOG INF-09 block must not restate the old unscoped 4096/4097 boundary sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1, row 1501)"
+    );
+    assert!(
+        !flat.contains("still encodes even though the default decoder refuses it"),
+        "CHANGELOG INF-09 block must not restate the old unqualified caller-ceiling sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1-R1-F1, row 1515)"
     );
 }
 

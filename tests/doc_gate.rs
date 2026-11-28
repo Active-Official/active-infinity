@@ -928,6 +928,35 @@ fn layout_spec_bounds_the_re_encoded_image_by_max_total_bytes() {
         !flat.contains("re-encoded image itself is bounded by `Limits::max_decoded_bytes`"),
         "layout spec must not state the stale mislabel bounding the re-encoded image by `Limits::max_decoded_bytes`"
     );
+    // CAND-R2-INF-ENC-02-R3-DOC7-R1-F3 (row 1383, LOW): the two asserts
+    // above pin only the spec PROSE, so reverting `check_total_bytes` to
+    // `limits.max_decoded_bytes` (or dropping the proof's call to it) left
+    // this gate green while the spec sentence went false. Pin the code fact
+    // the prose cites (src/encode.rs:401-413): the limit inside
+    // `check_total_bytes` itself must be `limits.max_total_bytes`.
+    // The read is scoped to the `check_total_bytes` fn body -- a
+    // whole-file `contains` would be satisfiable by a comment elsewhere
+    // (row 1379 / row 1526 weakness), so the slice runs from the
+    // column-0 fn signature (the same anchor the neighboring test uses)
+    // to the fn's column-0 closing brace. The `max_decoded_bytes`
+    // negative pins the revert direction named in the row.
+    let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("encode.rs exists");
+    let fn_start = encode
+        .find("\nfn check_total_bytes(total: u64, limits: Limits) -> Result<()> {")
+        .expect("src/encode.rs must still define check_total_bytes");
+    let fn_body = &encode[fn_start..];
+    let fn_end = fn_body
+        .find("\n}")
+        .expect("src/encode.rs check_total_bytes must have a column-0 closing brace");
+    let check_total_bytes_body = &fn_body[..fn_end];
+    assert!(
+        check_total_bytes_body.contains("let limit = limits.max_total_bytes;"),
+        "src/encode.rs check_total_bytes must bound the re-encoded image by limits.max_total_bytes (the code fact the layout spec cites)"
+    );
+    assert!(
+        !check_total_bytes_body.contains("max_decoded_bytes"),
+        "src/encode.rs check_total_bytes must not use the decoded-budget ceiling (a revert to limits.max_decoded_bytes would make the layout spec false)"
+    );
 }
 
 #[test]

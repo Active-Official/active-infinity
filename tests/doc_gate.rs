@@ -872,11 +872,16 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
     // also matches a suffix-extended rename (`fn check_total_bytes_renamed`),
     // which control (c) proved stays green; the full signature pins the
     // exact fn name. Row-1378 control: renaming `check_prepared_limits`
-    // (def + its one call site) fails this test at the anchored assert.
+    // (def + its call sites) fails this test at the anchored assert.
+    // Row 1384 (CAND-R2-INF-ENC-02-R3-DEF1): `check_prepared_limits`
+    // widened to `pub(crate)` so `encode_prepared_into` can re-check the
+    // prepared counts under the emission limits; the anchor above carries
+    // the qualifier, so the column-0 + full-signature properties still
+    // hold and the rename control still bites.
     let canonical = fs::read_to_string(repo_path("src/canonical.rs")).expect("canonical.rs exists");
     assert!(
         canonical.contains(
-            "\nfn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()>"
+            "\npub(crate) fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()>"
         ),
         "src/canonical.rs must still define check_prepared_limits (named by the layout spec)"
     );
@@ -6050,9 +6055,12 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
         1,
         "canonical.rs Doc B must state the exact-numbers sentence exactly once (CAND-R2-INF-ENC-02-R3-PIN1)"
     );
+    // Row 1384 (CAND-R2-INF-ENC-02-R3-DEF1): the sentence was reworded
+    // to include the emission re-check; the pin tracks the live wording,
+    // still exactly once.
     assert_eq!(
         flat.matches(
-            "a strict-profile encoding is refused at encode (here, for the prepared ceilings and the decoded budget; in `encode_prepared_into`, for the emitted-table, working-bytes and total-size ceilings) instead of producing an image the strict decoder refuses"
+            "a strict-profile encoding is refused at encode (here, for the prepared ceilings and the decoded budget; in `encode_prepared_into`, for the total size, then the prepared ceilings re-checked under the emission limits, then the emitted-table and working-bytes ceilings) instead of producing an image the strict decoder refuses"
         )
         .count(),
         1,

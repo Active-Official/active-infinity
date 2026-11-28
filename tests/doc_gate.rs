@@ -828,6 +828,27 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
         encode.contains("\nfn check_total_bytes(total: u64, limits: Limits) -> Result<()>"),
         "src/encode.rs must still define check_total_bytes (named by the layout spec)"
     );
+    // Call-edge checks (CAND-R2-INF-ENC-02-R3-PIN2-R1-F2, row 1379): the
+    // anchored asserts above pin only that the enforcement fns EXIST, so
+    // deleting either call site left this gate green (row-1379 negative
+    // control (a)). The spec clauses at :787/:791 document a call edge
+    // (`prepare_with_limits` -> `check_prepared_limits`,
+    // `exact_image_size` -> `check_total_bytes`), so pin the call text
+    // itself: deleting the call must fail this test at the assert below.
+    // First hop: `prepare` delegates to `prepare_with_limits` with the
+    // decoder's defaults (src/canonical.rs:568).
+    assert!(
+        canonical.contains("prepare_with_limits(module, Limits::default())"),
+        "src/canonical.rs `prepare` must delegate to `prepare_with_limits` with the default limits (the first hop of the spec's `prepare` -> `check_prepared_limits` edge)"
+    );
+    assert!(
+        canonical.contains("check_prepared_limits(&prepared, limits)?;"),
+        "src/canonical.rs `prepare_with_limits` must call `check_prepared_limits` on the prepared module (the spec's `prepare_with_limits` -> `check_prepared_limits` edge)"
+    );
+    assert!(
+        encode.contains("check_total_bytes(total, limits)?;"),
+        "src/encode.rs `exact_image_size` must call `check_total_bytes` on the computed total (the spec's `exact_image_size` -> `check_total_bytes` edge)"
+    );
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC7 (row 1316, LOW, doc-only): docs/spec/layout.md:817

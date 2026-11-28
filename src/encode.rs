@@ -330,9 +330,13 @@ fn size_pad(len: u64) -> u64 {
 /// terms are exact too, and the total is always a multiple of 8.
 ///
 /// The check runs after `build_node_tables` — the tables are what the
-/// omitted sizes are read from — but before `image` is cleared or reserved,
-/// so a too-large module still fails before the encoder allocates the
-/// image. Building the tables is not the allocation this guards: the tables
+/// omitted sizes are read from — but before `image` is reserved, so a
+/// too-large module still fails before the encoder allocates the image.
+/// `image` is cleared before the check (row 1386), which changes nothing
+/// here: clearing neither allocates nor frees, it only drops the caller's
+/// bytes, so a refused encode leaves the buffer empty as well as
+/// unallocated. Building the tables is not the allocation this guards:
+/// the tables
 /// are proportional to the module the caller already holds, while the image
 /// would be a second ~4 GiB. The final `u32::try_from(image.len())` in
 /// `encode_prepared_into` stays as the exact-size backstop.
@@ -656,12 +660,21 @@ pub(crate) fn encode_prepared_into(
     // here — moved up from the edges section, where they were previously
     // computed — because the size check needs their count.
     let edges = derive_edges(prepared);
+    // Row 1386 (CAND-R2-INF-ENC-02-R3-DEF1-R1-F3): clear before the
+    // pre-write checks, not after them. A refusal below used to leave a
+    // caller-supplied non-empty buffer untouched at this level, so the
+    // `image.is_empty()` refusal assertions advertised a guarantee the
+    // function did not provide. `clear()` preserves capacity, so the
+    // buffer-reuse contract is unchanged; only the bytes go. Boundary:
+    // this does not cover a `set_span` `Error::TooLarge` after writing
+    // has begun -- a partial image can still escape at this level there,
+    // and the public wrapper's Err-clear (INF-L06) remains the backstop.
+    image.clear();
     exact_image_size(prepared, &tables, &edges, limits)?;
     check_prepared_limits(prepared, limits)?;
     check_emitted_limits(prepared, &tables, &edges, limits)?;
 
     let capacity = HEADER_SIZE + prepared.nodes.len() * NODE_RECORD_SIZE;
-    image.clear();
     image.reserve(capacity);
     image.resize(HEADER_SIZE, 0);
 
@@ -2058,6 +2071,32 @@ mod tests {
                 "three annotations past the ceiling must refuse with infinity/limit; got {other:?}"
             ),
         }
+        // Row 1386 (CAND-R2-INF-ENC-02-R3-DEF1-R1-F3): the same refusal
+        // with a caller-supplied non-empty buffer. Before the fix the
+        // `image.is_empty()` assertions above passed only because those
+        // tests start from an empty buffer: `image.clear()` ran after
+        // the pre-write checks, so a refusal left a caller-supplied
+        // buffer untouched at `encode_prepared_into`. The clear now runs
+        // above the checks, so the refusal leaves the buffer empty
+        // (capacity preserved: `clear()` never deallocates). Boundary:
+        // this does not cover a `set_span` `Error::TooLarge` after
+        // writing has begun -- a partial image can still escape at this
+        // level there, and the public wrapper's Err-clear (INF-L06)
+        // remains the backstop for that case.
+        let mut image = vec![0xAA; 16];
+        let cap_before = image.capacity();
+        let error = encode_prepared_into(&prepared, EncodeOpts::default(), tight, &mut image)
+            .expect_err("three annotations past a max_annotations of 2 must be refused");
+        assert!(
+            image.is_empty(),
+            "a refused encode must leave no caller bytes behind"
+        );
+        assert_eq!(
+            image.capacity(),
+            cap_before,
+            "the refusal clear must preserve capacity"
+        );
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
         // Positive control -- the same annotation count on a REAL module
         // (row 1385): the old fixture was three identical AiImmutable
         // records on NodeId(0) with zero nodes and root None, so its

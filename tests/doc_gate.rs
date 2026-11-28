@@ -803,6 +803,63 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
         !flat.contains("enforces neither `max_annotations` nor"),
         "layout spec must not state the stale post-ENC-02 claim in any re-wrapped form"
     );
+    // CAND-R2-INF-ENC-02-R3-PIN2-R1-F3 (row 1380, LOW, highest-value):
+    // the doc comment above quotes the false wording ("an image this
+    // encoder produces is always one this decoder accepts") and claims
+    // "the negative assertion below pins it out", but the negatives above
+    // only cover the `max_annotations`-first "enforces neither" order:
+    // replacing the scoped tail with the unscoped "always one this decoder
+    // accepts" left this gate green (row-1380 negative control (a)), and
+    // neither "never enforces" nor the reversed-order "enforces neither
+    // `max_total_bytes` nor" clause was pinned at all. Pin the scoping
+    // tail itself (positive, on `flat`: the sentence wraps :883-884, so
+    // the raw spec does not contain it) and all three overstatements
+    // (negatives, on `flat` like every other assert in this test).
+    assert!(
+        flat.contains("as far as its annotation graph is concerned, and in no other respect"),
+        "layout spec must scope the encoder/decoder agreement to the annotation graph and no further (the tail of the conclusion sentence)"
+    );
+    assert!(
+        !flat.contains("always one this decoder accepts"),
+        "layout spec must not state the unscoped claim that an image this encoder produces is always one this decoder accepts"
+    );
+    assert!(
+        !flat.contains("never enforces"),
+        "layout spec must not state that `prepare` never enforces the caller's ceilings"
+    );
+    assert!(
+        !flat.contains("enforces neither `max_total_bytes` nor"),
+        "layout spec must not state the stale post-ENC-02 claim in the reversed (`max_total_bytes`-first) order"
+    );
+    // Window check (row 1380, optional): the agreement paragraph -- from
+    // "This agreement covers the annotation graph only" (pinned above) to
+    // the scoped tail (pinned above) -- must contain exactly one
+    // "enforces" (the `prepare` one) and neither "neither" nor "never",
+    // so a reverted or contradictory clause anywhere in the paragraph
+    // fails this gate even in a re-worded form. Proven live: the whole
+    // flattened spec contains "enforces" 7 times, so this count is only
+    // meaningful scoped to the paragraph window, never to `flat`.
+    let window_start = flat
+        .find("This agreement covers the annotation graph only")
+        .expect("layout spec must contain the agreement-paragraph anchor");
+    let window_end = flat
+        .find("in no other respect.")
+        .expect("layout spec must contain the scoped tail")
+        + "in no other respect.".len();
+    let window = &flat[window_start..window_end];
+    assert_eq!(
+        window.matches("enforces").count(),
+        1,
+        "the agreement paragraph must contain exactly one `enforces` (the `prepare` one)"
+    );
+    assert!(
+        !window.contains("neither"),
+        "the agreement paragraph must not contain a stale `neither` clause"
+    );
+    assert!(
+        !window.contains("never"),
+        "the agreement paragraph must not contain a contradictory `never` clause"
+    );
     // Symbol checks: the spec names both enforcement fns, so a rename of either
     // must fail this gate instead of leaving the spec naming a dead symbol.
     // The anchor is the FULL column-0 signature (`\nfn name(params) ->

@@ -6302,7 +6302,7 @@ fn content_key_with_paragraph_scopes_the_4096_depth_bound_to_the_default_path() 
 /// must not trip the pin. No production-code behaviour change: header prose + this pin
 /// only; the behaviour is already pinned by the row-1368 regression
 /// test (raised encode) and `annotated_chain_past_the_ceiling_is_refused_cleanly`
-/// (default-path refusal, tests/inf15_stack_tests.rs:113-122).
+/// (default-path refusal, tests/inf15_stack_tests.rs:120-129).
 #[test]
 fn inf15_header_scopes_the_4096_refusal_to_the_default_path() {
     let inf15 = fs::read_to_string(repo_path("tests/inf15_stack_tests.rs"))

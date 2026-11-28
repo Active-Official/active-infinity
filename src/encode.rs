@@ -2024,7 +2024,7 @@ mod tests {
     #[test]
     fn encode_prepared_refuses_annotations_past_the_emission_ceiling() {
         // CAND-R2-INF-ENC-02-R3-DEF1: pins the
-        // encode_prepared_into -> check_emitted_limits annotation
+        // encode_prepared_into -> check_prepared_limits annotation
         // re-check. A Prepared prepared under the default limits
         // (max_annotations 1 << 22) and emitted under a tighter
         // profile (max_annotations 2) must be refused with
@@ -2058,11 +2058,22 @@ mod tests {
                 "three annotations past the ceiling must refuse with infinity/limit; got {other:?}"
             ),
         }
-        // Positive control -- the same Prepared emits fine under the
-        // default limits (the re-check must not break the normal
+        // Positive control -- the same annotation count on a REAL module
+        // (row 1385): the old fixture was three identical AiImmutable
+        // records on NodeId(0) with zero nodes and root None, so its
+        // image was refused by Validated::new twice over (subject out
+        // of range, then annotations not sorted) and the control proved
+        // only that emission returns Ok. The fixture here is built with
+        // prepare_with_limits on a real module (a root Array over three
+        // Int leaves, the first three leaves annotated AiImmutable),
+        // so prepare sorts the annotations into canonical order and the
+        // emitted image must validate, decode, and re-encode
+        // byte-identically (the re-check must not break the normal
         // path), and a Prepared under the tighter ceiling emits under
         // the tighter limits too (the re-check must not refuse too
         // eagerly: control (b) of the row brief).
+        let prepared = prepare_with_limits(&annotated_module(3), Limits::default())
+            .expect("a real three-annotation module must prepare under the default limits");
         let mut image = Vec::new();
         encode_prepared_into(
             &prepared,
@@ -2072,15 +2083,46 @@ mod tests {
         )
         .expect("three annotations under the default ceiling must emit");
         assert!(!image.is_empty(), "a successful encode must write an image");
+        crate::validate::Validated::new(&image, crate::layout::DecodeOpts::default())
+            .expect("the positive-control image must validate");
+        let decoded = crate::decode::decode_with(&image, crate::layout::DecodeOpts::default())
+            .expect("the positive-control image must decode");
+        let mut reencoded = Vec::new();
+        crate::encode::encode_into_with_limits(&decoded, &mut reencoded, Limits::default())
+            .expect("the decoded positive-control module must re-encode");
+        assert_eq!(
+            reencoded, image,
+            "decode then re-encode must reproduce the image byte-for-byte"
+        );
+        let prepared = prepare_with_limits(&annotated_module(1), tight)
+            .expect("a real one-annotation module must prepare under the tighter limits");
         let mut image = Vec::new();
-        encode_prepared_into(
-            &over_annotations_prepared(1),
-            EncodeOpts::default(),
-            tight,
-            &mut image,
-        )
-        .expect("one annotation under a max_annotations of 2 must emit");
+        encode_prepared_into(&prepared, EncodeOpts::default(), tight, &mut image)
+            .expect("one annotation under a max_annotations of 2 must emit");
         assert!(!image.is_empty(), "a successful encode must write an image");
+        crate::validate::Validated::new(
+            &image,
+            crate::layout::DecodeOpts {
+                limits: tight,
+                ..Default::default()
+            },
+        )
+        .expect("the tight positive-control image must validate under the tight profile");
+        let decoded = crate::decode::decode_with(
+            &image,
+            crate::layout::DecodeOpts {
+                limits: tight,
+                ..Default::default()
+            },
+        )
+        .expect("the tight positive-control image must decode under the tight profile");
+        let mut reencoded = Vec::new();
+        crate::encode::encode_into_with_limits(&decoded, &mut reencoded, tight)
+            .expect("the decoded tight positive-control module must re-encode");
+        assert_eq!(
+            reencoded, image,
+            "decode then re-encode must reproduce the tight image byte-for-byte"
+        );
     }
 
     #[test]
@@ -2164,11 +2206,30 @@ mod tests {
         }
     }
 
+    /// A real module with three annotatable leaves under one root, the
+    /// first `count` leaves annotated `AiImmutable(true)` (row 1385):
+    /// the positive-control fixture for the annotations ceiling test.
+    /// Unlike `over_annotations_prepared`, this goes through
+    /// `prepare_with_limits`, so the annotations are in-range and
+    /// canonically sorted and the emitted image validates.
+    fn annotated_module(count: usize) -> InfinityModule {
+        let mut module = InfinityModule::new();
+        let leaves: Vec<NodeId> = (0..3i64).map(|i| module.push(Inode::Int(i))).collect();
+        let root = module.push(Inode::Array {
+            elements: leaves.clone(),
+        });
+        module.set_root(Some(root));
+        for leaf in leaves.iter().take(count) {
+            module.annotate(*leaf, AnnotationKind::AiImmutable(true));
+        }
+        module
+    }
+
     /// A `Prepared` whose only content is `count` annotations, with no
     /// other sections. `AiImmutable` needs no string-index entry (unlike
     /// `Intent`/`Constraint`, which the encoder resolves through
     /// `prepared.string_index`), so the fabrication stays encodable
-    /// under the default limits for the positive control.
+    /// under the default limits for the refusal.
     fn over_annotations_prepared(count: usize) -> Prepared {
         Prepared {
             annotations: (0..count)

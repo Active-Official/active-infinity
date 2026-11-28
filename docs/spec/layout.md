@@ -1118,9 +1118,9 @@ stored count, so a hostile image whose node references outnumber its edge table
 cannot grow the comparison toward the total-reference bound. The provenance
 projection guard uses the same budget. The canonical proof's decode+encode is
 not in this budget: its decode leg is bounded by `max_decoded_bytes` plus the node arena and its
-encode leg re-encodes the module, which can spend up to ~64 MiB of retained
-parts and ~80 MiB of key work proving a ~1 MiB image (§6.1) -- not a
-second image of about the input size. The total-byte and
+encode leg builds a second image bounded by the caller's `Limits::max_total_bytes`,
+plus the ~64 MiB of retained parts and ~80 MiB of key work proving a ~1 MiB image (§6.1).
+The total-byte and
 string-heap ceilings are checked before anything is decoded, and the depth
 ceiling applies to **every** root (module root, bindings, annotation subjects) —
 a second shallow root cannot hide a deep chain. Defaults accept

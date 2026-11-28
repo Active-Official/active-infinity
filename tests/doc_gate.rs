@@ -6747,3 +6747,48 @@ fn verify_canonical_field_doc_bounds_reencoded_image_by_max_total_bytes() {
         "src/layout.rs `DecodeOpts::verify_canonical` field doc must keep the true clause that `max_decoded_bytes` alone does not bound the proof (CAND-R2-INF-ENC-02-R3-DOC7-R1-F1; row 1381)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-DOC7-R1-F2 (row 1382, LOW): section 11 still denied
+/// the second image the corrected sentence now bounds (row 1316 formal
+/// review, finding 2, LOW, verified live by F2): docs/spec/layout.md:1119-1123
+/// said the proof's "encode leg re-encodes the module, which can spend up to
+/// ~64 MiB of retained parts and ~80 MiB of key work proving a ~1 MiB image
+/// (section 6.1) -- not a second image of about the input size." The code builds a
+/// full second image (src/validate.rs:179 `let mut image = Vec::new();`,
+/// src/encode.rs:662 `exact_image_size(...)` refuses past
+/// `limits.max_total_bytes` at :401/:413) and the crate's own rustdoc says so
+/// (src/layout.rs:524-525: "its encode leg builds a second image of about the
+/// input size"). After the row 1316 correction that image is bounded by
+/// `max_total_bytes` (1 GiB default), not `max_decoded_bytes`. As written,
+/// section 11 capped the proof's out-of-`max_working_bytes` encode cost at the
+/// 144 MiB key-work envelope and contradicted section 6.1; it understated the peak by
+/// up to `max_total_bytes`. The corrected wording is pinned here, exactly once
+/// over the section-11 slice (flattened, so the pin is on the words, not the
+/// line breaks), with a negative pin on the stale denial. The stale sentence
+/// was previously UNPINNED: on main@b71fcf4a no doc_gate hit exists for
+/// "second image" -- so this is a NEW test fn, not a pin in a "same test" that
+/// does not exist. Do NOT disturb the row-1346 decode-leg pin
+/// (`layout_spec_states_the_proof_decode_leg_is_bounded_by_max_decoded_bytes_plus_the_node_arena`)
+/// or the 1378/1379/1380 pins in the same test area; this fix is additive.
+#[test]
+fn layout_spec_states_the_proof_encode_leg_builds_a_second_image_bounded_by_max_total_bytes() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        flat.matches(
+            "its encode leg builds a second image bounded by the caller's `Limits::max_total_bytes`"
+        )
+        .count(),
+        1,
+        "layout spec section 11 must bound the canonical proof's encode-leg second image by the caller's `Limits::max_total_bytes` exactly once (CAND-R2-INF-ENC-02-R3-DOC7-R1-F2; row 1382)"
+    );
+    assert!(
+        !flat.contains("not a second image of about the input size"),
+        "layout spec section 11 must not state the stale denial that the proof's encode leg is not a second image of about the input size (CAND-R2-INF-ENC-02-R3-DOC7-R1-F2; row 1382)"
+    );
+    assert!(
+        flat.contains("The canonical proof's decode+encode is not in this budget"),
+        "layout spec section 11 must keep the point that the canonical proof's decode+encode is not in the `max_working_bytes` budget (CAND-R2-INF-ENC-02-R3-DOC7-R1-F2; row 1382)"
+    );
+}

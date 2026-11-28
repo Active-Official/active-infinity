@@ -805,17 +805,27 @@ fn layout_spec_scopes_the_encoder_produces_claim_to_the_annotation_graph() {
     );
     // Symbol checks: the spec names both enforcement fns, so a rename of either
     // must fail this gate instead of leaving the spec naming a dead symbol.
-    // The trailing `(` matters: `contains("fn check_total_bytes")` also matches
-    // a suffix-extended rename (`fn check_total_bytes_renamed`), which control (c)
-    // proved stays green; the `(` pins the exact fn name.
+    // The anchor is the FULL column-0 signature (`\nfn name(params) ->
+    // Result<()>`), not a bare `fn name(`: a bare `contains("fn
+    // check_total_bytes(")` is satisfiable by a `// fn check_total_bytes(`
+    // comment at column 0, so a rename plus a leftover comment kept the gate
+    // green (CAND-R2-INF-ENC-02-R3-PIN2-R1-F1, row 1378); the full signature
+    // cannot appear in such a comment, and the leading `\n` pins column 0.
+    // The trailing `(` still matters: `contains("fn check_total_bytes")`
+    // also matches a suffix-extended rename (`fn check_total_bytes_renamed`),
+    // which control (c) proved stays green; the full signature pins the
+    // exact fn name. Row-1378 control: renaming `check_prepared_limits`
+    // (def + its one call site) fails this test at the anchored assert.
     let canonical = fs::read_to_string(repo_path("src/canonical.rs")).expect("canonical.rs exists");
     assert!(
-        canonical.contains("fn check_prepared_limits("),
+        canonical.contains(
+            "\nfn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()>"
+        ),
         "src/canonical.rs must still define check_prepared_limits (named by the layout spec)"
     );
     let encode = fs::read_to_string(repo_path("src/encode.rs")).expect("encode.rs exists");
     assert!(
-        encode.contains("fn check_total_bytes("),
+        encode.contains("\nfn check_total_bytes(total: u64, limits: Limits) -> Result<()>"),
         "src/encode.rs must still define check_total_bytes (named by the layout spec)"
     );
 }

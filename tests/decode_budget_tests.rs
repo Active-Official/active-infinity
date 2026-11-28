@@ -26,6 +26,94 @@ use active_infinity::decode::{
     decode_annotations, decode_annotations_with, decode_provenance, decode_provenance_with,
 };
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Bytes in one `String` slot (`size_of::<String>()`, 24 on this 64-bit
+/// host). The watched sizes below are derived from it, never hard-coded.
+static SLOT_BYTES: usize = std::mem::size_of::<String>();
+
+/// Gross bytes allocated on the measuring thread while counting is on,
+/// plus the count of allocations of exactly one, two and five `String`
+/// slots (inf_l08_dependents_tests.rs precedent, reused in shape: a
+/// counting global allocator delegating to `System`, a thread-local
+/// `MEASURING` flag so only the measuring thread's allocations count,
+/// and a guard that zeroes the counters on start and clears the flag on
+/// drop). One slot is the Pattern/Custom reservation, two slots the
+/// two-bound MinMax reservation, five slots the 5-item ENUM reservation
+/// (the positive control).
+static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static COUNT_1SLOT: AtomicUsize = AtomicUsize::new(0);
+static COUNT_2SLOT: AtomicUsize = AtomicUsize::new(0);
+static COUNT_5SLOT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        MEASURING.with(|measuring| {
+            if measuring.get() {
+                ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+                let size = layout.size();
+                if size == SLOT_BYTES {
+                    COUNT_1SLOT.fetch_add(1, Ordering::Relaxed);
+                } else if size == 2 * SLOT_BYTES {
+                    COUNT_2SLOT.fetch_add(1, Ordering::Relaxed);
+                } else if size == 5 * SLOT_BYTES {
+                    COUNT_5SLOT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Turns allocation counting on for this thread; counting stops when the
+/// guard is dropped (including on panic), so a failure cannot leak the
+/// flag into a later test on the same thread.
+struct MeasureGuard;
+
+impl MeasureGuard {
+    fn start() -> Self {
+        ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+        COUNT_1SLOT.store(0, Ordering::Relaxed);
+        COUNT_2SLOT.store(0, Ordering::Relaxed);
+        COUNT_5SLOT.store(0, Ordering::Relaxed);
+        MEASURING.with(|measuring| measuring.set(true));
+        MeasureGuard
+    }
+}
+
+impl Drop for MeasureGuard {
+    fn drop(&mut self) {
+        MEASURING.with(|measuring| measuring.set(false));
+    }
+}
+
+/// (gross bytes, allocations of exactly one `String` slot, of exactly two
+/// slots, of exactly five slots) on the measuring thread since the guard
+/// started.
+fn alloc_counts() -> (usize, usize, usize, usize) {
+    (
+        ALLOCATED_BYTES.load(Ordering::Relaxed),
+        COUNT_1SLOT.load(Ordering::Relaxed),
+        COUNT_2SLOT.load(Ordering::Relaxed),
+        COUNT_5SLOT.load(Ordering::Relaxed),
+    )
+}
+
 /// `DecodeOpts` identical to the default except for the decoded-bytes budget.
 fn with_budget(max_decoded_bytes: u64) -> DecodeOpts {
     DecodeOpts {
@@ -2375,6 +2463,182 @@ fn r2_dec03r3_f1r1_f1_r1_f1_enum_capacity_exact_for_non_power_of_two_count() {
     );
 }
 
+/// A module whose root is a Constrained node over a Null target carrying
+/// `constraint` (same shape as `constrained_enum_flood_module`, but for
+/// any constraint kind -- the ENUM builder is Enum-only).
+fn constrained_module(constraint: Constraint) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let null = module.push(Inode::Null);
+    let constrained = module.push(Inode::Constrained {
+        target: null,
+        constraint,
+    });
+    module.set_root(Some(constrained));
+    module
+}
+
+/// The `constrained_module` image, encoded under the default budget: the
+/// post-fix charge for these tiny fixtures is far under the 256 MiB
+/// default on every target, so plain `encode` builds them.
+fn constrained_image(constraint: Constraint) -> Vec<u8> {
+    encode(&constrained_module(constraint)).expect("encode constrained module")
+}
+
+/// Assert the decoded module's root Constrained node carries exactly
+/// `want` (proves the measured decode really materialised that
+/// constraint, not some other module).
+fn assert_constraint(decoded: &InfinityModule, want: &Constraint) {
+    let mut saw = false;
+    for node in decoded.nodes() {
+        if let Inode::Constrained { constraint, .. } = node {
+            assert_eq!(
+                constraint, want,
+                "decoded constraint must match the fixture"
+            );
+            saw = true;
+        }
+    }
+    assert!(saw, "the decoded module must contain the constraint");
+}
+
+#[test]
+fn r2_dec03r3_f1r1_f1_r1_f1_r1_f1_non_enum_constraints_reserve_no_string_slots() {
+    // CAND-R2-INF-DEC-03-R3-F1-R1-F1-R1-F1 (LOW, row 1516; the row-1502
+    // test-gap row): the row-1502 ENUM test pins only the ENUM side -- it
+    // decodes a 5-item ENUM and asserts capacity == len == 5, which holds
+    // under BOTH the fixed code and the old unconditional reservation, so
+    // it is blind to restoring `Vec::with_capacity(len)` for every kind.
+    // This test pins the NON-ENUM side at the decode level: it decodes a
+    // two-bound MinMax, a Pattern, a Custom and an Odd constraint and
+    // counts, with the thread-local allocation guard above, the
+    // allocations of exactly `len * size_of::<String>()` bytes the decode
+    // performs -- two slots for MinMax, one slot for Pattern/Custom. The
+    // reservation is unobservable through the public API for non-ENUM
+    // kinds (`items` is dropped inside `decode_constraint`), so the guard
+    // observes the allocation itself. Lenient decode
+    // (`verify_canonical: false`) runs `decode_constraint` exactly once
+    // per Constrained node (default decode runs it twice: canonical proof
+    // + decode), so one measured decode performs exactly one reservation.
+    // The Odd control (len 0, so no reservation under either version) is
+    // the otherwise-equivalent ENUM-free baseline every other kind is
+    // compared against. The 5-item ENUM decode is the positive control:
+    // its items vector IS reserved (five slots), so the guard must see
+    // exactly one five-slot allocation -- proving the zero assertions
+    // below cannot pass vacuously. Measured on the fixed code (probe,
+    // row 1516 checks log, 5 identical reps x 2 processes): lenient
+    // MinMax gross 520 with zero 1-/2-slot allocs, Pattern gross 527
+    // with zero 1-slot allocs, Custom gross 533 with zero 1-slot allocs,
+    // Odd gross 502 with zero 1-/2-slot allocs, ENUM gross 680 with
+    // exactly one 5-slot alloc. Under the full revert the probe measured
+    // MinMax +1 two-slot alloc (gross 568), Pattern/Custom +1 one-slot
+    // alloc each (gross 551/557), Odd and ENUM unchanged.
+    let lenient_opts = || DecodeOpts {
+        limits: Limits::default(),
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    // One lenient decode of `image`: the decoded module plus (gross
+    // bytes, one-slot allocs, two-slot allocs, five-slot allocs) on this
+    // thread. The decoded value is dropped outside the window (after the
+    // guard is dropped), so its drop allocates nothing counted.
+    let measure = |image: &[u8]| -> (InfinityModule, usize, usize, usize, usize) {
+        let guard = MeasureGuard::start();
+        let decoded = decode_with(image, lenient_opts()).expect("decode constrained module");
+        drop(guard);
+        let (gross, c1, c2, c5) = alloc_counts();
+        (decoded, gross, c1, c2, c5)
+    };
+    // The Odd control first: len 0, no reservation under either version.
+    let odd_image = constrained_image(Constraint::Odd);
+    let (odd_decoded, odd_gross, odd_c1, odd_c2, _) = measure(&odd_image);
+    assert_constraint(&odd_decoded, &Constraint::Odd);
+    assert_eq!(
+        odd_c1, 0,
+        "Odd decode must perform no one-slot allocation (control)"
+    );
+    assert_eq!(
+        odd_c2, 0,
+        "Odd decode must perform no two-slot allocation (control)"
+    );
+    println!("1516 Odd control: gross={odd_gross} one-slot={odd_c1} two-slot={odd_c2}");
+    // Two-bound MinMax: the old code reserved two `String` slots here.
+    let minmax = Constraint::MinMax {
+        min: Some(-5),
+        max: Some(100),
+    };
+    let (minmax_decoded, minmax_gross, minmax_c1, minmax_c2, _) =
+        measure(&constrained_image(minmax.clone()));
+    assert_constraint(&minmax_decoded, &minmax);
+    assert_eq!(
+        minmax_c2, odd_c2,
+        "two-bound MinMax decode must perform no two-slot allocation (old code reserved 2 String slots)"
+    );
+    assert_eq!(
+        minmax_c2, 0,
+        "two-bound MinMax decode must perform no two-slot allocation (old code reserved 2 String slots)"
+    );
+    assert_eq!(
+        minmax_c1, 0,
+        "two-bound MinMax decode must perform no one-slot allocation"
+    );
+    println!("1516 MinMax: gross={minmax_gross} one-slot={minmax_c1} two-slot={minmax_c2}");
+    // Pattern: the old code reserved one `String` slot here.
+    let pattern = Constraint::Pattern("^[a-z]+$".to_string());
+    let (pattern_decoded, pattern_gross, pattern_c1, _, _) =
+        measure(&constrained_image(pattern.clone()));
+    assert_constraint(&pattern_decoded, &pattern);
+    assert_eq!(
+        pattern_c1, odd_c1,
+        "Pattern decode must perform no one-slot allocation (old code reserved 1 String slot)"
+    );
+    assert_eq!(
+        pattern_c1, 0,
+        "Pattern decode must perform no one-slot allocation (old code reserved 1 String slot)"
+    );
+    println!("1516 Pattern: gross={pattern_gross} one-slot={pattern_c1}");
+    // Custom: the old code reserved one `String` slot here.
+    let custom = Constraint::Custom("custom-payload".to_string());
+    let (custom_decoded, custom_gross, custom_c1, _, _) =
+        measure(&constrained_image(custom.clone()));
+    assert_constraint(&custom_decoded, &custom);
+    assert_eq!(
+        custom_c1, odd_c1,
+        "Custom decode must perform no one-slot allocation (old code reserved 1 String slot)"
+    );
+    assert_eq!(
+        custom_c1, 0,
+        "Custom decode must perform no one-slot allocation (old code reserved 1 String slot)"
+    );
+    println!("1516 Custom: gross={custom_gross} one-slot={custom_c1}");
+    // Positive control: the 5-item ENUM items vector IS reserved, so the
+    // guard must see exactly one five-slot allocation.
+    let enum_values: Vec<String> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (enum_decoded, enum_gross, enum_c1, enum_c2, enum_c5) =
+        measure(&constrained_image(Constraint::Enum(enum_values)));
+    assert_eq!(
+        enum_c5, 1,
+        "5-item ENUM decode must perform exactly one five-slot allocation (the reserved items vector)"
+    );
+    assert_eq!(
+        enum_c1, 0,
+        "5-item ENUM decode must perform no one-slot allocation"
+    );
+    assert_eq!(
+        enum_c2, 0,
+        "5-item ENUM decode must perform no two-slot allocation"
+    );
+    assert_eq!(
+        count_constraint_enum_items(&enum_decoded),
+        5,
+        "the decoded module must contain the 5-item ENUM constraint"
+    );
+    println!(
+        "1516 ENUM positive control: gross={enum_gross} one-slot={enum_c1} two-slot={enum_c2} five-slot={enum_c5}"
+    );
+}
 #[test]
 fn r2_inf_enc02_mirror1234_constraint_enum_slots_encode_refuses_tight_budget() {
     // CAND-R2-INF-DEC-03-R3-F1-R1-F1 (HIGH, row 1234): `Inode::Constrained`

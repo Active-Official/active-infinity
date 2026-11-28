@@ -5957,7 +5957,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// decoder does: `prepare()` passes `Limits::default().max_depth` (4096),
 /// so a module deeper than that is refused at encode" -- but under
 /// `encode_with_limits`, `prepare_with_limits` passes the caller's
-/// `max_depth` (src/canonical.rs:599), so a 5,000-deep chain with
+/// `max_depth` (src/canonical.rs:602), so a 5,000-deep chain with
 /// `max_depth: 8192` encodes Ok and the default decoder refuses it
 /// (step-zero probe, row 1313 record). The sentence is now scoped to the
 /// default path and names the caller ceiling; both halves are pinned here,

@@ -2974,9 +2974,9 @@ fn r2_inf_enc02_annotated_unary_70k_chain_at_raised_ceiling_encodes() {
     // universal annotated-subject limit. A 70,000-node annotated `Unary`
     // chain under `max_depth: 100,000` is inside the caller's ceiling
     // and encodes: each `Unary` pushes only a `Visit` for its operand
-    // (src/canonical.rs:4223), popped before the stack-length check
-    // (:4048), so the render retains about one entry in total and the
-    // valve never trips -- unlike the nested single-element `Array`
+    // (the `I::Unary` arm of `render_key_prefix`), popped before the stack-length check
+    // (the `render_key_exact` stack-length check), so the render retains about one entry
+    // in total and the valve never trips -- unlike the nested single-element `Array`
     // chain of the same depth, which retains `Seq` + `Comma` per level
     // and trips (see the boundary test below). Probe-verified live
     // pre-edit (1 passed in scratch/doc1499/probe.log; the encode
@@ -3004,8 +3004,8 @@ fn r2_inf_enc02_annotated_array_chain_render_stack_boundary() {
     // render-stack boundary directly, for the nested single-element
     // `Array` fixture the ~32,768 threshold is scoped to. The valve
     // checks `stack.len() > MAX_RENDER_STACK` (65,536) after each pop
-    // (src/canonical.rs:4048), and an `Array` level retains `Seq` +
-    // `Comma` (render_key_seq_item, :4387-4389), so a chain of A arrays
+    // (the `render_key_exact` stack-length check), and an `Array` level retains `Seq` +
+    // `Comma` (the `I::Array` arm of `render_key_seq_item`), so a chain of A arrays
     // retains 2A entries at the leaf `Visit` pop: A = 32,768 (32,769
     // nodes) peaks at exactly 65,536 and encodes, A = 32,769 (32,770
     // nodes) pops at 65,538 and is refused with `infinity/limit`

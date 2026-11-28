@@ -5175,9 +5175,9 @@ fn layout_spec_rejects_the_unconditional_raised_ceilings_absolute() {
 /// past the caller's `max_annotations` ceiling is refused at encode",
 /// but the enforced quantity is the canonical (deduped) annotation
 /// table, not the module's input list: `prepare_with_limits` dedupes
-/// annotations (`sorted_annotations`, src/canonical.rs:702/:738/:1287)
+/// annotations (`sorted_annotations`, src/canonical.rs:705/:741/:1290)
 /// before `check_prepared_limits` checks `prepared.annotations.len()`
-/// (src/canonical.rs:1416-1420). The "canonical annotation table"
+/// (src/canonical.rs:1424-1428). The "canonical annotation table"
 /// wording is pinned here, exactly once over the section-6 slice, so it
 /// cannot silently regress. The existing pin on this paragraph is
 /// untouched: its two substrings survive the reword byte-identical.

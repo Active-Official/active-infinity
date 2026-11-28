@@ -107,8 +107,8 @@ fn original_bisect_sweep_encodes_without_aborting() {
 
 #[test]
 fn annotated_chain_at_the_depth_ceiling_encodes() {
-    // Audit-depth 4095 is 4096 nodes: the last depth the ceiling
-    // allows (INF-09). The old recursive render would have needed
+    // Audit-depth 4095 is 4096 nodes: the last depth the default
+    // ceiling allows (INF-09). The old recursive render would have needed
     // ~4096 frames; the iterative render encodes it in bounded stack.
     let at_ceiling = annotated_chain(4095);
     let bytes = encode(&at_ceiling).expect("encode must accept depth 4096");
@@ -119,7 +119,7 @@ fn annotated_chain_at_the_depth_ceiling_encodes() {
 
 #[test]
 fn annotated_chain_past_the_ceiling_is_refused_cleanly() {
-    // Audit-depth 4096 is 4097 nodes: the first depth past the ceiling.
+    // Audit-depth 4096 is 4097 nodes: the first depth past the default ceiling.
     // This is the finding's "returns `Err` instead of aborting" pin at
     // the boundary where an `Err` is correct: the refusal must arrive
     // as a value, in debug, with the process alive to report it.
@@ -146,8 +146,8 @@ fn small_stack_thread_encodes_a_200_deep_annotated_chain() {
 
 #[test]
 fn small_stack_thread_encodes_a_ceiling_deep_annotated_chain() {
-    // The strongest pin: the maximum legal depth (audit-depth 4095 is
-    // 4096 nodes) on the 256 KiB stack. If any step of `encode` still
+    // The strongest pin: the maximum legal depth on the default path
+    // (audit-depth 4095 is 4096 nodes) on the 256 KiB stack. If any step of `encode` still
     // recursed per level of depth, this thread would abort the process
     // with `STATUS_STACK_OVERFLOW` instead of returning.
     let handle = std::thread::Builder::new()

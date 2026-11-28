@@ -6024,19 +6024,19 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 /// src/canonical.rs `render_key_exact`) stated the ~32,768-level
 /// threshold and the 70k/30k instances as a universal annotated-subject
 /// limit, but the valve caps retained `RenderAction` entries
-/// (src/canonical.rs:4048, `stack.len() > MAX_RENDER_STACK`), so the
+/// (the `stack.len() > MAX_RENDER_STACK` check in `render_key_exact`), so the
 /// threshold is shape-dependent: a nested single-element `Array` chain
 /// retains `Seq` + `Comma` per level (render_key_seq_item,
-/// src/canonical.rs:4387-4389) and trips past 32,769 levels (32,769
+/// the `I::Array` arm) and trips past 32,769 levels (32,769
 /// encode, 32,770 trip -- probe-verified live pre-edit, 1 passed in
 /// scratch/doc1499/probe.log), while a `Unary` chain pushes only a
-/// `Visit` per level (src/canonical.rs:4223, popped before the check)
+/// `Visit` per level (the `I::Unary` arm of `render_key_prefix`, popped before the check)
 /// and a 70,000-node annotated `Unary` chain encodes under
 /// `max_depth: 100,000` (same probe run). The row as filed carried
 /// src/canonical.rs:4216/:4040-4042/:4380-4382; live the Unary push
-/// is :4223, the length check is :4048, and the Array push is
-/// :4387-4389 (line drift since the row was filed; behaviour
-/// unchanged). The doc, the src comment, and the pins below now scope
+/// is the `I::Unary` arm of `render_key_prefix`, the length check is the
+/// `render_key_exact` stack-length check, and the Array pushes are the `I::Array`
+/// arm of `render_key_seq_item` (line drift since the row was filed; behaviour unchanged). The doc, the src comment, and the pins below now scope
 /// the threshold and the 70k/30k instances to the `Array` fixture and
 /// name the `Unary` counter-instance; the boundary and the Unary
 /// encode are pinned behaviourally in r2_inf_enc_02_tests.rs. (The

@@ -17,9 +17,9 @@
 //! accounting ever regresses to counting direct references only.
 
 use active_infinity::{
-    decode, decode_with, encode, encode_with_limits, validate, validate_with, Constraint,
-    DecodeOpts, InfinityModule, InfinityView, Inode, InterpPart, Limits, NodeId, ProvEntry,
-    ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
+    decode, decode_with, encode, encode_with_limits, validate, validate_with, Annotation,
+    Constraint, DecodeOpts, InfinityModule, InfinityView, Inode, InterpPart, Limits, NodeId,
+    ProvEntry, ProvValue, Provenance, SchemaFieldSpec, SecretBytes, TypeSpec, UnitTag,
 };
 
 use active_infinity::decode::{
@@ -576,20 +576,23 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
     // annotations carrying zero string bytes. Before the fix
     // `check_decoded_budget` charged only annotation string lengths, so the
     // pre-pass charged 0 and `decode_annotations_with` returned Ok with
-    // 50,000 Annotation records (2,000,000 bytes at the measured
-    // size_of::<Annotation>() = 40) under a 1 MiB budget. The fix charges
-    // one Annotation struct per annotation, so the 1 MiB budget refuses and
-    // the exact boundary pins the charge: 50,000 x 40 = 2,000,000 bytes.
+    // 50,000 Annotation records (50,000 x size_of::<Annotation>() =
+    // 2,000,000 bytes on this 64-bit host) under a 1 MiB budget. The fix
+    // charges one Annotation struct per annotation, so the 1 MiB budget
+    // refuses and the exact boundary pins the charge, derived from
+    // size_of (row 1391), not hard-coded.
     //
     // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
     // 25,000 children are now charged too, one `NodeId` (4 bytes) each, so
-    // the fixture total is 50,000 x 40 + 25,000 x 4 = 2,000,000 + 100,000
-    // = 2,100,000 bytes. The old boundary (2,000,000 admitted, 1,999,999
-    // refused) is superseded: the new boundary is 2,100,000 admitted,
-    // 2,099,999 refused, and the arithmetic is exact -- the charge trips
-    // only when the total EXCEEDS the budget, and the fixture charges
-    // nothing else (Null nodes cost 0; no bindings, no provenance, no
-    // extensions). Honest note on meaning: this pin no longer isolates the
+    // the fixture total is 50,000 x size_of::<Annotation>() + 25,000 x
+    // size_of::<NodeId>() = 2,100,000 bytes on this 64-bit host (1,100,000
+    // on 32-bit, wasm32-wasip1 probe, probe1391). The old boundary
+    // (2,000,000 admitted, 1,999,999 refused) is superseded: the new
+    // boundary is the derived charge admitted, charge - 1 refused, and the
+    // arithmetic is exact -- the charge trips only when the total EXCEEDS
+    // the budget, and the fixture charges nothing else (Null nodes cost 0;
+    // no bindings, no provenance, no extensions). Honest note on meaning:
+    // this pin no longer isolates the
     // annotation charge -- it pins the SUM of the annotation charge and
     // the Array-children charge. The annotation charge in isolation is
     // pinned jointly with the children charge, which has its own exact
@@ -617,11 +620,24 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 50,000 x size_of::<Annotation>() + 25,000 x
+    // size_of::<NodeId>() -- 2,100,000 on this 64-bit host, 1,100,000 on
+    // 32-bit (wasm32-wasip1 probe, probe1391: Annotation 20, NodeId 4).
+    // A hard-coded 2,100,000 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). The 1 MiB legs below refuse on every target:
+    // the derived charge exceeds 1 MiB on 32-bit too (1,100,000).
+    let charge = 50_000u64 * std::mem::size_of::<Annotation>() as u64
+        + 25_000u64 * std::mem::size_of::<NodeId>() as u64;
     // Setup: the full decode refuses under the same budget (the charge lives
     // in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 2,100,000 bytes of Annotation structs + Array children",
+        &format!(
+            "a 1 MiB budget must refuse {charge} bytes of Annotation structs + Array children"
+        ),
     );
     assert_limit(&err);
     assert!(
@@ -631,26 +647,33 @@ fn r2_dec03r1_annotations_with_refuses_zero_payload_flood() {
     // The fix: the accessor refuses the same structs under the same budget.
     let err = assert_refuses(
         decode_annotations_with(&image, with_budget(1 << 20)),
-        "decode_annotations_with(1 MiB) must refuse 2,100,000 bytes of Annotation structs + Array children",
+        &format!("decode_annotations_with(1 MiB) must refuse {charge} bytes of Annotation structs + Array children"),
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // Boundary pin: exactly 50,000 x 40 + 25,000 x 4 = 2,100,000 bytes
-    // decodes (the charge trips only when the total EXCEEDS the budget),
-    // one byte less refuses. The fixture charges nothing else: Null nodes
-    // cost 0, there are no bindings, no provenance and no extensions.
-    let anns = decode_annotations_with(&image, with_budget(2_100_000))
-        .expect("a 2,100,000-byte budget must admit exactly 50,000 x 40 + 25,000 x 4 bytes");
+    // Boundary pin: exactly the derived charge decodes (the charge trips
+    // only when the total EXCEEDS the budget), one byte less refuses. The
+    // fixture charges nothing else: Null nodes cost 0, there are no
+    // bindings, no provenance and no extensions.
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 50,000 x {} + 25,000 x {} bytes",
+        std::mem::size_of::<Annotation>(),
+        std::mem::size_of::<NodeId>()
+    );
+    let anns = decode_annotations_with(&image, with_budget(charge)).expect(&admit_msg);
     assert_eq!(anns.len(), 50_000);
     assert_limit(&assert_refuses(
-        decode_annotations_with(&image, with_budget(2_099_999)),
-        "a 2,099,999-byte budget must refuse 2,100,000 bytes of Annotation structs + Array children",
+        decode_annotations_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Annotation structs + Array children",
+            charge - 1
+        ),
     ));
-    // ... and the no-opts/default path still succeeds: 2,100,000 bytes is
-    // far under the 256 MiB default budget.
+    // ... and the no-opts/default path still succeeds: the derived charge
+    // is far under the 256 MiB default budget.
     let anns = decode_annotations(&image).expect("default decode_annotations still succeeds");
     assert_eq!(anns.len(), 50_000);
 }
@@ -662,10 +685,13 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
     // `check_decoded_budget` charged only provenance string bytes (the keys,
     // 6 bytes each = 393,216 bytes), so the pre-pass admitted the image
     // under a 1 MiB budget and `decode_provenance_with` returned Ok with
-    // 65,536 ProvEntry records (4,194,304 bytes at size_of::<ProvEntry>()
-    // = 64). The fix charges one ProvEntry struct per entry, so the total
-    // charge is 393,216 + 4,194,304 = 4,587,520 bytes and the 1 MiB budget
-    // refuses; the exact boundary pins the charge.
+    // 65,536 ProvEntry records (65,536 x size_of::<ProvEntry>() =
+    // 4,194,304 bytes on this 64-bit host). The fix charges one ProvEntry
+    // struct per entry, so the total charge is the key bytes (393,216) +
+    // 65,536 x size_of::<ProvEntry>() = 4,587,520 bytes on this 64-bit
+    // host (4,063,232 on 32-bit, wasm32-wasip1 probe, probe1391) and the
+    // 1 MiB budget refuses; the exact boundary pins the charge, derived
+    // from size_of (row 1391), not hard-coded.
     //
     // NOTE on the profile: the wire provenance block is 96 + 65536*16 =
     // 1,048,672 bytes, over the default max_prov_bytes (64 KiB), so the
@@ -686,18 +712,33 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
     let mut module = InfinityModule::new();
     let root = module.push(Inode::Null);
     module.set_root(Some(root));
+    let entries: Vec<ProvEntry> = (0..65_536)
+        .map(|i| ProvEntry {
+            key: format!("k{i:05}"),
+            value: ProvValue::Flag(i % 2 == 0),
+        })
+        .collect();
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): the key charge is the sum of the actual key lengths (the
+    // library charges `provenance_string_bytes()`; each key is `k` + 5
+    // digits, 6 bytes, so the sum is 393,216 on every target -- a fixture
+    // property, not a target width), and the struct charge is 65,536 x
+    // size_of::<ProvEntry>() -- the total is 4,587,520 on this 64-bit
+    // host, 4,063,232 on 32-bit (wasm32-wasip1 probe, probe1391: ProvEntry
+    // 56). A hard-coded 4,587,520 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expression, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). The 1 MiB legs below refuse on every target:
+    // the derived charge exceeds 1 MiB on 32-bit too (4,063,232).
+    let key_bytes: u64 = entries.iter().map(|e| e.key.len() as u64).sum();
+    let charge = key_bytes + 65_536u64 * std::mem::size_of::<ProvEntry>() as u64;
     module.set_provenance(Some(Provenance {
         producer: None,
         timestamp_ms: 1,
         model: None,
         tool: None,
         parent: None,
-        entries: (0..65_536)
-            .map(|i| ProvEntry {
-                key: format!("k{i:05}"),
-                value: ProvValue::Flag(i % 2 == 0),
-            })
-            .collect(),
+        entries,
     }));
     // R2-INF-ENC-02: encode enforces the provenance ceiling too, so the
     // flood module is built with the same raised max_prov_bytes the decode
@@ -721,7 +762,9 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
     // Setup: the full decode refuses under the same budget.
     let err = assert_refuses(
         decode_with(&image, opts),
-        "a 1 MiB budget must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+        &format!(
+            "a 1 MiB budget must refuse {charge} bytes of provenance keys + ProvEntry structs"
+        ),
     );
     assert_limit(&err);
     assert!(
@@ -731,32 +774,39 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
     // The fix: the accessor refuses the same structs under the same budget.
     let err = assert_refuses(
         decode_provenance_with(&image, opts),
-        "decode_provenance_with(1 MiB) must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+        &format!(
+            "decode_provenance_with(1 MiB) must refuse {charge} bytes of provenance keys + ProvEntry structs"
+        ),
     );
     assert_limit(&err);
     assert!(
         err.to_string().contains("decoded bytes"),
         "the refusal must name the decoded-bytes budget, got {err}"
     );
-    // Boundary pin: exactly 393,216 + 4,194,304 = 4,587,520 bytes decodes,
-    // one byte less refuses. The fixture charges nothing else: one Null
-    // node costs 0, there are no bindings and no extensions.
+    // Boundary pin: exactly the derived charge decodes (the charge trips
+    // only when the total EXCEEDS the budget), one byte less refuses. The
+    // fixture charges nothing else: one Null node costs 0, there are no
+    // bindings and no extensions.
     let ok_opts = DecodeOpts {
         limits: Limits {
-            max_decoded_bytes: 4_587_520,
+            max_decoded_bytes: charge,
             max_prov_bytes: 2 << 20,
             ..Limits::default()
         },
         verify_hash: true,
         verify_canonical: false,
     };
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly {key_bytes} key bytes + 65,536 x {} ProvEntry structs",
+        std::mem::size_of::<ProvEntry>()
+    );
     let prov = decode_provenance_with(&image, ok_opts)
-        .expect("a 4,587,520-byte budget must admit exactly 393,216 + 4,194,304 bytes")
+        .expect(&admit_msg)
         .expect("provenance present");
     assert_eq!(prov.entries.len(), 65_536);
     let low_opts = DecodeOpts {
         limits: Limits {
-            max_decoded_bytes: 4_587_519,
+            max_decoded_bytes: charge - 1,
             max_prov_bytes: 2 << 20,
             ..Limits::default()
         },
@@ -765,7 +815,10 @@ fn r2_dec03r1_provenance_with_refuses_zero_text_flood() {
     };
     assert_limit(&assert_refuses(
         decode_provenance_with(&image, low_opts),
-        "a 4,587,519-byte budget must refuse 4,587,520 bytes of provenance keys + ProvEntry structs",
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of provenance keys + ProvEntry structs",
+            charge - 1
+        ),
     ));
 }
 
@@ -1065,18 +1118,24 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     // fix `check_decoded_budget` charged only the field-name lengths, so the
     // pre-pass charged 1,048,576 bytes -- exactly the 1 MiB budget, which
     // trips only when the total EXCEEDS it -- and `decode_with` returned Ok
-    // while materialising 1,048,576 x 32 = 33,554,432 bytes of field Vecs.
-    // The fix charges one (String, NodeId) tuple per field, so the total
-    // charge is 1,048,576 + 33,554,432 = 34,603,008 bytes and the 1 MiB
-    // budget refuses; the exact boundary pins the charge with empty-name
+    // while materialising 1,048,576 x size_of::<(String, NodeId)>() =
+    // 33,554,432 bytes of field Vecs on this 64-bit host. The fix charges
+    // one (String, NodeId) tuple per field, so the total charge is
+    // 1,048,576 + 33,554,432 = 34,603,008 bytes on this 64-bit host
+    // (18,874,368 on 32-bit, wasm32-wasip1 probe, probe1391) and the 1 MiB
+    // budget refuses; the exact boundary pins the charge, derived from
+    // size_of (row 1391), not hard-coded, with empty-name
     // fields, one per table (four empty names in one table are
     // DuplicateField, encode-side and validate.rs:1601).
     //
     // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
     // 262,144 children are now charged too, one `NodeId` (4 bytes) each,
-    // so the flood total is 34,603,008 + 1,048,576 = 35,651,584 bytes and
-    // the boundary total is 1,048,576 + 131,072 = 1,179,648 bytes. The
-    // old boundary (1,048,576 admitted, 1,048,575 refused) is superseded.
+    // so the flood total is 34,603,008 + 1,048,576 = 35,651,584 bytes on
+    // this 64-bit host (18,874,368 on 32-bit) and the boundary total is
+    // 32,768 x size_of::<(String, NodeId)>() + 32,768 x
+    // size_of::<NodeId>() = 1,179,648 bytes on this 64-bit host (655,360
+    // on 32-bit, probe1391). The old boundary (1,048,576 admitted,
+    // 1,048,575 refused) is superseded.
     // Honest note on meaning, as in the annotation flood test: this pin
     // now pins the SUM of the field-tuple charge and the Array-children
     // charge, not the field charge in isolation; the field charge in
@@ -1099,11 +1158,32 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 32,768 x size_of::<(String, NodeId)>() + 32,768 x
+    // size_of::<NodeId>() -- 1,179,648 on this 64-bit host, 655,360 on
+    // 32-bit (wasm32-wasip1 probe, probe1391: (String, NodeId) 16,
+    // NodeId 4). A hard-coded 1,179,648 would pin the wrong boundary
+    // there (the library charge uses the identical size_of expressions,
+    // in src/decode.rs `check_decoded_budget`, so the derived boundary
+    // tracks it on every target).
+    let charge = 32_768u64 * std::mem::size_of::<(String, NodeId)>() as u64
+        + 32_768u64 * std::mem::size_of::<NodeId>() as u64;
+    // The flood total is derived the same way: 1,048,576 fields x
+    // size_of::<(String, NodeId)>() + 1,048,576 name bytes (one per
+    // field, 'a'..'d') + 262,144 x size_of::<NodeId>() Array children --
+    // 35,651,584 on this 64-bit host, 18,874,368 on 32-bit (probe1391).
+    // The 1 MiB legs below refuse on every target: the flood charge
+    // exceeds 1 MiB on 32-bit too (18,874,368).
+    let flood_charge = 1_048_576u64 * std::mem::size_of::<(String, NodeId)>() as u64
+        + 1_048_576u64
+        + 262_144u64 * std::mem::size_of::<NodeId>() as u64;
     // Setup: the full decode refuses under the same budget (the charge lives
     // in the shared pre-pass, so both paths agree).
     let err = assert_refuses(
         decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 35,651,584 bytes of field tuples + Array children",
+        &format!(
+            "a 1 MiB budget must refuse {flood_charge} bytes of field tuples + Array children"
+        ),
     );
     assert_limit(&err);
     assert!(
@@ -1123,7 +1203,9 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     };
     let err = assert_refuses(
         decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 35,651,584 bytes of field tuples + Array children",
+        &format!(
+            "a 1 MiB budget with verify_canonical must refuse {flood_charge} bytes of field tuples + Array children"
+        ),
     );
     assert_limit(&err);
     assert!(
@@ -1131,10 +1213,11 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
         "the refusal must name the decoded-bytes budget, got {err}"
     );
     // Boundary pin with empty-name fields, one per table: 32,768 tables x
-    // 1 empty field x 32 bytes = 1,048,576 bytes, plus 32,768 Array
-    // children x 4 bytes = 131,072 bytes, for a total of 1,179,648 bytes
-    // that decodes (the charge trips only when the total EXCEEDS the
-    // budget), one byte less refuses.
+    // 1 empty field x size_of::<(String, NodeId)>() = 1,048,576 bytes on
+    // this 64-bit host, plus 32,768 Array children x size_of::<NodeId>()
+    // = 131,072 bytes, for the derived total of 1,179,648 bytes that
+    // decodes (the charge trips only when the total EXCEEDS the budget),
+    // one byte less refuses.
     let boundary = table_field_flood_image(32_768, &[""], false);
     assert!(
         boundary.len() < 10_000_000,
@@ -1142,8 +1225,12 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
         boundary.len()
     );
     validate(&boundary).expect("the boundary image is structurally valid");
-    let decoded = decode_with(&boundary, with_budget(1_179_648))
-        .expect("a 1,179,648-byte budget must admit exactly 32,768 x 32 + 32,768 x 4 bytes");
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 32,768 x {} + 32,768 x {} bytes",
+        std::mem::size_of::<(String, NodeId)>(),
+        std::mem::size_of::<NodeId>()
+    );
+    let decoded = decode_with(&boundary, with_budget(charge)).expect(&admit_msg);
     let (tables, fields, _, _) = count_table_fields(&decoded);
     assert_eq!(tables, 32_768);
     assert_eq!(fields, 32_768);
@@ -1153,11 +1240,14 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
     });
     assert!(all_empty, "every boundary field name must be empty");
     assert_limit(&assert_refuses(
-        decode_with(&boundary, with_budget(1_179_647)),
-        "a 1,179,647-byte budget must refuse 1,179,648 bytes of field tuples + Array children",
+        decode_with(&boundary, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of field tuples + Array children",
+            charge - 1
+        ),
     ));
-    // ... and the no-opts/default path still succeeds: 35,651,584 bytes is
-    // far under the 256 MiB default budget.
+    // ... and the no-opts/default path still succeeds: the flood charge
+    // is far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     let (tables, fields, _, _) = count_table_fields(&decoded);
     assert_eq!(tables, 262_144);
@@ -1167,16 +1257,20 @@ fn r2_dec03r2_table_fields_refuse_zero_name_flood() {
 #[test]
 fn r2_dec03r2_schema_table_fields_charged_like_table() {
     // The same loop (kind 8 | 20) charges SchemaTable fields: 8,192
-    // SchemaTable nodes x 1 empty field each = 8,192 x 32 = 262,144 bytes.
-    // The 262,144-byte budget admits exactly that (the charge trips only
-    // when the total EXCEEDS it); one byte less refuses; the 1 MiB budget
-    // admits it too, and the default path still succeeds.
+    // SchemaTable nodes x 1 empty field each = 8,192 x
+    // size_of::<(String, NodeId)>() = 262,144 bytes on this 64-bit host.
+    // The derived-charge budget admits exactly that (the charge trips
+    // only when the total EXCEEDS it); one byte less refuses; the 1 MiB
+    // budget admits it too, and the default path still succeeds.
     //
     // RE-PIN (CAND-R2-INF-DEC-03-R3-F2-CHILDREN, HIGH): the Array root's
     // 8,192 children are now charged too, one `NodeId` (4 bytes) each, so
-    // the total is 262,144 + 32,768 = 294,912 bytes. The old boundary
+    // the total is 8,192 x size_of::<(String, NodeId)>() + 8,192 x
+    // size_of::<NodeId>() = 294,912 bytes on this 64-bit host (163,840
+    // on 32-bit, wasm32-wasip1 probe, probe1391). The old boundary
     // (262,144 admitted, 262,143 refused) is superseded; the new boundary
-    // is 294,912 admitted, 294,911 refused. As in the annotation flood
+    // is the derived charge admitted, charge - 1 refused, derived from
+    // size_of (row 1391), not hard-coded. As in the annotation flood
     // test, this pin now pins the SUM of the field-tuple charge and the
     // Array-children charge; the two charges are determined exactly only
     // jointly with `r2_dec03r2_array_children_refuse_null_flood`.
@@ -1187,18 +1281,37 @@ fn r2_dec03r2_schema_table_fields_charged_like_table() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
-    let decoded = decode_with(&image, with_budget(294_912))
-        .expect("a 294,912-byte budget must admit exactly 8,192 x 32 + 8,192 x 4 bytes");
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 8,192 x size_of::<(String, NodeId)>() + 8,192 x
+    // size_of::<NodeId>() -- 294,912 on this 64-bit host, 163,840 on
+    // 32-bit (wasm32-wasip1 probe, probe1391: (String, NodeId) 16, NodeId
+    // 4). A hard-coded 294,912 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). The 1 MiB leg below admits on every target:
+    // the derived charge fits the 1 MiB budget on 32-bit too (163,840).
+    let charge = 8_192u64 * std::mem::size_of::<(String, NodeId)>() as u64
+        + 8_192u64 * std::mem::size_of::<NodeId>() as u64;
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 8,192 x {} + 8,192 x {} bytes",
+        std::mem::size_of::<(String, NodeId)>(),
+        std::mem::size_of::<NodeId>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_msg);
     let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
     assert_eq!(schema_tables, 8_192);
     assert_eq!(schema_fields, 8_192);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(294_911)),
-        "a 294,911-byte budget must refuse 294,912 bytes of schema-table field tuples + Array children",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of schema-table field tuples + Array children",
+            charge - 1
+        ),
     ));
-    let decoded = decode_with(&image, with_budget(1 << 20)).expect(
-        "a 1 MiB budget must admit 294,912 bytes of schema-table field tuples + Array children",
+    let admit_1mib_msg = format!(
+        "a 1 MiB budget must admit {charge} bytes of schema-table field tuples + Array children"
     );
+    let decoded = decode_with(&image, with_budget(1 << 20)).expect(&admit_1mib_msg);
     let (_, _, schema_tables, schema_fields) = count_table_fields(&decoded);
     assert_eq!(schema_tables, 8_192);
     assert_eq!(schema_fields, 8_192);
@@ -1379,10 +1492,14 @@ fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
     // CAND-R2-INF-DEC-03-R3-F2-R1-F1 (CRITICAL, review of the 1028 fix,
     // finding 1): one interned enum type with 65,536 empty members,
     // referenced by one SchemaField. The member strings carry 0 payload
-    // bytes, but decode clones one `String` (24 bytes measured) per member
-    // per referencing node: 65,536 x 24 = 1,572,864 bytes under a 1 MiB
-    // budget. Pre-fix `type_cost` summed only member text (0), so the
-    // image decoded; post-fix the slot charge refuses it.
+    // bytes, but decode clones one `String` (size_of::<String>(), 24 bytes
+    // on this 64-bit host) per member per referencing node: 65,536 x
+    // size_of::<String>() = 1,572,864 bytes on this 64-bit host (786,432
+    // on 32-bit, wasm32-wasip1 probe, probe1391) under a 1 MiB budget.
+    // Pre-fix `type_cost` summed only member text (0), so the image
+    // decoded; post-fix the slot charge refuses it on 64-bit -- and on
+    // 32-bit the derived charge (786,436) fits the 1 MiB budget, so the
+    // 1 MiB legs below are charge-relative (row 1391).
     //
     // NOTE on the profile: the node count leg (max_nodes 1<<22) and the aux
     // count leg (max_aux 1<<24) both admit the fixture, so the plain 1 MiB
@@ -1400,17 +1517,43 @@ fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
     );
     let meta = validate(&image).expect("the image is structurally valid");
     assert_eq!(meta.types, 1, "the enum type must be interned to one entry");
-    // Flood refusal, lenient path: 1,572,864 bytes of member Strings under a
-    // 1 MiB budget.
-    let err = assert_refuses(
-        decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 1,572,868 bytes of type-enum member Strings + Array child",
-    );
-    assert_limit(&err);
-    assert!(
-        err.to_string().contains("decoded bytes"),
-        "the refusal must name the decoded-bytes budget, got {err}"
-    );
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 65,536 x size_of::<String>() + 1 x size_of::<NodeId>() (the
+    // Array root's one child) -- 1,572,868 on this 64-bit host, 786,436
+    // on 32-bit (wasm32-wasip1 probe, probe1391: String 12, NodeId 4). A
+    // hard-coded 1,572,868 would pin the wrong boundary there (the
+    // library charge uses the identical size_of expressions, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target).
+    let charge =
+        65_536u64 * std::mem::size_of::<String>() as u64 + std::mem::size_of::<NodeId>() as u64;
+    // Flood refusal, lenient path: the derived charge under a 1 MiB
+    // budget. The 1 MiB leg is charge-relative (row 1319 re-scope #2, as
+    // in the encode mirror below): on targets where the derived charge
+    // exceeds 1 MiB it refuses as before; where it fits (32-bit,
+    // 786,436) the decode admits under the 1 MiB budget, and the leg
+    // pins that admission with the derived charge.
+    if charge > (1 << 20) {
+        let err = assert_refuses(
+            decode_with(&image, with_budget(1 << 20)),
+            &format!(
+                "a 1 MiB budget must refuse {charge} bytes of type-enum member Strings + Array child"
+            ),
+        );
+        assert_limit(&err);
+        assert!(
+            err.to_string().contains("decoded bytes"),
+            "the refusal must name the decoded-bytes budget, got {err}"
+        );
+    } else {
+        let admit_1mib_msg = format!(
+            "a 1 MiB budget must admit {charge} bytes of type-enum member Strings + Array child: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let decoded = decode_with(&image, with_budget(1 << 20)).expect(&admit_1mib_msg);
+        let (fields, members) = count_type_enum_slots(&decoded);
+        assert_eq!(fields, 1);
+        assert_eq!(members, 65_536);
+    }
     // The canonical proof path allocates it too (validate.rs runs
     // decode_validated): the default path, which proves canonicality,
     // refuses under the same budget.
@@ -1422,24 +1565,41 @@ fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
         verify_hash: true,
         verify_canonical: true,
     };
-    let err = assert_refuses(
-        decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 1,572,868 bytes of type-enum member Strings + Array child",
-    );
-    assert_limit(&err);
-    assert!(
-        err.to_string().contains("decoded bytes"),
-        "the refusal must name the decoded-bytes budget, got {err}"
-    );
-    // Exact boundary: 65,536 x 24 + 1 x 4 = 1,572,868 bytes -- the single
-    // Array child of the one-field root (RE-PIN, see
+    if charge > (1 << 20) {
+        let err = assert_refuses(
+            decode_with(&image, canonical_opts),
+            &format!(
+                "a 1 MiB budget with verify_canonical must refuse {charge} bytes of type-enum member Strings + Array child"
+            ),
+        );
+        assert_limit(&err);
+        assert!(
+            err.to_string().contains("decoded bytes"),
+            "the refusal must name the decoded-bytes budget, got {err}"
+        );
+    } else {
+        let admit_1mib_msg = format!(
+            "a 1 MiB budget with verify_canonical must admit {charge} bytes of type-enum member Strings + Array child: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let decoded = decode_with(&image, canonical_opts).expect(&admit_1mib_msg);
+        let (fields, members) = count_type_enum_slots(&decoded);
+        assert_eq!(fields, 1);
+        assert_eq!(members, 65_536);
+    }
+    // Exact boundary: 65,536 x size_of::<String>() + 1 x
+    // size_of::<NodeId>() = 1,572,868 bytes on this 64-bit host -- the
+    // single Array child of the one-field root (RE-PIN, see
     // CAND-R2-INF-DEC-03-R3-F2-CHILDREN; the old boundary was 1,572,864).
-    // A budget of exactly that admits (the charge trips only when the
-    // total EXCEEDS the budget); one byte less refuses. As in the
-    // annotation flood test, this pin now pins the SUM of the member-slot
-    // charge and the Array-children charge.
-    let decoded = decode_with(&image, with_budget(1_572_868))
-        .expect("a 1,572,868-byte budget must admit exactly 65,536 x 24 + 1 x 4 bytes");
+    // A budget of exactly the derived charge admits (the charge trips
+    // only when the total EXCEEDS the budget); one byte less refuses. As
+    // in the annotation flood test, this pin now pins the SUM of the
+    // member-slot charge and the Array-children charge.
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} + 1 x {} bytes",
+        std::mem::size_of::<String>(),
+        std::mem::size_of::<NodeId>()
+    );
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_msg);
     let (fields, members) = count_type_enum_slots(&decoded);
     assert_eq!(fields, 1);
     assert_eq!(members, 65_536);
@@ -1452,11 +1612,14 @@ fn r2_dec03r2f1_type_enum_slots_refuse_empty_member_flood() {
     });
     assert!(all_empty, "every boundary enum member must be empty");
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_572_867)),
-        "a 1,572,867-byte budget must refuse 1,572,868 bytes of type-enum member Strings + Array child",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of type-enum member Strings + Array child",
+            charge - 1
+        ),
     ));
-    // ... and the no-opts/default path still succeeds: 1,572,868 bytes is
-    // far under the 256 MiB default budget.
+    // ... and the no-opts/default path still succeeds: the derived charge
+    // is far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     let (fields, members) = count_type_enum_slots(&decoded);
     assert_eq!(fields, 1);
@@ -1735,14 +1898,17 @@ fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
     // 1028 fix and filed from the F2 fix record section 7: kind 14
     // (Interpolate) charged only PART_LITERAL strings in its parts loop,
     // so `Expr` parts charged 0 while each allocates one `InterpPart`
-    // (24 bytes measured -- see the probe in RUN 01 of the fix record).
-    // One Null, one Interpolate root with 65,536 `Expr` parts, all
-    // pointing at the one Null: image 524,592 bytes, `decode_with`
-    // returned Ok under a 1 MiB budget while materialising 65,536 x 24 =
-    // 1,572,864 bytes of parts Vec. The fix charges one `InterpPart`
-    // (24 bytes) per part, so the total charge is exactly 1,572,864
-    // bytes and the 1 MiB budget refuses; the exact boundary pins the
-    // charge (65,536 x 24 = 1,572,864 admits, one byte less refuses).
+    // (size_of::<InterpPart>(), 24 bytes on this 64-bit host -- see the
+    // probe in RUN 01 of the fix record). One Null, one Interpolate root
+    // with 65,536 `Expr` parts, all pointing at the one Null: image
+    // 524,592 bytes, `decode_with` returned Ok under a 1 MiB budget while
+    // materialising 65,536 x size_of::<InterpPart>() = 1,572,864 bytes of
+    // parts Vec on this 64-bit host (786,432 on 32-bit, wasm32-wasip1
+    // probe, probe1391). The fix charges one `InterpPart` per part, so
+    // the total charge is exactly 65,536 x size_of::<InterpPart>() and
+    // the 1 MiB budget refuses on 64-bit; the exact boundary pins the
+    // charge, derived from size_of (row 1391), not hard-coded (the
+    // derived charge admits, one byte less refuses).
     // `capacity_hint` is exact (the min of the part count and the
     // parts-table size), so the per-part charge IS the materialised
     // size, not a lower bound.
@@ -1765,17 +1931,37 @@ fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 65,536 x size_of::<InterpPart>() -- 1,572,864 on this
+    // 64-bit host, 786,432 on 32-bit (wasm32-wasip1 probe, probe1391:
+    // InterpPart 12). A hard-coded 1,572,864 would pin the wrong boundary
+    // there (the library charge uses the identical size_of expression, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target).
+    let charge = 65_536u64 * std::mem::size_of::<InterpPart>() as u64;
     // Setup: the full decode refuses under the same budget (the charge lives
-    // in the shared pre-pass, so both paths agree).
-    let err = assert_refuses(
-        decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 1,572,864 bytes of Interpolate parts",
-    );
-    assert_limit(&err);
-    assert!(
-        err.to_string().contains("decoded bytes"),
-        "the refusal must name the decoded-bytes budget, got {err}"
-    );
+    // in the shared pre-pass, so both paths agree). The 1 MiB leg is
+    // charge-relative (row 1319 re-scope #2, as in the encode mirror
+    // below): on targets where the derived charge exceeds 1 MiB it
+    // refuses as before; where it fits (32-bit, 786,432) the decode
+    // admits under the 1 MiB budget, and the leg pins that admission
+    // with the derived charge.
+    if charge > (1 << 20) {
+        let err = assert_refuses(
+            decode_with(&image, with_budget(1 << 20)),
+            &format!("a 1 MiB budget must refuse {charge} bytes of Interpolate parts"),
+        );
+        assert_limit(&err);
+        assert!(
+            err.to_string().contains("decoded bytes"),
+            "the refusal must name the decoded-bytes budget, got {err}"
+        );
+    } else {
+        let admit_1mib_msg = format!(
+            "a 1 MiB budget must admit {charge} bytes of Interpolate parts: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let _decoded = decode_with(&image, with_budget(1 << 20)).expect(&admit_1mib_msg);
+    }
     // The canonical proof path allocates it too (validate.rs:171 runs
     // decode_validated): the default path, which proves canonicality,
     // refuses under the same budget.
@@ -1787,20 +1973,31 @@ fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
         verify_hash: true,
         verify_canonical: true,
     };
-    let err = assert_refuses(
-        decode_with(&image, canonical_opts),
-        "a 1 MiB budget with verify_canonical must refuse 1,572,864 bytes of Interpolate parts",
+    if charge > (1 << 20) {
+        let err = assert_refuses(
+            decode_with(&image, canonical_opts),
+            &format!(
+                "a 1 MiB budget with verify_canonical must refuse {charge} bytes of Interpolate parts"
+            ),
+        );
+        assert_limit(&err);
+        assert!(
+            err.to_string().contains("decoded bytes"),
+            "the refusal must name the decoded-bytes budget, got {err}"
+        );
+    } else {
+        let admit_1mib_msg = format!(
+            "a 1 MiB budget with verify_canonical must admit {charge} bytes of Interpolate parts: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let _decoded = decode_with(&image, canonical_opts).expect(&admit_1mib_msg);
+    }
+    // Boundary pin: exactly the derived charge decodes (the charge trips
+    // only when the total EXCEEDS the budget), one byte less refuses.
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} bytes",
+        std::mem::size_of::<InterpPart>()
     );
-    assert_limit(&err);
-    assert!(
-        err.to_string().contains("decoded bytes"),
-        "the refusal must name the decoded-bytes budget, got {err}"
-    );
-    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes (the
-    // charge trips only when the total EXCEEDS the budget), one byte less
-    // refuses.
-    let decoded = decode_with(&image, with_budget(1_572_864))
-        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_msg);
     let parts_len = decoded
         .nodes()
         .iter()
@@ -1811,11 +2008,14 @@ fn r2_dec03r2_interpolate_parts_refuse_expr_flood() {
         .expect("the decoded module has an Interpolate root");
     assert_eq!(parts_len, 65_536);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_572_863)),
-        "a 1,572,863-byte budget must refuse 1,572,864 bytes of Interpolate parts",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of Interpolate parts",
+            charge - 1
+        ),
     ));
-    // ... and the no-opts/default path still succeeds: 1,572,864 bytes is
-    // far under the 256 MiB default budget.
+    // ... and the no-opts/default path still succeeds: the derived charge
+    // is far under the 256 MiB default budget.
     let decoded = decode(&image).expect("default decode still succeeds");
     let parts_len = decoded
         .nodes()
@@ -1833,18 +2033,22 @@ fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
     // CAND-R2-INF-DEC-03-R3-F2-PARTS (HIGH), the Literal half of the
     // row's explicit decision: kind 14 charged only the literal TEXT
     // (the String payload, by length), so an empty `Literal` part
-    // charged 0 while still materialising one 24-byte `InterpPart` in
-    // the parts Vec. The fix charges the 24-byte slot per part for
-    // BOTH variants, on top of the literal text -- and that is NOT a
-    // double count: the text charge covers the String's heap payload
-    // (its length), while the slot charge covers the 24-byte
-    // `InterpPart` enum itself in the Vec, disjoint memory (the same
+    // charged 0 while still materialising one `InterpPart`
+    // (size_of::<InterpPart>(), 24 bytes on this 64-bit host) in the
+    // parts Vec. The fix charges the slot per part for BOTH variants, on
+    // top of the literal text -- and that is NOT a double count: the text
+    // charge covers the String's heap payload (its length), while the
+    // slot charge covers the `InterpPart` enum itself in the Vec,
+    // disjoint memory (the same
     // split the kind-8|20 field arm makes between the `(String,
     // NodeId)` tuple and the name length). This test pins the Literal
     // slot charge in isolation: 65,536 EMPTY literals carry a zero text
-    // charge, so the total is exactly 65,536 x 24 = 1,572,864 bytes and
-    // the boundary pin (1,572,864 admits, one byte less refuses) can
-    // only pass if the slot charge exists for `Literal` parts. The
+    // charge, so the total is exactly 65,536 x size_of::<InterpPart>() =
+    // 1,572,864 bytes on this 64-bit host (786,432 on 32-bit,
+    // wasm32-wasip1 probe, probe1391) and the boundary pin (the derived
+    // charge admits, one byte less refuses) can only pass if the slot
+    // charge exists for `Literal` parts. The charge is derived from
+    // size_of (row 1391), not hard-coded. The
     // `Expr` pin in the sibling test isolates the same slot charge for
     // `Expr` parts; the two pins together determine the per-part slot
     // charge for both variants exactly.
@@ -1870,20 +2074,42 @@ fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
         image.len()
     );
     validate(&image).expect("the image is structurally valid");
-    let err = assert_refuses(
-        decode_with(&image, with_budget(1 << 20)),
-        "a 1 MiB budget must refuse 1,572,864 bytes of empty Literal parts",
+    // The boundary value is derived from size_of, not hard-coded (row
+    // 1391): 65,536 x size_of::<InterpPart>() -- 1,572,864 on this
+    // 64-bit host, 786,432 on 32-bit (wasm32-wasip1 probe, probe1391:
+    // InterpPart 12). A hard-coded 1,572,864 would pin the wrong boundary
+    // there (the library charge uses the identical size_of expression, in
+    // src/decode.rs `check_decoded_budget`, so the derived boundary tracks
+    // it on every target). The 1 MiB leg is charge-relative (row 1319
+    // re-scope #2, as in the encode mirror): on targets where the derived
+    // charge exceeds 1 MiB it refuses as before; where it fits (32-bit,
+    // 786,432) the decode admits under the 1 MiB budget, and the leg
+    // pins that admission with the derived charge.
+    let charge = 65_536u64 * std::mem::size_of::<InterpPart>() as u64;
+    if charge > (1 << 20) {
+        let err = assert_refuses(
+            decode_with(&image, with_budget(1 << 20)),
+            &format!("a 1 MiB budget must refuse {charge} bytes of empty Literal parts"),
+        );
+        assert_limit(&err);
+        assert!(
+            err.to_string().contains("decoded bytes"),
+            "the refusal must name the decoded-bytes budget, got {err}"
+        );
+    } else {
+        let admit_1mib_msg = format!(
+            "a 1 MiB budget must admit {charge} bytes of empty Literal parts: the derived charge fits the 1 MiB budget, so the leg admits on this target"
+        );
+        let _decoded = decode_with(&image, with_budget(1 << 20)).expect(&admit_1mib_msg);
+    }
+    // Boundary pin: exactly the derived charge decodes, one byte less
+    // refuses. The text charge is 0 throughout, so this pin isolates
+    // the Literal slot charge.
+    let admit_msg = format!(
+        "a {charge}-byte budget must admit exactly 65,536 x {} bytes",
+        std::mem::size_of::<InterpPart>()
     );
-    assert_limit(&err);
-    assert!(
-        err.to_string().contains("decoded bytes"),
-        "the refusal must name the decoded-bytes budget, got {err}"
-    );
-    // Boundary pin: exactly 65,536 x 24 = 1,572,864 bytes decodes, one
-    // byte less refuses. The text charge is 0 throughout, so this pin
-    // isolates the Literal slot charge.
-    let decoded = decode_with(&image, with_budget(1_572_864))
-        .expect("a 1,572,864-byte budget must admit exactly 65,536 x 24 bytes");
+    let decoded = decode_with(&image, with_budget(charge)).expect(&admit_msg);
     let parts_len = decoded
         .nodes()
         .iter()
@@ -1894,8 +2120,11 @@ fn r2_dec03r2_interpolate_parts_refuse_empty_literal_flood() {
         .expect("the decoded module has an Interpolate root");
     assert_eq!(parts_len, 65_536);
     assert_limit(&assert_refuses(
-        decode_with(&image, with_budget(1_572_863)),
-        "a 1,572,863-byte budget must refuse 1,572,864 bytes of empty Literal parts",
+        decode_with(&image, with_budget(charge - 1)),
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of empty Literal parts",
+            charge - 1
+        ),
     ));
     // ... and the no-opts/default path still succeeds.
     let decoded = decode(&image).expect("default decode still succeeds");

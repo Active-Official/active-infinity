@@ -4214,6 +4214,19 @@ fn prepared_decoded_budget_mirror_is_closed() {
         ),
         "the Table arm must not satisfy the bare size_of::<NodeId>() charge"
     );
+    // The positive pin for the Table arm (row 1389): the tuple charge must
+    // be present exactly once in the Table arm. The bare-form assert above
+    // only proves the bare form is ABSENT; without this assert, deleting
+    // the tuple charge -- or the whole arm -- still passes the gate (the
+    // row-1389 probe proves it live against the real file).
+    assert!(
+        arm_has_exact_charge_once(
+            body,
+            "Inode::Table {",
+            "charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;"
+        ),
+        "the Table arm must charge the (String, NodeId) tuple exactly once"
+    );
     // In-tree negative control over MUTATED source strings: the helper must
     // FAIL (return false) when a charge is moved to another arm, or left as
     // a comment only (`//`, `/* ... */`, nested) or inside a string
@@ -4223,7 +4236,7 @@ fn prepared_decoded_budget_mirror_is_closed() {
     // (i) NodeId charge moved from the Array arm into the Table arm: remove
     // it from the Array arm and put the bare form in place of the Table
     // arm's tuple charge (the first tuple-form occurrence is the Table arm's;
-    // the second is the bindings charge at canonical.rs:1678).
+    // the second is the bindings charge at canonical.rs:1703).
     let moved = body.replacen(node_id_charge, "", 1).replacen(
         "charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;",
         node_id_charge,

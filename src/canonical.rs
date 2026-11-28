@@ -575,9 +575,10 @@ pub(crate) fn prepare(module: &InfinityModule) -> Result<Prepared> {
 /// `Limits::default()`; `encode_with_limits` passes the caller's
 /// profile through, so a strict-profile encoding is refused at encode
 /// (here, for the prepared ceilings and the decoded budget; in
-/// `encode_prepared_into`, for the emitted-table, working-bytes and
-/// total-size ceilings) instead of producing an image the strict
-/// decoder refuses. The limits bound the input arena first
+/// `encode_prepared_into`, for the total size, then the prepared
+/// ceilings re-checked under the emission limits, then the
+/// emitted-table and working-bytes ceilings) instead of producing an
+/// image the strict decoder refuses. The limits bound the input arena first
 /// (`validate_structure`), the post-promotion depth
 /// (`check_combined_depth`), and -- at the end, on the finished tables
 /// -- every prepared count and byte total (`check_prepared_limits`);
@@ -1367,7 +1368,16 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
 /// part of an interpolated locator), so the prepared count can exceed
 /// the input count `validate_structure` saw (CAND-CANON03-NF-R1-F1 F3:
 /// a 3-node module with a 2-part interpolated locator emits 5 nodes).
-fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
+///
+/// The check runs a second time at emission: `encode_prepared_into`
+/// re-checks the same counts under the emission limits, right after
+/// `exact_image_size` and before `check_emitted_limits`
+/// (CAND-R2-INF-ENC-02-R3-DEF1), so a `Prepared` emitted under tighter
+/// limits than it was prepared under is refused instead of emitted.
+/// On the public path prepare and emission share one profile, so the
+/// re-check is a no-op there; only a future crate-internal caller that
+/// mixes profiles can trip it.
+pub(crate) fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Result<()> {
     // One helper per refusal, so the kind and the limit travel together
     // and a new ceiling cannot silently report the wrong one.
     fn refuse_if_over(count: u64, limit: u64, kind: &'static str) -> Result<()> {

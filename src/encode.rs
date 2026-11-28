@@ -19,7 +19,7 @@
 // hand-written public surface.
 #![allow(missing_docs)]
 
-use crate::canonical::{prepare_with_limits, Prepared};
+use crate::canonical::{check_prepared_limits, prepare_with_limits, Prepared};
 use crate::error::{Error, Result};
 use crate::ir::{
     AnnotationKind, Constraint, InfinityModule, Inode, InterpPart, PatchOp, ProvValue, Provenance,
@@ -426,24 +426,32 @@ fn check_total_bytes(total: u64, limits: Limits) -> Result<()> {
 /// Runs in `encode_prepared_into`, after `build_node_tables` and
 /// `derive_edges`, from the same numbers emission writes -- so the
 /// counts checked are exactly the counts the header will carry. The
-/// `Prepared`-held counts live in `check_prepared_limits`
-/// (`src/canonical.rs`); only the counts that need the built tables
-/// are checked here: children, fields, parts, aux (node-table aux plus
-/// every type's aux -- the same sum `exact_image_size` charges) and the
-/// derived edges -- plus the prepared annotation count, re-checked
-/// under the emission limits (CAND-R2-INF-ENC-02-R3-DEF1), so a
-/// `Prepared` emitted under tighter limits than it was prepared under
-/// is refused instead of emitted. The working-bytes bound closes the
-/// list: it is a pure
+/// `Prepared`-held counts are re-checked here under the EMISSION limits
+/// by `check_prepared_limits` (`src/canonical.rs`), which runs right
+/// after `exact_image_size` and before this check, so a `Prepared`
+/// emitted under tighter limits than it was prepared under is refused
+/// instead of emitted (CAND-R2-INF-ENC-02-R3-DEF1: the sentence used
+/// to hold only for the annotation count, which was the one
+/// `Prepared`-held count re-checked here; the class fix re-checks
+/// every `Prepared`-held count -- nodes, strings, blobs, annotations,
+/// units, types, numbers, secrets, provenance, hashes, extensions,
+/// bindings -- plus the decoded-bytes budget, under the emission
+/// profile). Only the counts that need the built tables are checked
+/// here: children, fields, parts, aux (node-table aux plus every
+/// type's aux -- the same sum `exact_image_size` charges) and the
+/// derived edges. The working-bytes bound closes the list: it is a pure
 /// function of the header counts (`layout::working_bytes_bound`, shared
 /// with `validate_working_bytes`), so a module that passes it here
 /// passes the validator's admission check too.
 ///
-/// The checks run in `validate_counts` section order, then the working
-/// bytes (the decoder checks the working bound right after the counts),
-/// so a module that violates several ceilings reports the same first
-/// kind the decoder would -- modulo the prepare-level checks, which run
-/// before the total-bytes check here (see `check_prepared_limits`).
+/// The emission order is the total-bytes check, then the
+/// `Prepared`-held re-check, then the checks below in `validate_counts`
+/// section order, then the working bytes (the decoder checks the
+/// working bound right after the counts), so a module that violates
+/// several ceilings reports the same first kind the decoder would --
+/// modulo the `Prepared`-held re-check, which runs before the
+/// emitted-table checks here while the decoder's `validate_counts`
+/// interleaves them (see `check_prepared_limits`).
 fn check_emitted_limits(
     prepared: &Prepared,
     tables: &NodeTables,
@@ -468,19 +476,6 @@ fn check_emitted_limits(
     )?;
     refuse_if_over(tables.parts.len() as u64, limits.max_parts as u64, "parts")?;
     refuse_if_over(edges.len() as u64, limits.max_edges as u64, "edges")?;
-    // CAND-R2-INF-ENC-02-R3-DEF1: the prepared annotation count is
-    // re-checked here under the EMISSION limits, in decoder
-    // `validate_counts` section order (after edges, before aux), so a
-    // `Prepared` emitted under tighter limits than it was prepared
-    // under is refused with infinity/limit (kind "annotations")
-    // instead of emitted. The public path prepares and emits under
-    // the same limits, so this never fires there; only a future
-    // crate-internal caller that mixes profiles can trip it.
-    refuse_if_over(
-        prepared.annotations.len() as u64,
-        limits.max_annotations as u64,
-        "annotations",
-    )?;
     let aux = tables.aux.len() as u64
         + prepared
             .types
@@ -611,8 +606,10 @@ where
 /// Encode an already-prepared module.
 ///
 /// `limits` is the profile the image must decode under: the exact size
-/// is refused past `max_total_bytes` and the emitted table counts past
-/// their ceilings (see `check_emitted_limits`), before any bytes are
+/// is refused past `max_total_bytes`, the prepared counts are
+/// re-checked past their ceilings under `limits` (see
+/// `check_prepared_limits`), and the emitted table counts past their
+/// ceilings (see `check_emitted_limits`), before any bytes are
 /// written. Callers that prepared with `prepare` (default limits) pass
 /// `Limits::default()` here.
 pub(crate) fn encode_prepared_into(
@@ -660,6 +657,7 @@ pub(crate) fn encode_prepared_into(
     // computed — because the size check needs their count.
     let edges = derive_edges(prepared);
     exact_image_size(prepared, &tables, &edges, limits)?;
+    check_prepared_limits(prepared, limits)?;
     check_emitted_limits(prepared, &tables, &edges, limits)?;
 
     let capacity = HEADER_SIZE + prepared.nodes.len() * NODE_RECORD_SIZE;
@@ -2085,6 +2083,87 @@ mod tests {
         assert!(!image.is_empty(), "a successful encode must write an image");
     }
 
+    #[test]
+    fn encode_prepared_refuses_nodes_past_the_emission_ceiling() {
+        // CAND-R2-INF-ENC-02-R3-DEF1 (row 1384): the class fix -- every
+        // Prepared-held count is re-checked under the emission limits,
+        // not just annotations. A Prepared built under the default
+        // limits (max_nodes 1 << 22) with 5,000 nodes and 0 annotations
+        // and emitted under Limits::strict() (max_nodes 4096) must be
+        // refused with infinity/limit (kind "nodes") before any bytes
+        // are written. Without the re-check the emission returns Ok:
+        // 5,000 nodes is about 160 KiB (NODE_RECORD_SIZE 32), under
+        // strict max_total_bytes 8 MiB, so exact_image_size passes, and
+        // check_emitted_limits has no nodes arm -- while the image it
+        // emits is refused by decode_with(strict) as "nodes"
+        // (validate.rs check_nodes, `count > limits.max_nodes`, :1626;
+        // validate_counts, `count > limit`, :3213).
+        let prepared = over_nodes_prepared(5_000);
+        let mut image = Vec::new();
+        let error = encode_prepared_into(
+            &prepared,
+            EncodeOpts::default(),
+            Limits::strict(),
+            &mut image,
+        )
+        .expect_err("5,000 nodes past a strict max_nodes of 4096 must be refused");
+        assert!(
+            image.is_empty(),
+            "a refused encode must leave no partial image behind"
+        );
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
+        match error {
+            Error::Limit { kind, limit: got } => {
+                assert_eq!(kind, "nodes");
+                assert_eq!(got, 4096);
+            }
+            other => panic!(
+                "5,000 nodes past the ceiling must refuse with infinity/limit; got {other:?}"
+            ),
+        }
+        // Positive control -- the same Prepared emits fine under the
+        // default limits (the re-check must not break the normal path).
+        // The image is exactly header + 5,000 node records + the
+        // bindings root entry: 224 + 5,000 * 32 + 8 = 160,232 bytes.
+        let mut image = Vec::new();
+        encode_prepared_into(
+            &prepared,
+            EncodeOpts::default(),
+            Limits::default(),
+            &mut image,
+        )
+        .expect("5,000 nodes under the default ceiling must emit");
+        assert!(!image.is_empty(), "a successful encode must write an image");
+        assert_eq!(
+            image.len() as u64,
+            HEADER_SIZE as u64 + 5_000 * NODE_RECORD_SIZE as u64 + 8,
+            "the emitted image must be exactly header + nodes + bindings root entry"
+        );
+        // And the image it emits is exactly the one the strict decoder
+        // refuses: decode_with(strict) must refuse it with
+        // infinity/limit (kind "nodes") -- Validated::new checks the
+        // total bytes first (160,232 < 8 MiB, passes) and then the
+        // counts, nodes first.
+        let error = crate::decode::decode_with(
+            &image,
+            crate::layout::DecodeOpts {
+                limits: Limits::strict(),
+                ..Default::default()
+            },
+        )
+        .expect_err("a 5,000-node image must be refused by decode_with(strict)");
+        assert_eq!(error.code(), "infinity/limit", "{error:?}");
+        match error {
+            Error::Limit { kind, limit: got } => {
+                assert_eq!(kind, "nodes");
+                assert_eq!(got, 4096);
+            }
+            other => panic!(
+                "a 5,000-node image must be refused by decode_with(strict) with infinity/limit; got {other:?}"
+            ),
+        }
+    }
+
     /// A `Prepared` whose only content is `count` annotations, with no
     /// other sections. `AiImmutable` needs no string-index entry (unlike
     /// `Intent`/`Constraint`, which the encoder resolves through
@@ -2098,6 +2177,19 @@ mod tests {
                     kind: AnnotationKind::AiImmutable(true),
                 })
                 .collect(),
+            ..Prepared::default()
+        }
+    }
+
+    /// A `Prepared` whose only content is `count` nodes, with no other
+    /// sections. `Int` needs no string-index entry and carries no
+    /// children, fields, parts, or edges (unlike `Str`, which the
+    /// encoder resolves through `prepared.string_index`), so the
+    /// fabrication stays encodable under the default limits for the
+    /// positive control; the node count is all the re-check reads.
+    fn over_nodes_prepared(count: usize) -> Prepared {
+        Prepared {
+            nodes: (0..count).map(|_| Inode::Int(1)).collect(),
             ..Prepared::default()
         }
     }

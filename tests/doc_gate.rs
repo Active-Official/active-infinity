@@ -4831,7 +4831,7 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
 /// "(promotion, §6 step 2)") could each migrate to another section-11
 /// sentence and stay green, so they are replaced by one whole-sentence pin
 /// on the encode-side sentence (the "Canonicalization may add up to one
-/// node ..." sentence, spec :1137-1146, flattened). The validator-clause pin
+/// node ..." sentence, spec :1150-1157, flattened). The validator-clause pin
 /// and the two negatives are unchanged: the clause already pins a whole
 /// sentence, and the negatives pin absences, not fragments.
 /// CAND-R2-INF-ENC-02-R3-PIN1-R1-F4 (LOW, row 1358): the whole-sentence

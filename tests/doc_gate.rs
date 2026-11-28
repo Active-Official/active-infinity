@@ -4952,6 +4952,9 @@ fn max_decoded_bytes_field_doc_pin_rejects_detached_slot_entry() {
 /// is empty -- so the slice must be the real, empty section 11 and the claim
 /// must be absent. With the old unanchored find this test FAILS (the slice
 /// starts at the fake heading and contains the claim).
+/// Row 1397 pins the end boundary too: the slice must not contain `## 12.`
+/// (with the end search regressed so the slice runs past the section-12
+/// heading, this test FAILS at the end-boundary assertion).
 #[test]
 fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
     let mutated = "# Layout\n\n## 10. Encoding\n\nSee ## 11. Limits for the budget: \
@@ -4966,6 +4969,10 @@ fn layout_spec_section_11_slice_rejects_fake_heading_before_section_11() {
     assert!(
         section.contains("This section intentionally left empty."),
         "the slice must be the real section 11"
+    );
+    assert!(
+        !section.contains("## 12."),
+        "the section-11 slice must end before the section-12 heading"
     );
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(

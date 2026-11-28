@@ -824,6 +824,24 @@ impl Ctx<'_> {
     /// on the other still counts as changed. Any fragment that cannot
     /// be prepared fails closed to "changed". The fragment node
     /// counts are charged to the merge work budget, like `image()`.
+    ///
+    /// Depth cannot flip an admitted keeper to "changed"
+    /// (CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1-R1-F1, row 1511):
+    /// `merge()` refuses any input past the default depth ceiling
+    /// (`Limits::default().max_depth`, 4096) before `decide()` runs,
+    /// a fragment's root is a field value at least one level below
+    /// its module root, and secret-locator promotion adds at most
+    /// one level on any path, so an admitted keeper's fragment
+    /// always prepares at the default ceiling -- the 4096-deep
+    /// boundary still merges as a clean deletion. The raised-limits
+    /// comparison (`try_structurally_eq_with_limits`, row 1498) is
+    /// therefore not used here: there is no merge-limits value to
+    /// pass it, and a raised ceiling would change no observable
+    /// merge outcome. Other prepare failures still fail closed: a
+    /// keeper whose fragment cannot be prepared (for example, a
+    /// promoted secret past the secret-bytes ceiling) reports a
+    /// `DeleteModify` conflict instead of a clean deletion -- never
+    /// a wrong merge.
     fn unchanged_from_base(
         &self,
         base_id: NodeId,

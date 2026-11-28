@@ -2606,6 +2606,21 @@ fn r2_inf_enc02_mirror1307_default_profile_enum_fanout_encode_refuses() {
         256 << 20,
         &format!("default encode must refuse {charge} bytes of type-enum member Strings"),
     );
+    // Exact boundary (row 1392): the derived charge admits, one byte less
+    // refuses. This pins the encode==decode charge equality for the fanout
+    // leg on every target, the same way the Interpolate leg does.
+    let admit_encode_msg = format!(
+        "a {charge}-byte budget must admit {charge} bytes of type-enum member Strings at encode"
+    );
+    let _image = encode_with_limits(&module, with_decoded_budget(charge)).expect(&admit_encode_msg);
+    expect_encode_refuses_decoded_budget(
+        encode_with_limits(&module, with_decoded_budget(charge - 1)),
+        charge - 1,
+        &format!(
+            "a {}-byte budget must refuse {charge} bytes of type-enum member Strings at encode",
+            charge - 1
+        ),
+    );
 }
 
 /// One `Constrained` node (kind 17, ENUM) with `items` copies of the

@@ -764,7 +764,7 @@ pub struct DecodeOpts {
     /// explicitly (`DecodeOpts { verify_canonical: false, .. }`) — the
     /// opt-out is deliberate and auditable. The proof re-encodes once inside
     /// validation; the re-encoded image itself is bounded by
-    /// `Limits::max_decoded_bytes` (INF-01), but the proof's annotation-key
+    /// `Limits::max_total_bytes` (INF-01), but the proof's annotation-key
     /// work is bounded separately: retained tie-break parts are capped
     /// incrementally at `MAX_ANNOTATION_KEY_BYTES` (64 MiB) and the
     /// ordering pass's work at `MAX_KEY_WORK_BYTES` (80 MiB) (rework 5

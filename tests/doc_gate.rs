@@ -6705,3 +6705,45 @@ fn layout_spec_states_the_proof_decode_leg_is_bounded_by_max_decoded_bytes_plus_
         "layout spec section 11 must not state the stale arena-less decode-leg bound (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R2-F2; row 1346)"
     );
 }
+
+/// CAND-R2-INF-ENC-02-R3-DOC7-R1-F1 (row 1381, LOW): the identical stale
+/// mislabel row 1316 corrected in docs/spec/layout.md:818 lived on in the
+/// public API docs: the `DecodeOpts::verify_canonical` field doc
+/// (src/layout.rs:766-767) said the re-encoded image is "bounded by
+/// `Limits::max_decoded_bytes` (INF-01)". The code agrees with the spec fix:
+/// the proof re-encodes via src/validate.rs:179-193 and `exact_image_size`
+/// (src/encode.rs:662) refuses past `limits.max_total_bytes`
+/// (src/encode.rs:401, :413), so the ceiling is `max_total_bytes` (1 GiB
+/// default), not `max_decoded_bytes` (256 MiB default) -- an embedder sizing
+/// the proof from the API docs could under-provision by 4x. Row 1316's
+/// `layout_spec_bounds_the_re_encoded_image_by_max_total_bytes` pins the spec
+/// sentence only; nothing pinned the field doc. This test pins the field doc
+/// itself: slice the contiguous `///` block immediately above
+/// `pub verify_canonical: bool,` with `doc_block_before` and flatten it, so
+/// the pin is on the words, not the line breaks. The positive fragment is
+/// scoped to THIS sentence -- a whole-file negative on `max_decoded_bytes`
+/// would fail: the token occurs on ten lines in src/layout.rs (twelve
+/// occurrences), all legitimate except the :767 target -- and the :773
+/// clause ("`max_decoded_bytes` alone does not bound the proof") is asserted
+/// present, proving the negative does not overreach it. A NEW test, not an
+/// extension of `layout_rs_limits_summary_line_is_exactly_true_post_1307`
+/// (:6565): that test pins the `Limits` summary line, a different finding.
+#[test]
+fn verify_canonical_field_doc_bounds_reencoded_image_by_max_total_bytes() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let flat = flatten_doc(doc_block_before(&layout, "pub verify_canonical: bool,"));
+    assert_eq!(
+        flat.matches("the re-encoded image itself is bounded by `Limits::max_total_bytes`")
+            .count(),
+        1,
+        "src/layout.rs `DecodeOpts::verify_canonical` field doc must bound the re-encoded image by `Limits::max_total_bytes` exactly once (CAND-R2-INF-ENC-02-R3-DOC7-R1-F1; row 1381)"
+    );
+    assert!(
+        !flat.contains("the re-encoded image itself is bounded by `Limits::max_decoded_bytes`"),
+        "src/layout.rs `DecodeOpts::verify_canonical` field doc must not state the stale mislabel bounding the re-encoded image by `Limits::max_decoded_bytes` (CAND-R2-INF-ENC-02-R3-DOC7-R1-F1; row 1381)"
+    );
+    assert!(
+        flat.contains("`max_decoded_bytes` alone does not bound the proof"),
+        "src/layout.rs `DecodeOpts::verify_canonical` field doc must keep the true clause that `max_decoded_bytes` alone does not bound the proof (CAND-R2-INF-ENC-02-R3-DOC7-R1-F1; row 1381)"
+    );
+}

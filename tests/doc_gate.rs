@@ -5010,6 +5010,53 @@ fn layout_spec_section_11_slice_rejects_duplicate_line_start_heading() {
     let _ = section_11(&mutated);
 }
 
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F2 (LOW, row 1395):
+/// meta-test coupling the encode-side decoded-budget gate to the
+/// `section_11` helper. The :4932/:4974 meta-tests exercise the helper on
+/// mutated specs, but neither reads the gate source: re-inlining the old
+/// unanchored find in the gate (revert the gate, keep the helper) left
+/// them green, so the pin protection depended on review, not on a test.
+/// This test reads `tests/doc_gate.rs` itself, slices
+/// `fn layout_spec_states_the_encode_side_decoded_budget_refusal` to the
+/// next top-level `fn`, and asserts the slice calls `section_11(&spec)`
+/// and contains no direct find of the `## 11. Limits` heading. The slice
+/// follows the `:4174` mirror-fn pattern (find the fn, slice to the next
+/// `\nfn `), with the anchor strengthened to the full column-0 signature
+/// after the `:865` precedent (a bare `fn name(` is satisfiable by a
+/// column-0 comment); the anchor's leading `\n` is skipped with `+ 1`
+/// so the end search finds the NEXT fn, the same shape as the helper's
+/// `first + 1` at :4436. Only the two `.find` forms that exist in the
+/// file's history or the live file are forbidden:
+/// `.find("\n## 11. Limits")` (the pre-1325 gate/helper form,
+/// f5e7cb9^:3924) and `.find("## 11. Limits")` (the bare form, live in
+/// the sibling section-11 gates at :5279/:5316/:5665/:6481). With the old
+/// unanchored find re-inlined at the gate, this test FAILS.
+#[test]
+fn layout_spec_encode_side_gate_source_calls_section_11() {
+    let gate_source =
+        fs::read_to_string(repo_path("tests/doc_gate.rs")).expect("tests/doc_gate.rs exists");
+    let start = gate_source
+        .find("\nfn layout_spec_states_the_encode_side_decoded_budget_refusal() {")
+        .expect("the encode-side decoded-budget gate fn exists in tests/doc_gate.rs");
+    let gate = &gate_source[start + 1..];
+    let end = gate
+        .find("\nfn ")
+        .expect("a following top-level fn bounds the gate fn");
+    let gate = &gate[..end];
+    assert!(
+        gate.contains("section_11(&spec)"),
+        "the encode-side decoded-budget gate must slice section 11 through the section_11 helper, not an inline find (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F2, row 1395)"
+    );
+    assert!(
+        !gate.contains(".find(\"\\n## 11. Limits\")"),
+        "the encode-side decoded-budget gate must not re-inline the old newline-anchored find of the section-11 heading (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F2, row 1395)"
+    );
+    assert!(
+        !gate.contains(".find(\"## 11. Limits\")"),
+        "the encode-side decoded-budget gate must not use a bare unanchored find of the section-11 heading (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F1-R1-F2, row 1395)"
+    );
+}
+
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4 (LOW, row 1336):
 /// meta-test for the section-11 slice END boundary. The end search
 /// (`section.find("\n## 12.")`) is newline-anchored (row 1325) but does

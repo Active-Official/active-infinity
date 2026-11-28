@@ -6112,6 +6112,20 @@ fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
         !flat.contains("Encoding enforces the same depth ceiling the decoder does"),
         "layout spec section 11 must not restate the old unscoped depth-ceiling stem (CAND-R2-INF-ENC-02-R3-DOC5-R1-F3)"
     );
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F1-R1-F1-R1-F1 (LOW, row 1510): the
+    // pre-1497 sentence is the lowercase, unqualified form of the
+    // corrected default-path sentence -- the same words minus the
+    // row-1308 qualifier -- so it coexists with the corrected sentence
+    // without tripping the count-1 positive assertion or the capital-E
+    // negative pins above. Reject the complete pre-1497 sentence here,
+    // so re-adding it beside the corrected wording fails this gate.
+    // The corrected sentence cannot trip this pin: the qualifier breaks
+    // the contiguity (verified live pre-edit: the pre-1497 string is
+    // not a substring of the corrected string).
+    assert!(
+        !flat.contains("On the default path, encoding enforces the same depth ceiling the decoder does: `prepare()` passes `Limits::default().max_depth` (4096), so a module deeper than that is refused at encode with `infinity/depth` instead of producing an image the default decoder refuses (INF-09)."),
+        "layout spec section 11 must not restate the pre-1497 unqualified default-path depth-ceiling sentence (CAND-R2-INF-ENC-02-R3-DOC5-R1-F1-R1-F1-R1-F1, row 1510)"
+    );
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC5-R1-F5-R1-F1 (LOW, row 1501): the CHANGELOG

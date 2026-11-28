@@ -4419,29 +4419,44 @@ fn prepared_decoded_budget_mirror_is_closed() {
 /// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F2-R1-F4, row 1336): a
 /// "## 12." line inside a fenced code block in section 11 does not end the
 /// slice -- only the first "## 12." at a line start outside a fence does.
-fn section_11(spec: &str) -> &str {
+/// Row 1396: generic hardened section slicer. `section(spec, n, title)`
+/// returns the slice of `spec` starting at the exact heading line
+/// `## {n}. {title}` and ending just before the next top-level section
+/// heading `## {n + 1}.` -- preserving the three row-1394/1325/1336
+/// properties of the old `section_11`: exact-line match (the marker
+/// carries both surrounding newlines), an explicit single-occurrence
+/// assert (a duplicate heading panics here, distinguishable from the
+/// missing-heading panic below it), and a fence-aware end search
+/// (a `## {n + 1}.` line inside a fenced code block does not end the
+/// slice). The six sibling gates that did their own first-match
+/// unanchored `.find("## 11. Limits")` / `.find("## 6. Canonical form")`
+/// slices now call this helper (row 1396).
+fn section<'a>(spec: &'a str, n: u32, title: &str) -> &'a str {
     // Row 1394: exact heading line, single occurrence. `match_indices`
     // returns the index of the leading '\n', so `first + 1` lands at the
     // '#', exactly as the old `find("\n## 11. Limits")` + 1 did; the
     // trailing "\n" is what makes the match exact-line. A duplicate heading
-    // panics here on an explicit assert (not the missing-heading `.expect`
+    // panics here on an explicit assert (not the missing-heading panic
     // below it), so the two failure modes stay distinguishable.
-    let marker = "\n## 11. Limits\n";
-    let mut hits = spec.match_indices(marker);
-    let (first, _) = hits.next().expect("layout spec has a section 11");
+    let marker = format!("\n## {n}. {title}\n");
+    let mut hits = spec.match_indices(&marker);
+    let (first, _) = hits
+        .next()
+        .unwrap_or_else(|| panic!("layout spec has a section {n}"));
     assert!(
         hits.next().is_none(),
-        "layout spec must have exactly one section 11 heading (row 1394: a duplicate line-start heading would let a fake section 11 win the slice)"
+        "layout spec must have exactly one section {n} heading (row 1396: a duplicate line-start heading would let a fake section {n} win the slice)"
     );
     let start = first + 1;
     let section = &spec[start..];
-    // The end search skips "## 12." lines inside fenced code blocks
-    // (row 1336): a fenced example earlier in section 11 would otherwise
+    // The end search skips "## {n + 1}." lines inside fenced code blocks
+    // (row 1336): a fenced example earlier in the section would otherwise
     // end the slice early. Track ``` fence opens/closes while scanning
-    // line starts; the first "## 12." at a line start OUTSIDE a fence ends
-    // the slice. The `.expect` keeps the row-1397/1401 no-section-12
+    // line starts; the first "## {n + 1}." at a line start OUTSIDE a fence ends
+    // the slice. The panic below keeps the row-1397/1401 no-next-section
     // behavior (fail-closed); the start search is the row-1325 anchor as
     // hardened by row 1394 (exact heading line, single occurrence).
+    let next_marker = format!("## {}.", n + 1);
     let mut in_fence = false;
     let mut offset: usize = 0;
     let mut end: Option<usize> = None;
@@ -4449,17 +4464,26 @@ fn section_11(spec: &str) -> &str {
         let body = line.strip_suffix('\n').unwrap_or(line);
         if body.trim_start().starts_with("```") {
             in_fence = !in_fence;
-        } else if !in_fence && body.starts_with("## 12.") {
+        } else if !in_fence && body.starts_with(&next_marker) {
             // `end` is the index of the '\n' preceding this line, matching
-            // the old `find("\n## 12.")` result; the slice starts with the
-            // "## 11. Limits" heading, so this line is never first.
+            // the old `find("\n## {n + 1}.")` result; the slice starts with the
+            // "## {n}. {title}" heading, so this line is never first.
             end = Some(offset.saturating_sub(1));
             break;
         }
         offset += line.len();
     }
-    let end = end.expect("a section 12 bounds section 11");
+    let end = end.unwrap_or_else(|| panic!("a section {} bounds section {n}", n + 1));
     &section[..end]
+}
+
+/// Row 1396: thin delegate kept so the row-1395 meta-test
+/// (`layout_spec_encode_side_gate_source_calls_section_11`) and the
+/// existing `section_11(&spec)` call sites keep working unchanged: the
+/// encode-side gate must still slice section 11 through a
+/// `section_11(&spec)` call, not through the generic helper directly.
+fn section_11(spec: &str) -> &str {
+    section(spec, 11, "Limits")
 }
 
 /// The whole normative encode-side refusal sentence in layout.md section 11,
@@ -5322,14 +5346,7 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
 #[test]
 fn layout_spec_states_the_promotion_ordering_node_ceiling_refusal() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 11. Limits")
-        .expect("layout spec has a section 11");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 12.")
-        .expect("a section 12 bounds section 11");
-    let section = &section[..end];
+    let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         flat.contains("Canonicalization may add up to one node per interpolated locator part (promotion, §6 step 2); a module at the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit` (kind \"nodes\"), by `check_prepared_limits` on the prepared counts (R2-INF-ENC-02) -- when the module is otherwise valid and no earlier veto fires, and no other ceiling is exceeded, since the post-promotion depth sweep runs first and may report `infinity/depth` instead."),
@@ -5405,14 +5422,7 @@ fn layout_spec_states_the_caller_limits_entry_points_in_section_11() {
 #[test]
 fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 6. Canonical form")
-        .expect("layout spec has a section 6");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 7.")
-        .expect("a section 7 bounds section 6");
-    let section = &section[..end];
+    let section = section(&spec, 6, "Canonical form");
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     let step5_start = section
         .find("5. **Refuse a stored fragment.**")
@@ -5487,14 +5497,7 @@ fn layout_spec_states_the_caller_node_ceiling_parentheticals() {
 #[test]
 fn layout_spec_states_the_proof_reencode_uses_caller_limits() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 6. Canonical form")
-        .expect("layout spec has a section 6");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 7.")
-        .expect("a section 7 bounds section 6");
-    let section = &section[..end];
+    let section = section(&spec, 6, "Canonical form");
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(
@@ -5663,14 +5666,7 @@ fn layout_spec_rejects_the_unconditional_raised_ceilings_absolute() {
 #[test]
 fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 6. Canonical form")
-        .expect("layout spec has a section 6");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 7.")
-        .expect("a section 7 bounds section 6");
-    let section = &section[..end];
+    let section = section(&spec, 6, "Canonical form");
     // Strip `*` when flattening so the pin survives emphasis reformats
     // of the pinned word (one star, two stars, or none); a doc gate must
     // not false-positive on markup (CAND-R2-INF-ENC-02-R3-DOC4-R1-F3).
@@ -5708,14 +5704,7 @@ fn layout_spec_states_the_max_annotations_ceiling_is_the_canonical_table() {
 #[test]
 fn layout_spec_states_the_node_ceiling_check_prepared_limits_clause() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 11. Limits")
-        .expect("layout spec has a section 11");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 12.")
-        .expect("a section 12 bounds section 11");
-    let section = &section[..end];
+    let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(
@@ -6524,14 +6513,7 @@ fn canonical_rs_states_the_exact_numbers_and_strict_refusal_sentences() {
 #[test]
 fn layout_spec_scopes_the_depth_ceiling_sentence_to_the_default_path() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
-    let start = spec
-        .find("## 11. Limits")
-        .expect("layout spec has a section 11");
-    let section = &spec[start..];
-    let end = section
-        .find("\n## 12.")
-        .expect("a section 12 bounds section 11");
-    let section = &section[..end];
+    let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches(

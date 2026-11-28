@@ -2162,6 +2162,42 @@ mod tests {
             reencoded, image,
             "decode then re-encode must reproduce the tight image byte-for-byte"
         );
+        // Row 1387 (CAND-R2-INF-ENC-02-R3-DEF1-R1-F4): the at-ceiling
+        // equality case. Both sides use strict greater-than
+        // (`check_prepared_limits`, `count > limit`, canonical.rs:1384;
+        // `validate_counts`, `count > limit`, validate.rs:3213), so
+        // exactly 2 annotations under a max_annotations of 2 must emit
+        // -- neither the 3-annotation refusal above nor the
+        // 1-annotation emit above pins that boundary.
+        let prepared = prepare_with_limits(&annotated_module(2), tight)
+            .expect("a real two-annotation module must prepare under the tighter limits");
+        let mut image = Vec::new();
+        encode_prepared_into(&prepared, EncodeOpts::default(), tight, &mut image)
+            .expect("two annotations under a max_annotations of 2 must emit");
+        assert!(!image.is_empty(), "a successful encode must write an image");
+        crate::validate::Validated::new(
+            &image,
+            crate::layout::DecodeOpts {
+                limits: tight,
+                ..Default::default()
+            },
+        )
+        .expect("the at-ceiling image must validate under the tight profile");
+        let decoded = crate::decode::decode_with(
+            &image,
+            crate::layout::DecodeOpts {
+                limits: tight,
+                ..Default::default()
+            },
+        )
+        .expect("the at-ceiling image must decode under the tight profile");
+        let mut reencoded = Vec::new();
+        crate::encode::encode_into_with_limits(&decoded, &mut reencoded, tight)
+            .expect("the decoded at-ceiling module must re-encode");
+        assert_eq!(
+            reencoded, image,
+            "decode then re-encode must reproduce the at-ceiling image byte-for-byte"
+        );
     }
 
     #[test]

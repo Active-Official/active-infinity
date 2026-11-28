@@ -6378,11 +6378,11 @@ fn inf15_header_scopes_the_4096_refusal_to_the_default_path() {
 /// pinned here, exactly once each over the header `//!` block (file top to
 /// the first non-`//!` line) and once over the whole file, so a reword that
 /// drops the scoping fails the gate. The negative pins below are
-/// header-block-only, deliberately: the test-body comments at
-/// tests/inf15_stack_tests.rs:110 ("the last depth the ceiling allows
-/// (INF-09)") and :122 ("the first depth past the ceiling") keep the old
-/// unscoped phrasing and are out of scope for this row (header prose only);
-/// a whole-file negative pin would trip on them. No production-code
+/// header-block-only, deliberately: they pin the header prose, not the
+/// test-body comments. The test-body comments at
+/// tests/inf15_stack_tests.rs:110, :122 and :149 are scoped to the default
+/// path too (row 1520), in shorter phrasing that does not reproduce the
+/// header sentences, so the whole-file count==1 pins still hold. No
 /// behaviour change: header prose + this pin only; the behaviour is already
 /// pinned by the row-1368 regression test (raised encode) and
 /// `annotated_chain_past_the_ceiling_is_refused_cleanly`

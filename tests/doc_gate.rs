@@ -3999,20 +3999,145 @@ fn sweep_docs_state_subject_to_expression_orientation() {
     );
 }
 
+/// Strip `//` line comments, `/* ... */` block comments (which nest, as in
+/// Rust), and the contents of string, byte-string, char, and raw-string
+/// literals from Rust source, replacing each removed span with a single
+/// space so tokens on either side cannot fuse. Newlines outside removed
+/// spans are kept, so line-oriented slicing still works. A `'` opens a char
+/// literal only in the `'x'` / `'\\'` forms; otherwise it is a lifetime
+/// tick and is kept.
+fn strip_comments_and_literals(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            out.push(' ');
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push(' ');
+            i += 2;
+            let mut depth = 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if chars[i] == '"' {
+            out.push(' ');
+            i = skip_quoted(&chars, i);
+        } else if (chars[i] == 'b' || chars[i] == 'c') && chars.get(i + 1) == Some(&'"') {
+            out.push(' ');
+            i = skip_quoted(&chars, i + 1);
+        } else if let Some((hashes, quote)) = raw_string_open(&chars, i) {
+            out.push(' ');
+            i = skip_raw_string(&chars, quote, hashes);
+        } else if chars[i] == '\'' && is_char_literal(&chars, i) {
+            out.push(' ');
+            i = skip_quoted(&chars, i);
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// If `chars[i..]` starts a raw string (`r"..."`, `r#"..."#`, `br"..."`,
+/// `cr"..."`), return the number of `#`s and the index of the opening `"`.
+/// The opening `r` (or `b`/`c` prefix) must start a token, not continue an
+/// identifier, so the `r` of `for` is never mistaken for a raw string.
+fn raw_string_open(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return None;
+    }
+    let mut j = i;
+    if chars.get(j) == Some(&'b') || chars.get(j) == Some(&'c') {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0;
+    while chars.get(j) == Some(&'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if chars.get(j) == Some(&'"') {
+        Some((hashes, j))
+    } else {
+        None
+    }
+}
+
+/// Skip a `"..."` / `'x'` literal starting at `chars[start]` (the opening
+/// quote) and return the index just past its closing quote (or the end of
+/// input if unterminated). Backslash escapes inside are honoured.
+fn skip_quoted(chars: &[char], start: usize) -> usize {
+    let quote = chars[start];
+    let mut i = start + 1;
+    while i < chars.len() && chars[i] != quote {
+        if chars[i] == '\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    (i + 1).min(chars.len())
+}
+
+/// Skip a raw string whose opening `"` is at `chars[quote]`, with `hashes`
+/// `#`s, and return the index just past its closing `"###` (or the end of
+/// input if unterminated).
+fn skip_raw_string(chars: &[char], quote: usize, hashes: usize) -> usize {
+    let mut i = quote + 1;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            let mut ok = true;
+            for k in 0..hashes {
+                if chars.get(i + 1 + k) != Some(&'#') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return (i + 1 + hashes).min(chars.len());
+            }
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// True if `chars[i]` is the opening `'` of a char literal (`'x'`,
+/// `'\\'`, `'\\u{...}'`): the `'` after next, or after an escape, closes
+/// it. Any other `'` is a lifetime tick.
+fn is_char_literal(chars: &[char], i: usize) -> bool {
+    match chars.get(i + 1) {
+        Some('\\') => true,
+        Some(_) => chars.get(i + 2) == Some(&'\''),
+        None => false,
+    }
+}
+
 /// Arm-bound pin for `check_prepared_decoded_budget`: true only if the exact
 /// `charge` statement occurs exactly once inside the `arm` slice of `body`.
-/// `//` comments are stripped first and the slice runs from the arm header
+/// Comments and string literals are stripped first (see
+/// `strip_comments_and_literals`), and the slice runs from the arm header
 /// to the next `Inode::` match arm, so a charge moved to another arm, or
-/// left as a comment only, returns false.
+/// left as a comment only (`//` or `/* ... */`) or inside a string literal,
+/// returns false.
 fn arm_has_exact_charge_once(body: &str, arm: &str, charge: &str) -> bool {
-    let stripped = body
-        .lines()
-        .map(|line| match line.find("//") {
-            Some(idx) => &line[..idx],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let stripped = strip_comments_and_literals(body);
     let Some(start) = stripped.find(arm) else {
         return false;
     };
@@ -4031,10 +4156,11 @@ fn arm_has_exact_charge_once(body: &str, arm: &str, charge: &str) -> bool {
 /// state the unconditional round-trip claim with no three-class exception
 /// left in any of the four places row 1296 added it. The pin is arm-bound,
 /// not a prose substring: each charge statement must occur exactly once
-/// inside its own arm (comments stripped first), so removing any one arm,
-/// moving a charge to another arm, or leaving only a
-/// `// size_of::<...>()` comment fails this gate; the in-tree negative
-/// control and the row-1318 record prove it. The constraint-enum-item
+/// inside its own arm (comments and string literals stripped first), so
+/// removing any one arm, moving a charge to another arm, or leaving only
+/// a comment (`//` or `/* ... */`) or a string literal holding the
+/// statement fails this gate; the in-tree negative controls and the
+/// row-1318 / row-1388 records prove it. The constraint-enum-item
 /// `String` slot is charged on BOTH sides
 /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1, row 1234) and IS pinned here as the
 /// fourth arm.
@@ -4090,8 +4216,9 @@ fn prepared_decoded_budget_mirror_is_closed() {
     );
     // In-tree negative control over MUTATED source strings: the helper must
     // FAIL (return false) when a charge is moved to another arm, or left as
-    // a comment only. (The live negative controls in the row-1318 record
-    // prove the same against the real file.)
+    // a comment only (`//`, `/* ... */`, nested) or inside a string
+    // literal. (The live negative controls in the row-1318 and row-1388
+    // records prove the same against the real file.)
     let node_id_charge = "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;";
     // (i) NodeId charge moved from the Array arm into the Table arm: remove
     // it from the Array arm and put the bare form in place of the Table
@@ -4115,6 +4242,41 @@ fn prepared_decoded_budget_mirror_is_closed() {
     assert!(
         !arm_has_exact_charge_once(&commented, "Inode::Array {", node_id_charge),
         "a comment-only NodeId charge must fail the pin"
+    );
+    // (iii) Array-arm charge replaced by a `/* ... */` block comment only
+    // (row 1388: the pre-fix helper stripped `//` only, so the
+    // block-comment form passed the pin and the gate stayed green).
+    let block_commented = body.replacen(
+        node_id_charge,
+        "/* charge(&mut total, std::mem::size_of::<NodeId>() as u64)?; */",
+        1,
+    );
+    assert!(
+        !arm_has_exact_charge_once(&block_commented, "Inode::Array {", node_id_charge),
+        "a block-comment-only NodeId charge must fail the pin"
+    );
+    // (iv) Array-arm charge inside a raw-string literal only (row 1388:
+    // the pre-fix helper kept string contents, so the statement text
+    // inside `r#"..."#` passed the pin).
+    let raw_stringed = body.replacen(
+        node_id_charge,
+        "let _ = r#\"charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;\"#;",
+        1,
+    );
+    assert!(
+        !arm_has_exact_charge_once(&raw_stringed, "Inode::Array {", node_id_charge),
+        "a raw-string NodeId charge must fail the pin"
+    );
+    // (v) Array-arm charge inside a nested block comment: the charge sits
+    // after an inner `*/`, so only a nesting-aware strip removes it.
+    let nested_commented = body.replacen(
+        node_id_charge,
+        "/* outer /* inner */ charge(&mut total, std::mem::size_of::<NodeId>() as u64)?; */",
+        1,
+    );
+    assert!(
+        !arm_has_exact_charge_once(&nested_commented, "Inode::Array {", node_id_charge),
+        "a nested-block-comment NodeId charge must fail the pin"
     );
     // The fn doc states the unconditional mirror claim, and no three-class
     // exception survives in this file.

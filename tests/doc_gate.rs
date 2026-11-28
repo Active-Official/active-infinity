@@ -4178,14 +4178,18 @@ fn prepared_decoded_budget_mirror_is_closed() {
         .find("\nfn ")
         .expect("a following top-level fn bounds the mirror fn");
     let body = &body[..end];
+    // Row 1390: one constant for the bare `NodeId` charge. The table pin
+    // below, the bare-form assert and the negative controls previously
+    // held three separate literals of this exact string; a drift between
+    // them made the controls pass vacuously (the helper returns false
+    // for an absent string, and a negated assert on false passes). A
+    // single source of truth removes the drift class.
+    const NODE_ID_CHARGE: &str = "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;";
     // One exact `size_of` charge statement per arm, occurring exactly once
     // inside its OWN arm (the Table/binding arms use the tuple form
     // `size_of::<(String, NodeId)>()`, never the bare forms below).
     for (arm, charge) in [
-        (
-            "Inode::Array {",
-            "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;",
-        ),
+        ("Inode::Array {", NODE_ID_CHARGE),
         (
             "Inode::Interpolate {",
             "charge(&mut total, std::mem::size_of::<InterpPart>() as u64)?;",
@@ -4207,11 +4211,7 @@ fn prepared_decoded_budget_mirror_is_closed() {
     // The tuple form must NOT satisfy the bare form: the Table arm holds the
     // tuple charge, not a bare `NodeId` charge.
     assert!(
-        !arm_has_exact_charge_once(
-            body,
-            "Inode::Table {",
-            "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;"
-        ),
+        !arm_has_exact_charge_once(body, "Inode::Table {", NODE_ID_CHARGE),
         "the Table arm must not satisfy the bare size_of::<NodeId>() charge"
     );
     // The positive pin for the Table arm (row 1389): the tuple charge must
@@ -4232,63 +4232,118 @@ fn prepared_decoded_budget_mirror_is_closed() {
     // a comment only (`//`, `/* ... */`, nested) or inside a string
     // literal. (The live negative controls in the row-1318 and row-1388
     // records prove the same against the real file.)
-    let node_id_charge = "charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;";
+    // Row 1390 pre-condition (case (b)): the helper must still return TRUE
+    // on the UNMUTATED body for the exact charge the controls mutate. If
+    // the charge literal drifted from the body, every `replacen` below
+    // would no-op and every negated assertion would pass vacuously (the
+    // helper returns false for an absent string). This assert fails loudly
+    // instead.
+    assert!(
+        arm_has_exact_charge_once(body, "Inode::Array {", NODE_ID_CHARGE),
+        "row 1390: the NodeId charge must be present exactly once in the Array arm before the negative controls mutate it"
+    );
     // (i) NodeId charge moved from the Array arm into the Table arm: remove
     // it from the Array arm and put the bare form in place of the Table
     // arm's tuple charge (the first tuple-form occurrence is the Table arm's;
     // the second is the bindings charge at canonical.rs:1703).
-    let moved = body.replacen(node_id_charge, "", 1).replacen(
+    let moved = body.replacen(NODE_ID_CHARGE, "", 1).replacen(
         "charge(&mut total, std::mem::size_of::<(String, NodeId)>() as u64)?;",
-        node_id_charge,
+        NODE_ID_CHARGE,
         1,
     );
+    // Row 1390 pre-condition (case (a)): the second `replacen` above must
+    // really have placed the charge in the Table arm. If the tuple charge
+    // were rewritten (e.g. `core::mem`), the second `replacen` would no-op
+    // and `moved` would degrade to a pure deletion, which the Array-arm
+    // assertion below would still catch -- but only as a deletion, not as
+    // the intended move. This assert fails loudly instead.
     assert!(
-        !arm_has_exact_charge_once(&moved, "Inode::Array {", node_id_charge),
+        arm_has_exact_charge_once(&moved, "Inode::Table {", NODE_ID_CHARGE),
+        "row 1390: the moved NodeId charge must be present exactly once in the Table arm"
+    );
+    assert!(
+        !arm_has_exact_charge_once(&moved, "Inode::Array {", NODE_ID_CHARGE),
         "a NodeId charge moved out of the Array arm must fail the pin"
     );
     // (ii) Array-arm charge replaced by a `//` comment only.
     let commented = body.replacen(
-        node_id_charge,
+        NODE_ID_CHARGE,
         "// charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;",
         1,
     );
+    // Row 1390 guard: the mutated string must actually contain the intended
+    // `//`-comment form of the charge. The payload above is a separate
+    // literal; if it drifted from the const, the assertion below would
+    // still pass (the charge is gone either way) without ever testing that
+    // a `//`-comment charge is stripped.
     assert!(
-        !arm_has_exact_charge_once(&commented, "Inode::Array {", node_id_charge),
+        commented.contains(&format!("// {NODE_ID_CHARGE}")),
+        "row 1390: the // comment form of the NodeId charge must actually be present in the mutated string"
+    );
+    assert!(
+        !arm_has_exact_charge_once(&commented, "Inode::Array {", NODE_ID_CHARGE),
         "a comment-only NodeId charge must fail the pin"
     );
     // (iii) Array-arm charge replaced by a `/* ... */` block comment only
     // (row 1388: the pre-fix helper stripped `//` only, so the
     // block-comment form passed the pin and the gate stayed green).
     let block_commented = body.replacen(
-        node_id_charge,
+        NODE_ID_CHARGE,
         "/* charge(&mut total, std::mem::size_of::<NodeId>() as u64)?; */",
         1,
     );
+    // Row 1390 guard: the mutated string must actually contain the intended
+    // `/* ... */` block-comment form of the charge. The payload above is a separate
+    // literal; if it drifted from the const, the assertion below would
+    // still pass (the charge is gone either way) without ever testing that
+    // a `/* ... */` block-comment charge is stripped.
     assert!(
-        !arm_has_exact_charge_once(&block_commented, "Inode::Array {", node_id_charge),
+        block_commented.contains(&format!("/* {NODE_ID_CHARGE} */")),
+        "row 1390: the block-comment form of the NodeId charge must actually be present in the mutated string"
+    );
+    assert!(
+        !arm_has_exact_charge_once(&block_commented, "Inode::Array {", NODE_ID_CHARGE),
         "a block-comment-only NodeId charge must fail the pin"
     );
     // (iv) Array-arm charge inside a raw-string literal only (row 1388:
     // the pre-fix helper kept string contents, so the statement text
     // inside `r#"..."#` passed the pin).
     let raw_stringed = body.replacen(
-        node_id_charge,
+        NODE_ID_CHARGE,
         "let _ = r#\"charge(&mut total, std::mem::size_of::<NodeId>() as u64)?;\"#;",
         1,
     );
+    // Row 1390 guard: the mutated string must actually contain the intended
+    // raw-string form of the charge. The payload above is a separate
+    // literal; if it drifted from the const, the assertion below would
+    // still pass (the charge is gone either way) without ever testing that
+    // a raw-string charge is stripped.
     assert!(
-        !arm_has_exact_charge_once(&raw_stringed, "Inode::Array {", node_id_charge),
+        raw_stringed.contains(&format!("r#\"{NODE_ID_CHARGE}\"#")),
+        "row 1390: the raw-string form of the NodeId charge must actually be present in the mutated string"
+    );
+    assert!(
+        !arm_has_exact_charge_once(&raw_stringed, "Inode::Array {", NODE_ID_CHARGE),
         "a raw-string NodeId charge must fail the pin"
     );
     // (v) Array-arm charge inside a nested block comment: the charge sits
     // after an inner `*/`, so only a nesting-aware strip removes it.
     let nested_commented = body.replacen(
-        node_id_charge,
+        NODE_ID_CHARGE,
         "/* outer /* inner */ charge(&mut total, std::mem::size_of::<NodeId>() as u64)?; */",
         1,
     );
+    // Row 1390 guard: the mutated string must actually contain the intended
+    // nested-block-comment form of the charge. The payload above is a separate
+    // literal; if it drifted from the const, the assertion below would
+    // still pass (the charge is gone either way) without ever testing that
+    // a nested-block-comment charge is stripped.
     assert!(
-        !arm_has_exact_charge_once(&nested_commented, "Inode::Array {", node_id_charge),
+        nested_commented.contains(&format!("/* outer /* inner */ {NODE_ID_CHARGE} */")),
+        "row 1390: the nested-block-comment form of the NodeId charge must actually be present in the mutated string"
+    );
+    assert!(
+        !arm_has_exact_charge_once(&nested_commented, "Inode::Array {", NODE_ID_CHARGE),
         "a nested-block-comment NodeId charge must fail the pin"
     );
     // The fn doc states the unconditional mirror claim, and no three-class

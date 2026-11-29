@@ -177,6 +177,41 @@ mod bridge {
 
     /// Convert a parsed `active-core` module into an Infinity module.
     pub fn from_active_core(module: &CoreModule) -> Result<InfinityModule> {
+        // Fail-closed on the constructs Infinity cannot carry (R2-INF-IOP-05):
+        // patch directives, profiles, the schema pointer and the schemas
+        // map change the evaluated value (patches apply after profile merge;
+        // the schema pointer drives validation), and `to_active_core`
+        // cannot rebuild them because `InfinityModule` has nowhere to put
+        // them. Silently dropping them used to bridge a module whose
+        // `server.port` evaluated to 9090 natively and 1 through the bridge
+        // while every call returned `Ok`. Refuse with the same `Encode`
+        // the bridge already returns for blobs, secrets and
+        // `ContentAddressed` nodes, which likewise have no counterpart on
+        // the other side; the message names the dropped construct so the
+        // refusal is diagnosable at the exact boundary where the
+        // information is lost. Checked first, in the audit's order, before
+        // any lowering: a module carrying more than one refused construct
+        // reports the first.
+        if !module.patches.is_empty() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry patch directives; keep the module in active-core",
+            ));
+        }
+        if !module.profiles.is_empty() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry profiles; keep the module in active-core",
+            ));
+        }
+        if module.schema.is_some() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry the schema pointer; keep the module in active-core",
+            ));
+        }
+        if !module.schemas.is_empty() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry schemas; keep the module in active-core",
+            ));
+        }
         let mut out = InfinityModule::new();
         let mut map: HashMap<u32, NodeId> = HashMap::new();
         // A caller-built `CoreModule` is arbitrary input: a cycle or a very deep
@@ -2587,8 +2622,11 @@ mod projection {
     /// The reverse direction is lossy too: `from_active_core` reads only
     /// the arena, bindings, root and annotations, so a `CoreModule`'s
     /// diagnostics, source name and style, spans, files, healing, trivia,
-    /// includes, profiles, patches, schema, schemas and `depends_on`
-    /// never reach Infinity.
+    /// includes and `depends_on` never reach Infinity. Patches, profiles,
+    /// the schema pointer and the schemas map are not lost silently: a
+    /// module carrying any of them is refused outright (R2-INF-IOP-05),
+    /// because dropping them would change the evaluated value while
+    /// every call returned `Ok`.
     ///
     /// ## Refusals, not losses
     ///
@@ -2596,7 +2634,11 @@ mod projection {
     /// is refused by `to_active_core` (`active-core` models a secret as a
     /// plain string); a module carrying a `Blob` or `ContentAddressed`
     /// node is refused by `to_active_core` (no `active-core` 1.4.0
-    /// counterpart; `TypeSpec::Blob` likewise); a module whose opaque
+    /// counterpart; `TypeSpec::Blob` likewise); a `CoreModule` carrying
+    /// patch directives, profiles, the schema pointer or a non-empty
+    /// schemas map is refused by `from_active_core` (R2-INF-IOP-05:
+    /// Infinity has nowhere to carry them, and dropping them would change
+    /// the evaluated value); a module whose opaque
     /// extension payload contains a secret literal is refused by
     /// `to_protobuf`; a projection deeper than 4096 edges, past the
     /// 100 000-visit node budget, or with two names redacting to one key

@@ -656,6 +656,13 @@ fn limits_from_ffi(limits: &ActiveInfinityLimits) -> Limits {
         // the struct, the C header and every polyglot driver is INF-FFI-02
         // follow-up work (the same split INF-01 used for max_decoded_bytes).
         max_working_bytes: Limits::default().max_working_bytes,
+        // R2-INF-LAY-01 round 2 (LAY-01-F1): the FFI struct likewise has no
+        // `max_extension_bytes` / `max_extension_payload_bytes` fields yet
+        // (ABI unchanged by design), so FFI callers get the default 64 MiB
+        // extension ceilings. Wiring them through is the same INF-FFI-02
+        // follow-up split as `max_working_bytes` above.
+        max_extension_bytes: Limits::default().max_extension_bytes,
+        max_extension_payload_bytes: Limits::default().max_extension_payload_bytes,
     }
 }
 
@@ -1080,3 +1087,35 @@ mod wasm_random {
 #[cfg(all(windows, fuzzing))]
 #[no_mangle]
 pub extern "C" fn active_infinity_ffi_main_shim() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2-INF-LAY-01 round 2 (LAY-01-F1, High): `limits_from_ffi` omitted
+    /// `max_extension_bytes` / `max_extension_payload_bytes`, so the FFI
+    /// crate did not compile (E0063). The FFI struct carries no such fields
+    /// (ABI unchanged by design), so the converter must carry both at their
+    /// `Limits::default()` values (64 MiB each).
+    #[test]
+    fn limits_from_ffi_carries_the_new_extension_caps_at_default() {
+        // SAFETY: the export writes every field of the struct.
+        let mut ffi = std::mem::MaybeUninit::<ActiveInfinityLimits>::uninit();
+        let status = unsafe { active_infinity_limits_default(ffi.as_mut_ptr()) };
+        assert_eq!(status, 0);
+        let mut ffi = unsafe { ffi.assume_init() };
+        // A pass-through field with a distinctive value proves the
+        // converter copies the FFI struct, not the defaults.
+        ffi.max_nodes = 12345;
+        let limits = limits_from_ffi(&ffi);
+        assert_eq!(limits.max_nodes, 12345);
+        assert_eq!(
+            limits.max_extension_bytes,
+            Limits::default().max_extension_bytes
+        );
+        assert_eq!(
+            limits.max_extension_payload_bytes,
+            Limits::default().max_extension_payload_bytes
+        );
+    }
+}

@@ -1076,7 +1076,11 @@ this is an encoder-side error rather than a wire error.
 
 `Limits` bounds nodes, edges, children, fields, parts, strings, string bytes,
 blobs, blob bytes, annotations, units, types, aux, numbers, secrets, secret
-bytes, extensions, provenance entries, total bytes and depth. `Limits`
+bytes, extensions, extension bytes, extension payload bytes, provenance
+entries, total bytes and depth. The extension ceilings are twofold
+(R2-INF-LAY-01): `max_extension_payload_bytes` caps a single payload and
+`max_extension_bytes` caps the sum of all payloads (defaults 64 MiB each;
+the strict profile caps both at 1 MiB). `Limits`
 additionally bounds decoded output: `max_decoded_bytes` (default 256 MiB)
 caps the bytes `decode_validated` may materialise as owned data, charged per
 use before any cloning — a string referenced by N nodes is charged N times,

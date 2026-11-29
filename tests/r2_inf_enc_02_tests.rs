@@ -2207,9 +2207,12 @@ fn r2_inf_enc02_r2_f2_provenance_charged_per_entry() {
 #[test]
 fn r2_inf_enc02_r2_f2_extension_charged_per_extension() {
     // Two extensions (distinct tags) sharing one 600 KiB payload charge
-    // 2 x (32 B tuple + 600 KiB) = 1,228,864 decoded bytes; there is no
-    // per-payload extension ceiling, and the image (~1.2 MiB) is under
-    // the strict 8 MiB `total bytes` ceiling.
+    // 2 x (32 B tuple + 600 KiB) = 1,228,864 decoded bytes. The extension
+    // ceilings are raised for this fixture (R2-INF-LAY-01 added them): each
+    // 600 KiB payload fits the 1 MiB per-entry cap and their 1,200 KiB sum
+    // fits the 2 MiB aggregate cap, so the decoded-budget charge is what
+    // fires; the image (~1.2 MiB) is under the strict 8 MiB `total bytes`
+    // ceiling.
     let payload = vec![0xEAu8; 600 << 10];
     let mut m = InfinityModule::new();
     let root = m.push(Inode::Null);
@@ -2217,7 +2220,14 @@ fn r2_inf_enc02_r2_f2_extension_charged_per_extension() {
     m.add_extension(1, payload.clone());
     m.add_extension(2, payload);
     expect_limit(
-        encode_with_limits(&m, Limits::strict()),
+        encode_with_limits(
+            &m,
+            Limits {
+                max_extension_bytes: 2 << 20,
+                max_extension_payload_bytes: 1 << 20,
+                ..Limits::strict()
+            },
+        ),
         "decoded bytes",
         1 << 20,
     );
@@ -3053,4 +3063,142 @@ fn r2_inf_enc02_annotated_array_chain_render_stack_boundary() {
     )
     .expect_err("R2-INF-ENC-02: the 32,770-node annotated Array chain must refuse");
     assert_eq!(error.code(), "infinity/limit", "{error:?}");
+}
+
+/// R2-INF-LAY-01 (High): extensions have no byte ceiling -- a 2 MiB
+/// extension payload sails through `Limits::strict()` at the validation
+/// layer while the same 2 MiB as a blob is refused. The fix adds
+/// `max_extension_bytes` (aggregate) and `max_extension_payload_bytes`
+/// (per-entry) to `Limits`, enforced in `check_extensions` and mirrored in
+/// `check_prepared_limits`, both refused with kind `"extension bytes"`.
+/// This test pins the finding's own vector: one 2 MiB extension under strict.
+#[test]
+fn r2_inf_lay01_single_extension_over_strict_payload_cap() {
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Str("hello".to_string()));
+    m.set_root(Some(root));
+    m.add_extension(7, vec![0xABu8; 2 << 20]);
+    // The shape encodes under the defaults (64 MiB extension ceilings).
+    let bytes = encode(&m).expect("2 MiB extension must encode under the defaults");
+    assert_eq!(validate(&bytes).expect("image must validate").extensions, 1);
+    // Encode under strict refuses with the new kind (before the decoded
+    // budget check, so the kind is "extension bytes", not "decoded bytes").
+    expect_limit(
+        encode_with_limits(&m, Limits::strict()),
+        "extension bytes",
+        1 << 20,
+    );
+    // Validate under strict refuses at the structural layer, with and
+    // without the canonical proof (the proof's decoded-budget refusal used
+    // to be the only thing standing between this image and a decoder).
+    let strict_nocanon = DecodeOpts {
+        limits: Limits::strict(),
+        verify_hash: true,
+        verify_canonical: false,
+    };
+    expect_limit(
+        validate_with(&bytes, strict_nocanon),
+        "extension bytes",
+        1 << 20,
+    );
+    let strict_canon = DecodeOpts {
+        limits: Limits::strict(),
+        verify_hash: true,
+        verify_canonical: true,
+    };
+    expect_limit(
+        validate_with(&bytes, strict_canon),
+        "extension bytes",
+        1 << 20,
+    );
+}
+
+/// R2-INF-LAY-01: the aggregate ceiling -- two 600-byte payloads each fit
+/// a 1024-byte per-entry cap, but their 1200-byte sum exceeds the 1024-byte
+/// aggregate cap, so the image is refused. Without the aggregate check the
+/// split-dodge would sail through.
+#[test]
+fn r2_inf_lay01_split_dodge_aggregate_cap() {
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    m.add_extension(1, vec![0xABu8; 600]);
+    m.add_extension(2, vec![0xCDu8; 600]);
+    let bytes = encode(&m).expect("shape must encode under the defaults");
+    assert_eq!(validate(&bytes).expect("image must validate").extensions, 2);
+    let limits = Limits {
+        max_extension_payload_bytes: 1024,
+        max_extension_bytes: 1024,
+        ..Limits::default()
+    };
+    expect_limit(encode_with_limits(&m, limits), "extension bytes", 1024);
+    expect_limit(
+        validate_with(
+            &bytes,
+            DecodeOpts {
+                limits,
+                verify_hash: true,
+                verify_canonical: false,
+            },
+        ),
+        "extension bytes",
+        1024,
+    );
+}
+
+/// R2-INF-LAY-01: a payload exactly at the per-entry cap (and exactly at
+/// the aggregate cap, with a single payload) passes on both sides.
+#[test]
+fn r2_inf_lay01_payload_at_cap_passes() {
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Null);
+    m.set_root(Some(root));
+    m.add_extension(1, vec![0xABu8; 1024]);
+    let limits = Limits {
+        max_extension_payload_bytes: 1024,
+        max_extension_bytes: 1024,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&m, limits).expect("1024-byte payload fits caps of 1024");
+    let meta = validate_with(
+        &bytes,
+        DecodeOpts {
+            limits,
+            verify_hash: true,
+            verify_canonical: true,
+        },
+    )
+    .expect("1024-byte payload validates at caps of 1024");
+    assert_eq!(meta.extensions, 1);
+}
+
+/// R2-INF-LAY-01 control: the same 2 MiB as a blob payload is still refused
+/// with kind "blob bytes" -- the fix must not change the blob ceiling or
+/// its kind string.
+#[test]
+fn r2_inf_lay01_blob_control_still_blob_bytes() {
+    let blob_payload = vec![0xCDu8; 2 << 20];
+    let blob_hash = *blake3::hash(&blob_payload).as_bytes();
+    let mut m = InfinityModule::new();
+    let root = m.push(Inode::Blob {
+        hash: blob_hash,
+        size: blob_payload.len() as u64,
+        tainted: false,
+        media_type: "application/octet-stream".to_string(),
+        payload: Some(blob_payload),
+    });
+    m.set_root(Some(root));
+    let bytes = encode(&m).expect("encode blob module");
+    expect_limit(
+        validate_with(
+            &bytes,
+            DecodeOpts {
+                limits: Limits::strict(),
+                verify_hash: true,
+                verify_canonical: false,
+            },
+        ),
+        "blob bytes",
+        1 << 20,
+    );
 }

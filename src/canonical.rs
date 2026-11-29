@@ -1487,6 +1487,28 @@ pub(crate) fn check_prepared_limits(prepared: &Prepared, limits: Limits) -> Resu
         limits.max_extensions as u64,
         "extensions",
     )?;
+    // R2-INF-LAY-01: the encode side refuses what the same-profile decoder
+    // refuses (ENC-02 symmetry). Extension payloads get the same two
+    // ceilings as the decoder's `check_extensions` (validate.rs): one
+    // payload past `max_extension_payload_bytes`, or the sum past
+    // `max_extension_bytes`, is refused with kind "extension bytes" -- the
+    // same kind on both sides, in the same count-then-bytes order as blobs
+    // above. This runs before the decoded-budget check below, so an
+    // oversized extension reports "extension bytes", not "decoded bytes".
+    let mut extension_bytes: u64 = 0;
+    for (_, payload) in &prepared.extensions {
+        refuse_if_over(
+            payload.len() as u64,
+            limits.max_extension_payload_bytes as u64,
+            "extension bytes",
+        )?;
+        extension_bytes = extension_bytes.saturating_add(payload.len() as u64);
+    }
+    refuse_if_over(
+        extension_bytes,
+        limits.max_extension_bytes as u64,
+        "extension bytes",
+    )?;
     // The bindings section count includes the root entry the wire always
     // writes first, so the span count is one past the binding count.
     refuse_if_over(

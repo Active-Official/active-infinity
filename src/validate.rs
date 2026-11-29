@@ -149,7 +149,7 @@ impl<'a> Validated<'a> {
         validated.check_edges()?;
         validated.check_annotations()?;
         validated.check_provenance(limits)?;
-        validated.check_extensions()?;
+        validated.check_extensions(limits)?;
         validated.check_reachability()?;
         validated.check_acyclic()?;
         validated.check_annotation_depth()?;
@@ -2649,7 +2649,15 @@ impl<'a> Validated<'a> {
         Ok(())
     }
 
-    fn check_extensions(&self) -> Result<()> {
+    /// Every heap has a byte ceiling except extensions -- until now
+    /// (R2-INF-LAY-01). `check_blobs` refuses a blob heap past
+    /// `max_blob_bytes` with kind `"blob bytes"`; this is the same shape for
+    /// extensions: one payload past `max_extension_payload_bytes`, or the sum
+    /// of all payloads past `max_extension_bytes`, is refused with kind
+    /// `"extension bytes"`. Both refusals carry the same kind so the audit
+    /// probe's expected `Err(Limit { kind: "extension bytes", ... })` holds
+    /// for the single-payload and the split-dodge shape alike.
+    fn check_extensions(&self, limits: Limits) -> Result<()> {
         let count = self.header.span(Section::Extensions).count;
         if count == 0 {
             return Ok(());
@@ -2665,6 +2673,7 @@ impl<'a> Validated<'a> {
         }
         let mut previous_tag: Option<u64> = None;
         let mut previous_end = dir_end;
+        let mut total_extension_bytes: u64 = 0;
         for index in 0..count {
             // Read through `extension_entry()`: its checked arithmetic and
             // section-end bound replace this loop's unchecked `start +
@@ -2712,6 +2721,17 @@ impl<'a> Validated<'a> {
                     reason: "payload out of range",
                 });
             }
+            // R2-INF-LAY-01: the per-payload ceiling. Checked after the
+            // range check, so a length that runs past the section end still
+            // reports "payload out of range" first; a well-formed but
+            // oversized payload is refused here, before any decoding.
+            if payload_len > limits.max_extension_payload_bytes as u64 {
+                return Err(Error::Limit {
+                    kind: "extension bytes",
+                    limit: limits.max_extension_payload_bytes as u64,
+                });
+            }
+            total_extension_bytes = total_extension_bytes.saturating_add(payload_len);
             previous_end = payload_end;
         }
         // `section_end` already reports the unaligned end of the last payload;
@@ -2721,6 +2741,16 @@ impl<'a> Validated<'a> {
             return Err(Error::Extension {
                 tag: 0,
                 reason: "extension section has trailing bytes",
+            });
+        }
+        // R2-INF-LAY-01: the aggregate ceiling, last like `check_blobs`'
+        // `cursor > limits.max_blob_bytes` check -- a structurally sound
+        // image whose payloads sum past `max_extension_bytes` is refused
+        // here, so many small payloads cannot dodge the per-payload cap.
+        if total_extension_bytes > limits.max_extension_bytes as u64 {
+            return Err(Error::Limit {
+                kind: "extension bytes",
+                limit: limits.max_extension_bytes as u64,
             });
         }
         Ok(())

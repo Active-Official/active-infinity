@@ -152,6 +152,8 @@ impl Entry {
                 "max_secrets" => limits.max_secrets = value as u32,
                 "max_secret_bytes" => limits.max_secret_bytes = value as u32,
                 "max_extensions" => limits.max_extensions = value as u32,
+                "max_extension_bytes" => limits.max_extension_bytes = value as u32,
+                "max_extension_payload_bytes" => limits.max_extension_payload_bytes = value as u32,
                 "max_prov_entries" => limits.max_prov_entries = value as u32,
                 "max_total_bytes" => limits.max_total_bytes = value,
                 "max_depth" => limits.max_depth = value as u32,

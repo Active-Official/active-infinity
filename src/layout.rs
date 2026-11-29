@@ -458,6 +458,17 @@ pub struct Limits {
     pub max_secrets: u32,
     pub max_secret_bytes: u32,
     pub max_extensions: u32,
+    /// Aggregate cap on extension payload bytes (R2-INF-LAY-01): the sum of
+    /// every extension payload length in the image. Default 64 MiB, strict
+    /// 1 MiB -- the same order as the other heap byte ceilings
+    /// (`max_string_bytes` 64 MiB / 1 MiB); a single payload may use the
+    /// whole budget, so this still binds the split-dodge (many small
+    /// payloads summing past it).
+    pub max_extension_bytes: u32,
+    /// Per-entry cap on one extension payload's bytes (R2-INF-LAY-01).
+    /// Default 64 MiB, strict 1 MiB, mirroring `max_string_bytes` /
+    /// `max_blob_bytes` strict exactly.
+    pub max_extension_payload_bytes: u32,
     /// Provenance block bytes (the section count is a byte length, not an
     /// entry count).
     pub max_prov_bytes: u32,
@@ -548,6 +559,8 @@ impl Default for Limits {
             max_secrets: 1 << 20,
             max_secret_bytes: 16 << 20,
             max_extensions: 1 << 16,
+            max_extension_bytes: 64 << 20,
+            max_extension_payload_bytes: 64 << 20,
             max_prov_bytes: 64 << 10,
             max_prov_entries: 1 << 16,
             max_hashes: 1 << 20,
@@ -581,6 +594,8 @@ impl Limits {
             max_secrets: 256,
             max_secret_bytes: 1 << 16,
             max_extensions: 64,
+            max_extension_bytes: 1 << 20,
+            max_extension_payload_bytes: 1 << 20,
             max_prov_bytes: 16 << 10,
             max_prov_entries: 256,
             max_hashes: 4096,
@@ -598,7 +613,7 @@ impl Limits {
     /// "limit" the reader discovers later as `infinity/limit` on the first
     /// hostile input. The message names the field so a caller can fix it.
     pub fn check(&self) -> Result<()> {
-        let ceilings: [(&'static str, u64); 25] = [
+        let ceilings: [(&'static str, u64); 27] = [
             ("max_nodes", self.max_nodes as u64),
             ("max_edges", self.max_edges as u64),
             ("max_children", self.max_children as u64),
@@ -616,6 +631,11 @@ impl Limits {
             ("max_secrets", self.max_secrets as u64),
             ("max_secret_bytes", self.max_secret_bytes as u64),
             ("max_extensions", self.max_extensions as u64),
+            ("max_extension_bytes", self.max_extension_bytes as u64),
+            (
+                "max_extension_payload_bytes",
+                self.max_extension_payload_bytes as u64,
+            ),
             ("max_prov_bytes", self.max_prov_bytes as u64),
             ("max_prov_entries", self.max_prov_entries as u64),
             ("max_hashes", self.max_hashes as u64),
@@ -645,6 +665,8 @@ impl Limits {
                     "max_secrets" => "max_secrets must be non-zero",
                     "max_secret_bytes" => "max_secret_bytes must be non-zero",
                     "max_extensions" => "max_extensions must be non-zero",
+                    "max_extension_bytes" => "max_extension_bytes must be non-zero",
+                    "max_extension_payload_bytes" => "max_extension_payload_bytes must be non-zero",
                     "max_prov_bytes" => "max_prov_bytes must be non-zero",
                     "max_prov_entries" => "max_prov_entries must be non-zero",
                     "max_hashes" => "max_hashes must be non-zero",

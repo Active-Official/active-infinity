@@ -947,3 +947,62 @@ fn decode_with_limits_admits_a_raised_provenance_ceiling() {
         unsafe { active_infinity_validate_with_limits(out.as_ptr(), out_len, &limits) };
     assert_eq!(status, 0, "output must validate: {}", last_error());
 }
+
+/// R2-INF-LAY-01 round 2 (LAY-01-F1, High): `limits_from_ffi` omitted the
+/// two new `Limits` fields, so the FFI crate did not compile (E0063). The
+/// converter carries both at their `Limits::default()` values (64 MiB each);
+/// an image past the default aggregate cap must therefore be refused through
+/// the FFI `validate_with_limits` path with `infinity/limit`, while a small
+/// extension image validates.
+#[test]
+fn validate_with_limits_refuses_an_image_past_the_default_extension_caps() {
+    // One payload of 64 MiB + 1 byte: past BOTH the per-entry and the
+    // aggregate default caps (64 MiB each). It encodes only under raised
+    // Rust limits; the FFI defaults cannot be raised for these fields (the
+    // FFI struct has no such fields by design -- ABI unchanged).
+    let mut module = active_infinity::InfinityModule::new();
+    let root = module.push(active_infinity::Inode::Null);
+    module.set_root(Some(root));
+    module.add_extension(7, vec![0xABu8; (64 << 20) + 1]);
+    let bytes = active_infinity::encode_with_limits(
+        &module,
+        active_infinity::Limits {
+            max_extension_bytes: 1 << 30,
+            max_extension_payload_bytes: 1 << 30,
+            ..active_infinity::Limits::default()
+        },
+    )
+    .expect("65 MiB extension fits the raised ceilings");
+    // SAFETY: the image is a readable buffer; null means defaults.
+    let status = unsafe {
+        active_infinity_validate_with_limits(bytes.as_ptr(), bytes.len(), std::ptr::null())
+    };
+    assert_eq!(
+        status, -1,
+        "image past the default extension caps must be refused"
+    );
+    assert_eq!(last_error(), "infinity/limit");
+    // Control: a 2 MiB payload (under both 64 MiB defaults) validates, so
+    // the refusal above is the cap, not the shape.
+    let mut small = active_infinity::InfinityModule::new();
+    let small_root = small.push(active_infinity::Inode::Null);
+    small.set_root(Some(small_root));
+    small.add_extension(7, vec![0xABu8; 2 << 20]);
+    let small_bytes =
+        active_infinity::encode_with_limits(&small, active_infinity::Limits::default())
+            .expect("2 MiB extension encodes under defaults");
+    // SAFETY: the image is a readable buffer; null means defaults.
+    let status = unsafe {
+        active_infinity_validate_with_limits(
+            small_bytes.as_ptr(),
+            small_bytes.len(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "2 MiB extension must validate under defaults: {}",
+        last_error()
+    );
+}

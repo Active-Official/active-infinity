@@ -129,10 +129,22 @@ impl Schema {
     /// unit, a unitful bound on a unitless field, a unitless bound on a
     /// duration field, a quantity as a length bound -- is refused at load
     /// for the same reason, with the same checks kept as the backstop in
-    /// `check_constraints`. Shapes outside these findings (satisfiability,
-    /// slot kinds) are deliberately not checked here; a non-`SchemaField`
-    /// slot is skipped, not refused, so its behaviour is exactly what it
-    /// was before this fix.
+    /// `check_constraints`. The broader kind check is checked here as well
+    /// (R2-INF-SCH-01): a numeric bound on a field whose values are never
+    /// numeric, a length bound on a field whose values are never strings,
+    /// a bound node that is not a number (or not a character count), and a
+    /// schema no instance can satisfy -- inverted bounds, or an enum with
+    /// no values. A default is checked here too (R2-INF-SCH-01): a default
+    /// of the wrong type for its field, or one that violates its own
+    /// field's bounds, is refused at load -- a bad default would otherwise
+    /// load and fail only when the field goes missing. The same checks stay
+    /// in `check_constraints` / `validate_instance` as the fail-closed
+    /// backstop. Default subtree checks share their proven results across
+    /// the fields of this one load (SCH-01-F1), so N fields sharing one
+    /// default table cost one walk, not N. Shapes outside these findings
+    /// (slot kinds) are deliberately not checked here; a non-`SchemaField`
+    /// slot is skipped, not refused, so its behaviour is exactly what it was
+    /// before this fix.
     fn check_enforceable(&self) -> Result<()> {
         let root = self
             .module
@@ -142,6 +154,15 @@ impl Schema {
             Some(Inode::SchemaTable { fields, .. }) => fields,
             _ => return Err(Error::Schema("schema root must be a SchemaTable")),
         };
+        // SCH-01-F1: one proven set for the whole default loop. Every
+        // default check that walks a container records the nodes it proves
+        // (see `is_value_subtree`); a later field sharing the same default
+        // table -- or nesting the same subtable -- reuses the proof instead
+        // of re-walking it, so total load work is linear in the schema size
+        // instead of quadratic in shared defaults. The set is local to this
+        // one load: it never crosses into another schema or a validation (a
+        // NodeId is only unique within its own module).
+        let mut proven: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for (_, node) in fields {
             let Some(Inode::SchemaField(spec)) = self.module.get(*node) else {
                 continue;
@@ -156,10 +177,10 @@ impl Schema {
                     "nested closed tables are not enforceable by this reader",
                 ));
             }
-            // Bound kinds are checked at load time (R2-INF-SCH-02) so a
-            // schema carrying a unit-confused bound can never be pinned;
-            // the same checks stay in `check_constraints` as the
-            // fail-closed backstop.
+            // Bound kinds are checked at load time (R2-INF-SCH-02, extended
+            // by R2-INF-SCH-01) so a schema carrying a bound that can never
+            // apply to its field can never be pinned; the same checks stay
+            // in `check_constraints` as the fail-closed backstop.
             if let Some(min) = spec.min {
                 check_numeric_bound_kind(&self.module, &spec.typ, min)?;
             }
@@ -167,10 +188,29 @@ impl Schema {
                 check_numeric_bound_kind(&self.module, &spec.typ, max)?;
             }
             if let Some(min_len) = spec.min_len {
-                check_length_bound_kind(&self.module, min_len)?;
+                check_length_bound_kind(&self.module, &spec.typ, min_len)?;
             }
             if let Some(max_len) = spec.max_len {
-                check_length_bound_kind(&self.module, max_len)?;
+                check_length_bound_kind(&self.module, &spec.typ, max_len)?;
+            }
+            // Satisfiability is checked at load time too (R2-INF-SCH-01):
+            // a schema no instance can satisfy -- inverted bounds, or an
+            // enum with no values -- can never be pinned either.
+            check_bounds_satisfiable(&self.module, spec)?;
+            // A default is checked at load time too (R2-INF-SCH-01): a
+            // default of the wrong type, or one that violates its own
+            // field's bounds, can never be read for a missing field, so
+            // the schema carrying it can never be pinned. The same check
+            // stays in `validate_instance` as the backstop.
+            if let Some(default) = spec.default {
+                let node = self
+                    .module
+                    .get(default)
+                    .ok_or(Error::Schema("schema default points outside the module"))?;
+                if !matches_type(&spec.typ, &self.module, default, node, &mut proven) {
+                    return Err(Error::Schema("schema default has the wrong type"));
+                }
+                self.check_constraints(spec, &self.module, default, node)?;
             }
         }
         Ok(())
@@ -229,7 +269,13 @@ impl Schema {
                     let inode = instance
                         .get(id)
                         .ok_or(Error::Schema("instance field points outside the module"))?;
-                    if !matches_type(&spec.typ, instance, id, inode) {
+                    // A fresh proven set per check: the instance module and the
+                    // schema module are different modules, and a NodeId is
+                    // only unique within its own module, so a proof from one
+                    // must never short-circuit a check in the other (SCH-01-F1).
+                    let mut proven: std::collections::HashSet<NodeId> =
+                        std::collections::HashSet::new();
+                    if !matches_type(&spec.typ, instance, id, inode, &mut proven) {
                         return Err(Error::Schema("instance field has the wrong type"));
                     }
                     self.check_constraints(spec, instance, id, inode)?;
@@ -240,7 +286,12 @@ impl Schema {
                         .module
                         .get(default)
                         .ok_or(Error::Schema("schema default points outside the module"))?;
-                    if !matches_type(&spec.typ, &self.module, default, node) {
+                    // Fresh proven set per check, as above: this default
+                    // lives in the schema module, while the present-value
+                    // checks above address the instance module (SCH-01-F1).
+                    let mut proven: std::collections::HashSet<NodeId> =
+                        std::collections::HashSet::new();
+                    if !matches_type(&spec.typ, &self.module, default, node, &mut proven) {
                         return Err(Error::Schema("schema default has the wrong type"));
                     }
                     // A default is what a consumer reads for a missing field, so
@@ -281,6 +332,10 @@ impl Schema {
     /// bound whose kind does not match the field -- a unitful bound on a
     /// unitless field, a unitless bound on a duration field, a non-time unit
     /// as a duration bound, a quantity as a length bound -- is refused outright.
+    /// A bound that cannot apply to the field's type, a bound node that is
+    /// not a number (or not a character count), and a schema no instance can
+    /// satisfy are refused outright too (R2-INF-SCH-01), as the backstop for
+    /// the load-time check in `check_enforceable`.
     fn check_constraints(
         &self,
         spec: &SchemaFieldSpec,
@@ -293,6 +348,10 @@ impl Schema {
                 "pattern constraints are not enforceable by this reader",
             ));
         }
+        // Backstop for the load-time satisfiability check (R2-INF-SCH-01):
+        // a schema no instance can satisfy is refused here too, so a schema
+        // that somehow bypassed load can never validate an instance.
+        check_bounds_satisfiable(&self.module, spec)?;
         if spec.min.is_some() || spec.max.is_some() {
             // Backstop for the load-time bound-kind check (R2-INF-SCH-02):
             // a unit-confused bound is refused before any comparison.
@@ -325,14 +384,14 @@ impl Schema {
             };
             let length = text.chars().count() as u64;
             if let Some(min) = spec.min_len {
-                check_length_bound_kind(&self.module, min)?;
+                check_length_bound_kind(&self.module, &spec.typ, min)?;
                 let bound = length_bound(&self.module, min)?;
                 if length < bound {
                     return Err(Error::Schema("instance field is shorter than its minimum"));
                 }
             }
             if let Some(max) = spec.max_len {
-                check_length_bound_kind(&self.module, max)?;
+                check_length_bound_kind(&self.module, &spec.typ, max)?;
                 let bound = length_bound(&self.module, max)?;
                 if length > bound {
                     return Err(Error::Schema("instance field is longer than its maximum"));
@@ -590,6 +649,102 @@ fn length_bound(module: &InfinityModule, id: NodeId) -> Result<u64> {
     }
 }
 
+/// Whether a schema could validate any instance at all (R2-INF-SCH-01).
+///
+/// A schema that can never validate any instance is refused at load in
+/// `check_enforceable`, with this same check kept in `check_constraints`
+/// as the fail-closed backstop. Three exact cases are decided here:
+///
+/// * an `Enum` with no values: no instance string can ever match it.
+///   (The backstop for this case is unreachable via `validate_instance`
+///   today -- `matches_type` fails for every value and every default
+///   before `check_constraints` runs -- but it is kept so the load check
+///   and the backstop stay the same function.)
+/// * inverted numeric bounds: both bounds resolve to numbers of the same
+///   kind and the minimum is above the maximum, so no value can clear
+///   both. Duration pairs are decided the same way after normalization
+///   to nanoseconds: an inverted Duration pair can never validate any
+///   instance, exactly like an inverted Int/Float pair -- for Int
+///   quantities the decision is exact integer math (10 h =
+///   36,000,000,000,000 ns > 20 s = 20,000,000,000 ns), and for Float
+///   pairs the tie corollary below proves exactness. The SCH-02
+///   audit-shape fixture that used to pin load-OK for an inverted
+///   Duration pair was split into min-only and max-only schemas, so no
+///   pinned test needs an inverted Duration schema to load.
+///   Integer bounds compare exactly; float bounds compare their
+///   normalized products, which is exact in one direction only: a
+///   strictly greater product proves the exact minimum is above the
+///   exact maximum (correctly-rounded multiplication by a positive
+///   factor is monotone), so a strict product inequality refuses, while
+///   a product TIE refuses only when the exact products are proven
+///   unequal by `exact_float_product_eq` -- a tie with unequal exact
+///   products is unsatisfiable too, because a validating value would
+///   need a normalized product strictly between two equal products, or
+///   exact equality with both bounds at once, and neither exists; a tie
+///   with equal exact products (the minimum IS the maximum) still loads.
+/// * inverted length bounds: both bounds resolve to character counts
+///   and the minimum length is above the maximum length.
+///
+/// What is deliberately NOT decided here: a bound that does not resolve
+/// to a number (a non-finite float -- pinned load-OK by
+/// `a_non_finite_bound_is_refused`) leaves the decision to the existing
+/// validate-time refusal, and a mixed int/float pair leaves it to the
+/// existing mixed refusal (pinned load-OK by the SCH-02 mixed test).
+/// A default is not checked by this helper: defaults are checked in
+/// `check_enforceable` instead (same load-time refusal, with the
+/// validate-time default check in `validate_instance` as the backstop).
+fn check_bounds_satisfiable(module: &InfinityModule, spec: &SchemaFieldSpec) -> Result<()> {
+    if let TypeSpec::Enum(values) = &spec.typ {
+        if values.is_empty() {
+            return Err(Error::Schema(
+                "an enum with no values can never match an instance",
+            ));
+        }
+    }
+    if let (Some(min), Some(max)) = (spec.min, spec.max) {
+        match (numeric(module, min), numeric(module, max)) {
+            (Some(Numeric::Int(min_value)), Some(Numeric::Int(max_value)))
+                if min_value > max_value =>
+            {
+                return Err(Error::Schema("schema minimum is above its maximum"));
+            }
+            (
+                Some(Numeric::Float {
+                    nanos: min_nanos,
+                    value: min_value,
+                    factor: min_factor,
+                }),
+                Some(Numeric::Float {
+                    nanos: max_nanos,
+                    value: max_value,
+                    factor: max_factor,
+                }),
+            ) if min_nanos > max_nanos
+                || (min_nanos == max_nanos
+                    && !exact_float_product_eq(min_value, min_factor, max_value, max_factor)) =>
+            {
+                return Err(Error::Schema("schema minimum is above its maximum"));
+            }
+            // A bound that does not resolve, or a mixed int/float pair, is
+            // refused at validate time, not here (SCH-02 mixed test and the
+            // non-finite-bound test pin load-OK for both).
+            _ => {}
+        }
+    }
+    if let (Some(min_len), Some(max_len)) = (spec.min_len, spec.max_len) {
+        if let (Ok(min_value), Ok(max_value)) =
+            (length_bound(module, min_len), length_bound(module, max_len))
+        {
+            if min_value > max_value {
+                return Err(Error::Schema(
+                    "schema minimum length is above its maximum length",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a min/max bound node may bound a field of the declared type.
 ///
 /// A bound is a safety guarantee, so its kind must match the field
@@ -598,12 +753,30 @@ fn length_bound(module: &InfinityModule, id: NodeId) -> Result<u64> {
 /// only by a plain number. Anything else is refused rather than compared
 /// as a bare number: a unitful bound on a unitless field, a unitless
 /// bound on a duration field (its unit would be undefined), or a quantity
-/// in a non-time unit as a duration bound. Other node kinds keep their
-/// existing validate-time refusal and are not decided here.
+/// in a non-time unit as a duration bound. The broader kind check
+/// (R2-INF-SCH-01) extends this: a plain number bounds only a field whose
+/// values can be numeric -- Int, Float, or Any, whose values may be
+/// numeric -- and never a String, Bool, Enum, Table, Bytes, Blob, Secret
+/// or Null field, whose values a numeric bound can never apply to. A
+/// bound node that is not a number at all -- a Str, a Table, an Ident, a
+/// quantity whose inner value is not a number, or a dangling id -- is
+/// refused here too, instead of failing at validate time with "schema
+/// minimum is not a finite number". A non-finite Float bound is NOT
+/// refused here: it loads and is refused at validate time, as the
+/// existing `a_non_finite_bound_is_refused` test pins.
 fn check_numeric_bound_kind(module: &InfinityModule, typ: &TypeSpec, id: NodeId) -> Result<()> {
     let duration = matches!(typ, TypeSpec::Duration);
     match module.get(id) {
-        Some(Inode::Quantity { unit, .. }) => {
+        Some(Inode::Quantity { value, unit }) => {
+            // A quantity bound whose inner value is not a number is not a
+            // bound at all: `numeric()` resolves it to nothing, so it can
+            // never be a finite bound (R2-INF-SCH-01).
+            match module.get(*value) {
+                Some(Inode::Int(_)) | Some(Inode::Float(_)) => {}
+                _ => {
+                    return Err(Error::Schema("schema bound quantity must hold a number"));
+                }
+            }
             if duration {
                 if unit.nanoseconds_per_unit().is_some() {
                     Ok(())
@@ -630,25 +803,52 @@ fn check_numeric_bound_kind(module: &InfinityModule, typ: &TypeSpec, id: NodeId)
                 Err(Error::Schema(
                     "schema bound on a duration field must be a duration",
                 ))
-            } else {
+            } else if matches!(typ, TypeSpec::Int | TypeSpec::Float | TypeSpec::Any) {
                 Ok(())
+            } else {
+                // A plain number on a field whose values are never numeric
+                // can never apply: the schema would load and fail every
+                // instance at validate time instead (R2-INF-SCH-01).
+                Err(Error::Schema(
+                    "a numeric bound cannot apply to this field type",
+                ))
             }
         }
-        _ => Ok(()),
+        _ => Err(Error::Schema(
+            "schema bound must be a plain number or a duration",
+        )),
     }
 }
 
-/// Whether a length bound node may bound a string length.
+/// Whether a length bound node may bound a field of the declared type.
 ///
 /// Only a plain integer names a character count. A quantity or a
-/// duration is refused here (R2-INF-SCH-02); other node kinds keep
-/// their existing validate-time refusal in `length_bound`.
-fn check_length_bound_kind(module: &InfinityModule, id: NodeId) -> Result<()> {
+/// duration is refused here (R2-INF-SCH-02); every other non-numeric
+/// node kind is refused here too (R2-INF-SCH-01) instead of failing at
+/// validate time in `length_bound`. A length bound can only apply where
+/// the value is a string -- a String field, an Enum field (its values
+/// are strings), or an Any field (its value may be one) -- and is
+/// refused on every other field type. An Int or Float node stays
+/// loadable on a string field whatever its value: a negative or
+/// fractional length bound is refused at validate time, as the existing
+/// `length_bounds_must_be_non_negative_integers` test pins.
+fn check_length_bound_kind(module: &InfinityModule, typ: &TypeSpec, id: NodeId) -> Result<()> {
     match module.get(id) {
         Some(Inode::Quantity { .. }) | Some(Inode::DurationMs(_)) => Err(Error::Schema(
             "length bound must be a plain non-negative integer",
         )),
-        _ => Ok(()),
+        Some(Inode::Int(_)) | Some(Inode::Float(_)) => {
+            if matches!(typ, TypeSpec::String | TypeSpec::Enum(_) | TypeSpec::Any) {
+                Ok(())
+            } else {
+                Err(Error::Schema(
+                    "a length bound cannot apply to this field type",
+                ))
+            }
+        }
+        _ => Err(Error::Schema(
+            "length bound must be a plain non-negative integer",
+        )),
     }
 }
 
@@ -658,7 +858,13 @@ fn check_length_bound_kind(module: &InfinityModule, id: NodeId) -> Result<()> {
 /// `SchemaTable`, an `Env` or a `ContentAddressed` node is a program fragment,
 /// not a value, and accepting one would let a "typed" instance resolve into
 /// something the schema never described.
-fn matches_type(typ: &TypeSpec, module: &InfinityModule, id: NodeId, node: &Inode) -> bool {
+fn matches_type(
+    typ: &TypeSpec,
+    module: &InfinityModule,
+    id: NodeId,
+    node: &Inode,
+    proven: &mut std::collections::HashSet<NodeId>,
+) -> bool {
     match typ {
         TypeSpec::Null => matches!(node, Inode::Null),
         TypeSpec::Bool => matches!(node, Inode::Bool(_)),
@@ -689,7 +895,7 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, id: NodeId, node: &Inod
         // `Ident` or `SecretRef` is program plane and must not pass because its
         // parent is a table (F-05).
         TypeSpec::Table { closed } => {
-            !closed && matches!(node, Inode::Table { .. }) && is_value_subtree(module, id)
+            !closed && matches!(node, Inode::Table { .. }) && is_value_subtree(module, id, proven)
         }
         TypeSpec::Enum(values) => match node {
             Inode::Str(value) => values.iter().any(|candidate| candidate == value),
@@ -699,7 +905,7 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, id: NodeId, node: &Inod
         TypeSpec::Secret => matches!(node, Inode::Secret(_)),
         // `Any` still means a value: it does not open the program plane, and
         // that has to hold for the whole cone, not only this node (F-05).
-        TypeSpec::Any => is_value_subtree(module, id),
+        TypeSpec::Any => is_value_subtree(module, id, proven),
     }
 }
 
@@ -715,15 +921,40 @@ fn matches_type(typ: &TypeSpec, module: &InfinityModule, id: NodeId, node: &Inod
 /// every parent reference re-charged the same node against the budget, so a
 /// valid deduplicated value -- a table with 100 fields pointing at one `Str`
 /// -- exhausted it and was refused. The set is scoped to this one walk,
-/// exactly like `merge.rs` `has_secret`'s `seen` set is scoped to one call;
-/// it is never shared across validations. The budget stays: it bounds the
-/// walk itself, and the two guards serve different purposes (the set dedupes
-/// sharing, the budget caps total work).
-fn is_value_subtree(module: &InfinityModule, root: NodeId) -> bool {
+/// exactly like `merge.rs` `has_secret`'s `seen` set is scoped to one call.
+/// The `proven` set is the cross-check companion (SCH-01-F1): it carries the
+/// nodes already proven to be roots of value subtrees by an earlier check in
+/// the SAME load (`check_enforceable` threads one set through its whole
+/// default loop) or the same validation, so N fields sharing one default
+/// table walk it once instead of N times -- total load work is linear in the
+/// schema size. A failed walk records nothing, and the set never crosses a
+/// load/validation boundary: each `check_enforceable` call starts from its
+/// own set, and `validate_instance` starts each check from a fresh one (its
+/// two call sites address different modules, and a NodeId is only unique
+/// within its own module). The budget stays: it bounds the walk itself, and
+/// the two guards serve different purposes (the set dedupes sharing, the
+/// budget caps total work).
+fn is_value_subtree(
+    module: &InfinityModule,
+    root: NodeId,
+    proven: &mut std::collections::HashSet<NodeId>,
+) -> bool {
+    if proven.contains(&root) {
+        // This exact subtree was already proven a value subtree by an
+        // earlier check sharing this set: its whole cone is value plane,
+        // so there is nothing left to walk (SCH-01-F1).
+        return true;
+    }
     let mut budget = module.node_count().saturating_mul(2).saturating_add(64);
     let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
     let mut stack: Vec<NodeId> = vec![root];
     while let Some(id) = stack.pop() {
+        if proven.contains(&id) {
+            // Already proven by an earlier check sharing this set: the whole
+            // cone under this node is value plane, so do not descend into it
+            // again and do not charge it against this call's budget.
+            continue;
+        }
         if !visited.insert(id) {
             continue;
         }
@@ -745,6 +976,13 @@ fn is_value_subtree(module: &InfinityModule, root: NodeId) -> bool {
             _ => return false,
         }
     }
+    // The walk completed: every node it visited passed the value-plane
+    // check, and every container's children were all pushed and visited (or
+    // already proven), so every visited node is itself the root of a value
+    // subtree. Record them all, so a later check sharing this set never
+    // re-walks them (SCH-01-F1). Nothing is recorded when the walk fails:
+    // a failed walk proves nothing about the nodes it did visit.
+    proven.extend(visited);
     true
 }
 

@@ -5352,8 +5352,13 @@ fn layout_spec_section_11_slice_skips_fenced_section_12_heading() {
 /// specs to the `section_11` helper directly: the normative sentence
 /// only in section 12 must NOT reach the slice (case 1), and the same
 /// sentence in section 11 MUST (case 2, via the gate's actual pin).
-/// With the end boundary broken this test FAILS (the section-12-only
-/// sentence leaks into the slice); with the slicing intact it passes.
+/// With the slicing dropped this test FAILS (the section-12-only
+/// sentence leaks into the slice); the `unwrap_or(section.len())`
+/// variant named above does NOT fail this test -- both synthetic specs
+/// carry a `## 12.` heading, so the fallback never fires (row 1401
+/// pins that case separately in
+/// `layout_spec_section_11_requires_a_section_12_bound`); with the
+/// slicing intact it passes.
 /// The extraction half of the row's minimal fix was already done by row
 /// 1325 (the `section_11` helper); this test is the missing half. It
 /// does NOT add the row-1397 end-boundary assertion to the 1325
@@ -5380,6 +5385,24 @@ fn layout_spec_section_11_slice_excludes_sentence_only_in_section_12() {
     let section = section_11(&in_11);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_encode_side_refusal_pin(&flat);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F3-R1-F1 (LOW, row 1401):
+/// the missing-section-12 case the row-1327 test does not pin. Both
+/// synthetic specs in
+/// `layout_spec_section_11_slice_excludes_sentence_only_in_section_12`
+/// carry a `## 12.` heading, so the end-boundary fallback never fires
+/// there: replacing it with `unwrap_or(section.len())` leaves that test
+/// green. This test feeds a synthetic spec whose section 11 carries the
+/// normative sentence and which has NO section 12 heading at all, so the
+/// helper must panic fail-closed ("a section 12 bounds section 11").
+/// It catches both the `unwrap_or(section.len())` mutant (no panic) and
+/// the dropped-slice variant (no panic, the whole tail is returned).
+#[test]
+#[should_panic(expected = "a section 12 bounds section 11")]
+fn layout_spec_section_11_requires_a_section_12_bound() {
+    let no_bound = format!("# Layout\n\n## 11. Limits\n\n{ENCODE_SIDE_REFUSAL_SENTENCE}\n");
+    section_11(&no_bound);
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F6 (LOW, row 1344):

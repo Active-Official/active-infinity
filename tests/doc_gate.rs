@@ -3273,15 +3273,7 @@ fn layout_spec_states_the_blob_table_key_rule() {
 /// fails if the sentence leaves the field doc.
 #[test]
 fn decoded_budget_docs_enumerate_every_charged_slot() {
-    let phrases = [
-        "one `(u64, Vec<u8>)` tuple per extension",
-        "one `(String, NodeId)` tuple per table or schema-table field",
-        "one `NodeId` per array child",
-        "one `InterpPart` per Interpolate part",
-        "one `String` slot per type-enum member per referencing `SchemaField`",
-        "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
-        "the `String` slot of each constraint enum item",
-    ];
+    let phrases = CHARGED_SLOT_PHRASES;
     // Spec section 11 (docs/spec/layout.md): slice to section 11 first,
     // so the pin fails if a phrase leaves section 11 even when the words
     // survive elsewhere in the file (row 1329: the whole-file pin stayed
@@ -3289,12 +3281,7 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
-    for phrase in phrases {
-        assert!(
-            flat.contains(phrase),
-            "layout spec section 11 must state {phrase}"
-        );
-    }
+    assert_charged_slot_phrases(&flat);
     // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3-R1-F1 (row 1341,
     // round 2 rework of review round 1 finding 1, MEDIUM): the "unaffected"
     // sentence claimed default `validate()` and the `view` path are
@@ -4568,6 +4555,43 @@ fn assert_encode_side_refusal_pin(flat: &str) {
     );
 }
 
+/// The seven charged-slot phrases the decoded-budget docs must enumerate
+/// (spec section 11 and the `Limits::max_decoded_bytes` field doc): one
+/// slot per charged location, pinned exactly, not paraphrased. Single
+/// source of truth for the gate test below (which also pins the same
+/// phrases against the whole-file flats of `src/layout.rs` / `src/ir.rs`)
+/// and for `assert_charged_slot_phrases`.
+const CHARGED_SLOT_PHRASES: [&str; 7] = [
+    "one `(u64, Vec<u8>)` tuple per extension",
+    "one `(String, NodeId)` tuple per table or schema-table field",
+    "one `NodeId` per array child",
+    "one `InterpPart` per Interpolate part",
+    "one `String` slot per type-enum member per referencing `SchemaField`",
+    "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
+    "the `String` slot of each constraint enum item",
+];
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F1 (LOW, row 1403):
+/// the section-11 phrase loop of
+/// `decoded_budget_docs_enumerate_every_charged_slot` used to be inline,
+/// so no test asserted the loop itself used the section-11 slice: a later
+/// refactor changing `let section = section_11(&spec)` back to `spec` (or
+/// dropping the slice) left the full suite green, because all seven
+/// phrases already live in section 11 -- the exact regression row 1329
+/// fixed silently returned. The loop is factored here so the row-1403
+/// meta-test
+/// (`decoded_budget_docs_charged_slot_phrases_pin_rejects_section_12_mutation`)
+/// can replay the section-12 mutation against the gate's actual pin: with
+/// the pin reverted to the whole file the meta-test FAILS (no panic).
+fn assert_charged_slot_phrases(flat: &str) {
+    for phrase in CHARGED_SLOT_PHRASES {
+        assert!(
+            flat.contains(phrase),
+            "layout spec section 11 must state {phrase}"
+        );
+    }
+}
+
 /// Slice the cap sentence out of the flattened section-11 text and assert
 /// it mentions the node arena nowhere, in any capitalisation (row 1348,
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2, LOW). The old pin
@@ -5639,6 +5663,100 @@ fn max_decoded_bytes_field_doc_encode_refusal_pin_rejects_detached_scope_clause(
         ENCODE_SIDE_REFUSAL_FRAGMENT_FIELD_DOC,
         "Limits::max_decoded_bytes field doc",
     );
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F1 (LOW, row 1403):
+/// meta-test for the section-11 charged-slot phrase pin. The loop in
+/// `decoded_budget_docs_enumerate_every_charged_slot` was inline, so no
+/// test asserted it used the section-11 slice: moving one phrase out of
+/// section 11 (into section 12) kept the full suite green, because the
+/// old whole-file pin still found all seven phrases -- the exact
+/// regression row 1329 fixed. This test replays that move in memory, on
+/// the real spec read from disk: one phrase is deleted from section 11
+/// and restated just under the section-12 heading. The mutation is built
+/// from fixed literals taken from the live spec (the moved phrase and the
+/// section-12 heading), NOT from `CHARGED_SLOT_PHRASES`, so trimming the
+/// const cannot change what the mutation removes (row 1399). The test
+/// asserts the move actually happened -- the phrase is absent from the
+/// mutated section-11 slice BEFORE the pin runs, while the mutated spec
+/// as a whole still carries it (the old whole-file pin stays green) and
+/// the other six phrases survive in the slice -- and then runs the gate's
+/// actual pin on the mutated slice, expecting it to panic: the moved
+/// phrase is absent. With the pin reverted to the whole file this test
+/// FAILS (no panic); with the pin in place it passes.
+#[test]
+#[should_panic(expected = "layout spec section 11 must state")]
+fn decoded_budget_docs_charged_slot_phrases_pin_rejects_section_12_mutation() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Fixed literal taken from the live spec section 11. Deliberately NOT
+    // `CHARGED_SLOT_PHRASES[2]`: the mutation must not be derived from the
+    // value under test (row 1399), or trimming the const changes what the
+    // mutation removes and the test passes vacuously. This phrase occurs
+    // exactly once in the whole spec, inside section 11, on one raw line,
+    // so the removal below takes it out of section 11 and nowhere else.
+    let moved = "one `NodeId` per array child";
+    let removed = spec.replacen(moved, "", 1);
+    assert_ne!(
+        removed, spec,
+        "the mutation must remove the moved phrase from the layout spec"
+    );
+    let restated = format!("## 12. What a valid image guarantees\n\n{moved}\n");
+    let mutated_spec = removed.replacen("## 12. What a valid image guarantees\n", &restated, 1);
+    assert_ne!(
+        mutated_spec, removed,
+        "the mutation must restate the moved phrase in section 12"
+    );
+    let section = section_11(&mutated_spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The move must actually have happened: the phrase is absent from the
+    // mutated section-11 slice BEFORE the pin runs. Without this, a
+    // mutation that left the phrase in place would still reach the pin
+    // and the test would pass without ever moving anything.
+    assert!(
+        !flat.contains(moved),
+        "the mutated section-11 slice must not carry the moved phrase before the pin runs"
+    );
+    // The move, not a deletion: the mutated spec as a whole still carries
+    // the phrase (it now lives in section 12), so the old whole-file pin
+    // would stay green on this mutation -- which is exactly the defect
+    // the row records.
+    let whole_flat = mutated_spec
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        whole_flat.contains(moved),
+        "the mutated spec must still carry the moved phrase in section 12"
+    );
+    // The mutation is surgical: the other six phrases survive in the
+    // mutated section-11 slice (fixed literals, not the const -- row 1399).
+    assert!(
+        flat.contains("one `(u64, Vec<u8>)` tuple per extension"),
+        "the mutated section-11 slice must still contain the extension phrase"
+    );
+    assert!(
+        flat.contains("one `(String, NodeId)` tuple per table or schema-table field"),
+        "the mutated section-11 slice must still contain the table-field phrase"
+    );
+    assert!(
+        flat.contains("one `InterpPart` per Interpolate part"),
+        "the mutated section-11 slice must still contain the Interpolate phrase"
+    );
+    assert!(
+        flat.contains("one `String` slot per type-enum member per referencing `SchemaField`"),
+        "the mutated section-11 slice must still contain the type-enum phrase"
+    );
+    assert!(
+        flat.contains("one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding"),
+        "the mutated section-11 slice must still contain the binding phrase"
+    );
+    assert!(
+        flat.contains("the `String` slot of each constraint enum item"),
+        "the mutated section-11 slice must still contain the constraint-enum phrase"
+    );
+    // The gate's pin must fail: the moved phrase is absent from the
+    // section-11 slice.
+    assert_charged_slot_phrases(&flat);
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to

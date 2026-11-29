@@ -3343,15 +3343,20 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    assert!(
-        flat.contains(
-            "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
-        ),
-        "Limits::max_decoded_bytes field doc must state that encode_with_limits/encode/encode_into_with_limits/encode_into_with/encode_into refuse what the same-profile decoder refuses on max_decoded_bytes (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4; row 1340 extends the row 1324 pin to the encode_into* entry points)"
-    );
-    assert!(
-        flat.contains("the encode side charges the same decoded budget over the charged slots"),
-        "Limits::max_decoded_bytes field doc must scope the encode-side refusal to the charged slots (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4)"
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F3 (row 1400):
+    // the two `contains` checks that stood here used to pin the refusal fragment and
+    // the scope clause independently, with no whole-sentence tie and no
+    // count, so detaching the scope clause -- closing the refusal with a
+    // period and restating the clause elsewhere in the field doc -- kept
+    // both checks green (row 1326 formal review, finding 3, LOW). The
+    // field-doc sentence is pinned whole now, exactly once, with the same
+    // three-assertion pin as section 11 (the sentences differ only in the
+    // encoder-name list: five entry points here, two in the spec).
+    assert_encode_side_refusal_pin_for(
+        &flat,
+        ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC,
+        ENCODE_SIDE_REFUSAL_FRAGMENT_FIELD_DOC,
+        "Limits::max_decoded_bytes field doc",
     );
     // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F4 (row 1342): the
     // boundedness sentence above was unqualified -- it claimed decoded
@@ -4506,26 +4511,60 @@ const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse
 /// on the live spec both counts are 1.
 const ENCODE_SIDE_REFUSAL_FRAGMENT: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`";
 
+/// The whole normative encode-side refusal sentence in the
+/// `Limits::max_decoded_bytes` field doc (src/layout.rs), flattened. It is
+/// the same sentence as `ENCODE_SIDE_REFUSAL_SENTENCE` except for the
+/// encoder-name list: the field doc names all five entry points
+/// (`encode_with_limits`/`encode`/`encode_into_with_limits`/
+/// `encode_into_with`/`encode_into`), the spec names the two canonical
+/// ones (row 1344: the tails must agree, the name lists deliberately
+/// differ). The scope clause is identical in both. Row 1400
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F3, LOW): the gate
+/// test below pinned this sentence by two independent `contains` checks --
+/// the refusal fragment and the scope clause -- with no whole-sentence tie
+/// and no count, so detaching the scope clause kept both checks green. The
+/// pin below is the same whole-sentence pin as the section-11 one, with
+/// this sentence.
+const ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC: &str = "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
+
+/// The refusal fragment inside `ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC`:
+/// the bare refusal clause without the scope clause (row 1400).
+const ENCODE_SIDE_REFUSAL_FRAGMENT_FIELD_DOC: &str = "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`";
+
 /// Pin the whole encode-side refusal sentence as one flattened fragment, and
 /// exactly once -- and pin the refusal fragment itself exactly once, so a
 /// second sentence carrying the fragment cannot hide beside the normative
-/// one (row 1398). Shared by the gate test below and the meta-tests, so each
+/// one (row 1398). Shared by the gate tests below and the meta-tests, so each
 /// meta-test replays the gate's actual pin rather than a copy: reverting
 /// this pin to the old independent checks makes the meta-tests fail.
-fn assert_encode_side_refusal_pin(flat: &str) {
+/// `location` names the pinned text in the panic messages (section 11 or
+/// the field doc). Row 1400: the field-doc sentence names five entry points
+/// where the section-11 sentence names two, so the pin takes the sentence
+/// and fragment as parameters instead of closing over the section-11
+/// consts; the three assertions are identical at both call sites.
+fn assert_encode_side_refusal_pin_for(flat: &str, sentence: &str, fragment: &str, location: &str) {
     assert!(
-        flat.contains(ENCODE_SIDE_REFUSAL_SENTENCE),
-        "layout spec section 11 must state the encode-side refusal as one sentence, with the scope clause tied to the refusal (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+        flat.contains(sentence),
+        "{location} must state the encode-side refusal as one sentence, with the scope clause tied to the refusal (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
     );
     assert_eq!(
-        flat.matches(ENCODE_SIDE_REFUSAL_FRAGMENT).count(),
+        flat.matches(fragment).count(),
         1,
-        "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1): the refusal fragment must occur only inside the single normative sentence"
+        "{location} must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1): the refusal fragment must occur only inside the single normative sentence"
     );
     assert_eq!(
-        flat.matches(ENCODE_SIDE_REFUSAL_SENTENCE).count(),
+        flat.matches(sentence).count(),
         1,
-        "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+        "{location} must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+    );
+}
+
+fn assert_encode_side_refusal_pin(flat: &str) {
+    assert_encode_side_refusal_pin_for(
+        flat,
+        ENCODE_SIDE_REFUSAL_SENTENCE,
+        ENCODE_SIDE_REFUSAL_FRAGMENT,
+        "layout spec section 11",
     );
 }
 
@@ -5492,6 +5531,91 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
     // The gate's pin must fail: the field-doc tail no longer matches the
     // section-11 tail as one sentence.
     assert_encode_refusal_tail_agrees(&mutated_flat, &spec_flat);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F3 (LOW, row 1400):
+/// meta-test for the field-doc whole-sentence refusal pin. The
+/// `Limits::max_decoded_bytes` field doc's refusal sentence was pinned only
+/// as two independent fragments (the five-name refusal head, the
+/// charged-slots clause), so detaching the scope clause -- deleting it from
+/// the sentence and restating it elsewhere in the field doc -- kept both
+/// old `contains` checks green. This test replays that detachment in
+/// memory, on the real field-doc slice read from disk: the scope clause is
+/// deleted from the sentence -- the mutation is built from fixed literals
+/// taken from the live field doc (the scope clause with its context), NOT
+/// from `ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC`, so trimming the const
+/// cannot change what the mutation removes -- and the scope clause is
+/// restated as its own sentence at the end of the slice. The restatement
+/// keeps the clause's exact lowercase wording ("Note that the encode side
+/// charges ..."): the old scope check is case-sensitive and includes the
+/// leading "the", so a sentence-initial capital restatement would not keep
+/// the old pin green and would not replay the detachment (probe1400,
+/// case C). The test asserts the detachment actually happened -- the scope
+/// clause is absent from the mutated slice BEFORE the restatement is
+/// appended -- and the mutated slice still contains both old fragments, so
+/// the old pin would stay green -- and then runs the gate's actual pin on
+/// the mutated slice, expecting it to panic: the whole-sentence fragment
+/// is absent. With the old pin restored this test FAILS (no panic); with
+/// the pin in place it passes.
+#[test]
+#[should_panic(expected = "must state the encode-side refusal as one sentence")]
+fn max_decoded_bytes_field_doc_encode_refusal_pin_rejects_detached_scope_clause() {
+    let layout = fs::read_to_string(repo_path("src/layout.rs")).expect("src/layout.rs exists");
+    let field_doc = max_decoded_bytes_field_doc(&layout);
+    let flat = field_doc
+        .replace("///", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Fixed literals taken from the live field doc (flattened): the scope
+    // clause with its context -- the colon that opens it and the trailing
+    // clause it is attached to. Deliberately NOT
+    // `ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC`: the mutation must not be
+    // derived from the value under test (row 1399), or trimming the const
+    // changes what the mutation removes and the test passes vacuously.
+    let scope_clause_context =
+        ": the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image";
+    let restated =
+        "Note that the encode side charges the same decoded budget over the charged slots.";
+    let mutated_flat = flat.replacen(scope_clause_context, ": so an image", 1);
+    assert_ne!(
+        mutated_flat, flat,
+        "the mutation must remove the scope clause from the field-doc slice"
+    );
+    // The detachment must actually have happened: the scope clause is absent
+    // from the mutated slice BEFORE the restatement is appended. Without
+    // this, a mutation that left the clause in place would still reach the
+    // pin and the test would pass without ever detaching anything.
+    assert!(
+        !mutated_flat
+            .contains("the encode side charges the same decoded budget over the charged slots"),
+        "the mutated slice must not carry the scope clause before the restatement"
+    );
+    let mutated_flat = format!("{mutated_flat} {restated}");
+    assert!(
+        mutated_flat.contains(restated),
+        "the mutated slice must restate the scope clause in the field doc"
+    );
+    // The old pin stays green on this mutation: both old fragments survive
+    // the detachment, which is exactly the defect the row records.
+    assert!(
+        mutated_flat.contains(
+            "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "the mutated slice must still contain the refusal fragment (old pin stays green)"
+    );
+    assert!(
+        mutated_flat
+            .contains("the encode side charges the same decoded budget over the charged slots"),
+        "the mutated slice must still contain the scope clause (old pin stays green)"
+    );
+    // The gate's pin must fail: the whole-sentence fragment is absent.
+    assert_encode_side_refusal_pin_for(
+        &mutated_flat,
+        ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC,
+        ENCODE_SIDE_REFUSAL_FRAGMENT_FIELD_DOC,
+        "Limits::max_decoded_bytes field doc",
+    );
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to

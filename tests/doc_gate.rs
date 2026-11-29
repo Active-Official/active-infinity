@@ -3282,6 +3282,12 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_charged_slot_phrases(&flat);
+    // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3 (LOW, row
+    // 1405): the contains loop above is placement-free -- restating the
+    // enumeration as a comment or fenced example elsewhere in section 11
+    // kept it green. Pin the contiguous enumeration paragraph as one
+    // fragment (spec order), exactly once, on the section-11 flat only.
+    assert_charged_slot_enumeration(&flat);
     // CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3-R1-F1 (row 1341,
     // round 2 rework of review round 1 finding 1, MEDIUM): the "unaffected"
     // sentence claimed default `validate()` and the `view` path are
@@ -4592,6 +4598,43 @@ fn assert_charged_slot_phrases(flat: &str) {
     }
 }
 
+/// The whole contiguous charged-slot enumeration paragraph in spec
+/// section 11 (docs/spec/layout.md:1085-1093), flattened
+/// (whitespace-joined, so the pin is on the words, not the line breaks).
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3 (LOW, row
+/// 1405): the seven phrases in `CHARGED_SLOT_PHRASES` were pinned by
+/// placement-free `contains` only, so deleting the enumeration clause
+/// from section 11 and restating it as an HTML comment or fenced
+/// example elsewhere in section 11 kept the gate green -- flattening
+/// keeps comment/fence text. The enumeration is therefore pinned as one
+/// contiguous fragment, in SPEC order (extension, table-field, array
+/// child, Interpolate part, constraint-enum item, type-enum member,
+/// binding): the constraint-enum phrase sits 5th in the spec but LAST
+/// in `CHARGED_SLOT_PHRASES`, so this fragment is derived from the live
+/// spec text, NOT assembled from the const. The fragment starts at the
+/// paragraph's "On top of the payload bytes" preamble and ends at the
+/// per-binding parenthetical, so a restatement of the seven phrases
+/// alone -- without the preamble -- cannot satisfy it.
+const CHARGED_SLOT_ENUMERATION: &str = "On top of the payload bytes the budget charges one `Annotation` struct per annotation, one `ProvEntry` struct per provenance entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple per table or schema-table field, one `NodeId` per array child, one `InterpPart` per Interpolate part, the `String` slot of each constraint enum item, one `String` slot per type-enum member per referencing `SchemaField`, and one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding (charged at their `size_of`, so the per-binding charge is architecture-dependent)";
+
+/// Pin the charged-slot enumeration as one contiguous fragment, exactly
+/// once, on the section-11 flat -- the same contains + exactly-once
+/// shape as `assert_encode_side_refusal_pin_for`. Shared by the gate
+/// test below and the row-1405 meta-tests, so each meta-test replays
+/// the gate's actual pin rather than a copy: reverting this pin to the
+/// old contains-only loop makes the meta-tests fail (no panic).
+fn assert_charged_slot_enumeration(flat: &str) {
+    assert!(
+        flat.contains(CHARGED_SLOT_ENUMERATION),
+        "layout spec section 11 must state the charged slots as one contiguous enumeration (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3; row 1405)"
+    );
+    assert_eq!(
+        flat.matches(CHARGED_SLOT_ENUMERATION).count(),
+        1,
+        "layout spec section 11 must state the charged-slot enumeration exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3; row 1405): a second copy elsewhere in section 11 cannot hide beside the normative one"
+    );
+}
+
 /// Slice the cap sentence out of the flattened section-11 text and assert
 /// it mentions the node arena nowhere, in any capitalisation (row 1348,
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F3-R3-F2, LOW). The old pin
@@ -5757,6 +5800,165 @@ fn decoded_budget_docs_charged_slot_phrases_pin_rejects_section_12_mutation() {
     // The gate's pin must fail: the moved phrase is absent from the
     // section-11 slice.
     assert_charged_slot_phrases(&flat);
+}
+
+/// The seven charged-slot phrases in SPEC order, as fixed literals
+/// (NOT `CHARGED_SLOT_PHRASES`: the assertions below must not be
+/// derived from the value under test -- row 1399). Used by the
+/// row-1405 meta-tests to prove the old placement-free pin stays green
+/// on the exploit mutation.
+const CHARGED_SLOT_PHRASES_SPEC_ORDER: [&str; 7] = [
+    "one `(u64, Vec<u8>)` tuple per extension",
+    "one `(String, NodeId)` tuple per table or schema-table field",
+    "one `NodeId` per array child",
+    "one `InterpPart` per Interpolate part",
+    "the `String` slot of each constraint enum item",
+    "one `String` slot per type-enum member per referencing `SchemaField`",
+    "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding",
+];
+
+/// Assert every one of the seven phrases (fixed literals, spec order)
+/// is present in `flat`. Called by the row-1405 meta-tests on the
+/// mutated section-11 flat and on the mutated whole-spec flat: the old
+/// contains-only pin would PASS on the mutation, which is exactly the
+/// defect the row records.
+fn assert_all_seven_phrases_present(flat: &str, where_label: &str) {
+    for phrase in CHARGED_SLOT_PHRASES_SPEC_ORDER {
+        assert!(
+            flat.contains(phrase),
+            "the mutated {where_label} must still carry the phrase {phrase} (the old contains-only pin would stay green)"
+        );
+    }
+}
+
+/// Build the row-1405 exploit mutation: delete the seven-phrase
+/// enumeration run from the real section-11 paragraph and restate it
+/// (as `restated`, already wrapped as an HTML comment or fenced example)
+/// at the top of section 11. The deletion anchors are fixed literals
+/// taken from the live spec (row 1399), NOT `CHARGED_SLOT_PHRASES` or
+/// `CHARGED_SLOT_ENUMERATION`: trimming a const must not change what
+/// the mutation removes. The run spans the raw spec from the extension
+/// phrase to the binding phrase (spec :1087-1091); the preamble ("On
+/// top of the payload bytes ... per provenance entry,") and the
+/// per-binding parenthetical stay in the paragraph, so the contiguous
+/// fragment is broken at both ends.
+fn mutate_charged_slot_enumeration_to_restatement(spec: &str, restated: &str) -> String {
+    let start_anchor = "one `(u64, Vec<u8>)` tuple per extension";
+    let end_anchor = "one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding";
+    let start = spec
+        .find(start_anchor)
+        .expect("the extension phrase must occur in the live spec");
+    let end = spec
+        .find(end_anchor)
+        .expect("the binding phrase must occur in the live spec")
+        + end_anchor.len();
+    assert!(
+        start < end,
+        "the enumeration run must span from the extension phrase to the binding phrase"
+    );
+    let removed = format!("{}{}", &spec[..start], &spec[end..]);
+    assert_ne!(
+        removed, spec,
+        "the mutation must delete the enumeration run from the layout spec"
+    );
+    let mutated = removed.replacen(
+        "## 11. Limits\n",
+        &format!("## 11. Limits\n\n{restated}\n"),
+        1,
+    );
+    assert_ne!(
+        mutated, removed,
+        "the mutation must restate the enumeration at the top of section 11"
+    );
+    mutated
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3 (LOW, row
+/// 1405): the seven charged-slot phrases were pinned by placement-free
+/// `contains` only, so deleting the enumeration clause from section 11
+/// and restating it as an HTML comment elsewhere in section 11 kept the
+/// gate green (flattening keeps comment text). This meta-test replays
+/// that exploit against the gate's actual pin: the enumeration is
+/// deleted from the real paragraph and restated as an HTML comment at
+/// the top of section 11. The test asserts the move actually happened
+/// -- all seven phrases survive in the mutated section-11 slice (so
+/// the old contains-only pin would stay green) and in the mutated spec
+/// as a whole, while the preamble-to-first-phrase junction survives
+/// nowhere in the slice -- and then runs the gate's actual pin on the
+/// mutated slice, expecting it to panic: the contiguous enumeration is
+/// gone. With the pin reverted to contains-only this test FAILS (no
+/// panic); with the pin in place it passes.
+#[test]
+#[should_panic(expected = "must state the charged slots as one contiguous enumeration")]
+fn decoded_budget_docs_charged_slot_enumeration_pin_rejects_html_comment_restatement() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Fixed literal: the seven phrases in SPEC order, flattened, exactly
+    // as they run in the live paragraph -- NOT derived from
+    // `CHARGED_SLOT_PHRASES` (row 1399) or `CHARGED_SLOT_ENUMERATION`.
+    let restated = "<!-- one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple per table or schema-table field, one `NodeId` per array child, one `InterpPart` per Interpolate part, the `String` slot of each constraint enum item, one `String` slot per type-enum member per referencing `SchemaField`, and one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding -->";
+    let mutated_spec = mutate_charged_slot_enumeration_to_restatement(&spec, restated);
+    let section = section_11(&mutated_spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The old pin would PASS on this mutation: all seven phrases survive
+    // in the section-11 slice (inside the comment).
+    assert_all_seven_phrases_present(&flat, "section-11 slice");
+    // The mutation is a move, not a deletion: the mutated spec as a
+    // whole still carries all seven phrases.
+    let whole_flat = mutated_spec
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_all_seven_phrases_present(&whole_flat, "whole spec");
+    // The enumeration is broken at its head: the preamble-to-first-phrase
+    // junction survives nowhere in the mutated slice BEFORE the pin runs.
+    // Without this, a mutation that left the enumeration intact would
+    // still reach the pin and the test would pass without ever moving
+    // anything.
+    assert!(
+        !flat.contains("one `ProvEntry` struct per provenance entry, one `(u64, Vec<u8>)` tuple per extension"),
+        "the mutated section-11 slice must not carry the intact enumeration head before the pin runs"
+    );
+    // The gate's pin must fail: the contiguous enumeration is gone.
+    assert_charged_slot_enumeration(&flat);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F5-R1-F3 (LOW, row
+/// 1405): the fenced-example half of the same exploit -- the
+/// enumeration clause is deleted from the real paragraph and restated
+/// as a fenced example at the top of section 11. Same shape as the
+/// HTML-comment meta-test above: the old contains-only pin stays green
+/// (flattening keeps fence text), the gate's fragment pin must panic.
+/// The fence pair is balanced, so the `section()` end search still
+/// finds the real "## 12." heading outside the fence.
+#[test]
+#[should_panic(expected = "must state the charged slots as one contiguous enumeration")]
+fn decoded_budget_docs_charged_slot_enumeration_pin_rejects_fenced_example_restatement() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Fixed literal: the seven phrases in SPEC order, flattened, exactly
+    // as they run in the live paragraph -- NOT derived from
+    // `CHARGED_SLOT_PHRASES` (row 1399) or `CHARGED_SLOT_ENUMERATION`.
+    let restated = "```text\none `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple per table or schema-table field, one `NodeId` per array child, one `InterpPart` per Interpolate part, the `String` slot of each constraint enum item, one `String` slot per type-enum member per referencing `SchemaField`, and one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding\n```";
+    let mutated_spec = mutate_charged_slot_enumeration_to_restatement(&spec, restated);
+    let section = section_11(&mutated_spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The old pin would PASS on this mutation: all seven phrases survive
+    // in the section-11 slice (inside the fence).
+    assert_all_seven_phrases_present(&flat, "section-11 slice");
+    // The mutation is a move, not a deletion: the mutated spec as a
+    // whole still carries all seven phrases.
+    let whole_flat = mutated_spec
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_all_seven_phrases_present(&whole_flat, "whole spec");
+    // The enumeration is broken at its head: the preamble-to-first-phrase
+    // junction survives nowhere in the mutated slice BEFORE the pin runs.
+    assert!(
+        !flat.contains("one `ProvEntry` struct per provenance entry, one `(u64, Vec<u8>)` tuple per extension"),
+        "the mutated section-11 slice must not carry the intact enumeration head before the pin runs"
+    );
+    // The gate's pin must fail: the contiguous enumeration is gone.
+    assert_charged_slot_enumeration(&flat);
 }
 
 /// CAND-R2-INF-ENC-02-R3-DOC2 (LOW, row 1308): layout.md section 11 used to

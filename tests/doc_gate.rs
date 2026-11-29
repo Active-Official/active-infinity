@@ -4495,14 +4495,32 @@ fn section_11(spec: &str) -> &str {
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2).
 const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
 
+/// The refusal fragment inside `ENCODE_SIDE_REFUSAL_SENTENCE`: the bare
+/// refusal clause without the scope clause. Row 1398
+/// (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1, LOW): the
+/// whole-sentence pin dropped the old fragment-uniqueness invariant --
+/// `count(S) == 1` does not bound `count(F)` -- so appending a second
+/// sentence carrying this fragment kept the pin green while section 11
+/// carried an unscoped (overclaiming) refusal sentence, precisely the
+/// row-1321/F2 harm. The fragment is a strict prefix of the sentence, so
+/// on the live spec both counts are 1.
+const ENCODE_SIDE_REFUSAL_FRAGMENT: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`";
+
 /// Pin the whole encode-side refusal sentence as one flattened fragment, and
-/// exactly once. Shared by the gate test below and the detachment meta-test,
-/// so the meta-test replays the gate's actual pin rather than a copy:
-/// reverting this pin to the old independent checks makes the meta-test fail.
+/// exactly once -- and pin the refusal fragment itself exactly once, so a
+/// second sentence carrying the fragment cannot hide beside the normative
+/// one (row 1398). Shared by the gate test below and the meta-tests, so each
+/// meta-test replays the gate's actual pin rather than a copy: reverting
+/// this pin to the old independent checks makes the meta-tests fail.
 fn assert_encode_side_refusal_pin(flat: &str) {
     assert!(
         flat.contains(ENCODE_SIDE_REFUSAL_SENTENCE),
         "layout spec section 11 must state the encode-side refusal as one sentence, with the scope clause tied to the refusal (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2)"
+    );
+    assert_eq!(
+        flat.matches(ENCODE_SIDE_REFUSAL_FRAGMENT).count(),
+        1,
+        "layout spec section 11 must state the encode-side refusal exactly once (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1): the refusal fragment must occur only inside the single normative sentence"
     );
     assert_eq!(
         flat.matches(ENCODE_SIDE_REFUSAL_SENTENCE).count(),
@@ -4888,6 +4906,57 @@ fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
         "the mutated slice must still contain the scope clause (old pin stays green)"
     );
     // The gate's pin must fail: the whole-sentence fragment is absent.
+    assert_encode_side_refusal_pin(&mutated);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1 (LOW, row 1398):
+/// meta-test for the refusal-fragment uniqueness pin. The row-1326 formal
+/// review (finding 1) proved the whole-sentence pin dropped the old
+/// fragment-uniqueness invariant: `count(S) == 1` does not bound `count(F)`
+/// for the refusal fragment F contained in the sentence S, so appending a
+/// second sentence carrying the exact fragment kept the whole-sentence pin
+/// green while section 11 carried an unscoped (overclaiming) refusal
+/// sentence -- precisely the row-1321/F2 harm. This test replays that
+/// mutation in memory, on the real spec read from disk: the section-11
+/// slice is flattened, the unscoped refusal sentence (fragment plus a
+/// period tail) is appended at the end of section 11, and the mutated
+/// section is rebuilt into a synthetic spec and re-sliced with the same
+/// `section_11` helper the gate uses. The test asserts the mutation is
+/// exactly the duplication case -- the whole sentence still occurs once,
+/// so the old pin stays green, while the fragment occurs twice -- and then
+/// runs the gate's actual pin on the mutated slice, expecting it to panic
+/// on the second assertion (the fragment count). With the fragment assert
+/// removed this test FAILS (no panic); with the pin in place it passes.
+#[test]
+#[should_panic(expected = "must state the encode-side refusal exactly once")]
+fn layout_spec_encode_side_refusal_pin_rejects_duplicate_refusal_fragment() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    let unscoped =
+        "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`.";
+    let mutated_flat = format!("{flat} {unscoped}");
+    // Rebuild a synthetic spec carrying the mutated section 11, and slice
+    // it with the same helper the gate uses.
+    let mutated_spec = format!("# Layout\n\n## 11. Limits\n\n{mutated_flat}\n\n## 12. Next\n");
+    let mutated_section = section_11(&mutated_spec);
+    let mutated = mutated_section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The old pin stays green on this mutation: the whole sentence still
+    // occurs exactly once, which is exactly the defect the row records.
+    assert_eq!(
+        mutated.matches(ENCODE_SIDE_REFUSAL_SENTENCE).count(),
+        1,
+        "the mutated slice must still state the whole refusal sentence exactly once (old pin stays green)"
+    );
+    assert_eq!(
+        mutated.matches(ENCODE_SIDE_REFUSAL_FRAGMENT).count(),
+        2,
+        "the mutated slice must carry the refusal fragment twice (normative sentence plus appended unscoped sentence)"
+    );
+    // The gate's pin must fail: the refusal fragment occurs twice.
     assert_encode_side_refusal_pin(&mutated);
 }
 

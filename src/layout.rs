@@ -508,8 +508,8 @@ pub struct Limits {
     /// refuses on `max_decoded_bytes`: the encode side charges the same
     /// decoded budget over the charged slots (`check_prepared_decoded_budget`,
     /// CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns
-    /// under the default `EncodeOpts` (`mark_canonical: true` and
-    /// `write_hash: true`) decodes under `decode_with` with the same `limits`.
+    /// under the default `EncodeOpts` (`mark_canonical: true`)
+    /// decodes under `decode_with` with the same `limits`.
     pub max_decoded_bytes: u64,
     pub max_depth: u32,
     /// Cap on the bytes `Validated::new` may transiently allocate while
@@ -825,8 +825,6 @@ impl DecodeOpts {
 /// Encode options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOpts {
-    /// Store the full 32-byte Blake3 content hash.
-    pub write_hash: bool,
     /// Mark the image canonical (the encoder always writes canonical form).
     pub mark_canonical: bool,
     /// Preserve the `streamed` flag when re-encoding a reassembled module.
@@ -847,7 +845,6 @@ pub struct EncodeOpts {
 impl Default for EncodeOpts {
     fn default() -> Self {
         Self {
-            write_hash: true,
             mark_canonical: true,
             streamed: false,
             drop_unreachable: false,

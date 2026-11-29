@@ -660,7 +660,6 @@ fn encode_options_round_trip() {
     let bytes = active_infinity::encode_with(
         &module,
         EncodeOpts {
-            write_hash: true,
             mark_canonical: true,
             streamed: true,
             drop_unreachable: false,

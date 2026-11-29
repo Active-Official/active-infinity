@@ -977,11 +977,10 @@ pub(crate) fn encode_prepared_into(
     header.total_size = image.len() as u64;
     header.write(image);
 
-    if opts.write_hash {
-        let hash = hash_image(image.as_slice())?;
-        image[16..48].copy_from_slice(&hash);
-        let _ = hash;
-    }
+    // The content hash is always written (R2-INF-ENC-03): there is no
+    // hashless mode -- a zero hash is undecodable by default decode.
+    let hash = hash_image(image.as_slice())?;
+    image[16..48].copy_from_slice(&hash);
     Ok(())
 }
 

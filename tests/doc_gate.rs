@@ -3371,8 +3371,8 @@ fn decoded_budget_docs_enumerate_every_charged_slot() {
     // of any stale carve-out wording or dangling direction.
     assert_max_decoded_bytes_field_doc_pin(&flat);
     assert!(
-        flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
-        "Limits::max_decoded_bytes field doc must scope the encode-side round-trip to the default EncodeOpts (mark_canonical: true and write_hash: true) (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3; row 1341)"
+        flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true`) decodes under `decode_with` with the same `limits`"),
+        "Limits::max_decoded_bytes field doc must scope the encode-side round-trip to the default EncodeOpts (mark_canonical: true) (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F4-R1-F3; row 1341)"
     );
     assert!(
         flat.contains("`validate_with(verify_canonical:false)` (no materialisation) and the zero-copy view accessors are unaffected; default `validate()` and `InfinityView::new` run the canonical proof, whose decode leg is bounded by `max_decoded_bytes`."),
@@ -4491,7 +4491,7 @@ fn section_11(spec: &str) -> &str {
 /// -- used to keep the gate green, because the refusal fragment and the scope
 /// clause were pinned by two independent `contains` checks (row 1326,
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2).
-const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
+const ENCODE_SIDE_REFUSAL_SENTENCE: &str = "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true`) decodes under `decode_with` with the same `limits`.";
 
 /// The refusal fragment inside `ENCODE_SIDE_REFUSAL_SENTENCE`: the bare
 /// refusal clause without the scope clause. Row 1398
@@ -4518,7 +4518,7 @@ const ENCODE_SIDE_REFUSAL_FRAGMENT: &str = "`encode_with_limits`/`encode` refuse
 /// and no count, so detaching the scope clause kept both checks green. The
 /// pin below is the same whole-sentence pin as the section-11 one, with
 /// this sentence.
-const ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC: &str = "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
+const ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC: &str = "`encode_with_limits`/`encode`/`encode_into_with_limits`/`encode_into_with`/`encode_into` refuse what the same-profile decoder refuses on `max_decoded_bytes`: the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true`) decodes under `decode_with` with the same `limits`.";
 
 /// The refusal fragment inside `ENCODE_SIDE_REFUSAL_SENTENCE_FIELD_DOC`:
 /// the bare refusal clause without the scope clause (row 1400).
@@ -5589,7 +5589,7 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
     // restated as a separate fragment at the end of the slice.
     let live_tail = encode_refusal_tail(&flat);
     let unscoped = "refuse what the same-profile decoder refuses on `max_decoded_bytes`.";
-    let restated = "the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`.";
+    let restated = "the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true`) decodes under `decode_with` with the same `limits`.";
     let detached = flat.replacen(live_tail, unscoped, 1);
     assert_ne!(
         detached, flat,
@@ -5615,7 +5615,7 @@ fn max_decoded_bytes_field_doc_encode_refusal_tail_pin_rejects_detached_scope_cl
         "the mutated slice must still contain the charged-slots clause (old pin stays green)"
     );
     assert!(
-        mutated_flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`) decodes under `decode_with` with the same `limits`"),
+        mutated_flat.contains("so an image the encoder returns under the default `EncodeOpts` (`mark_canonical: true`) decodes under `decode_with` with the same `limits`"),
         "the mutated slice must still contain the scope tail clause (old pin stays green)"
     );
     // The gate's pin must fail: the field-doc tail no longer matches the

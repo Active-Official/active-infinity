@@ -245,12 +245,11 @@ fn main() {
     );
     write(&corpus.join("fuzz_redact_image/seed"), &secret);
 
-    // [chunk index 4 (= 64)][flags 3 (write_hash + mark_canonical)][image]:
+    // [chunk index 4 (= 64)][flags 2 (mark_canonical)][image]:
     // the stream target encodes the fixture with those options and
     // round-trips it (only a canonical stream round-trips).
     let module = decode(&image).expect("the fixture decodes");
     let stream_opts = EncodeOpts {
-        write_hash: true,
         mark_canonical: true,
         streamed: false,
         drop_unreachable: false,
@@ -259,7 +258,7 @@ fn main() {
         encode_stream_with(&module, 64, stream_opts).is_ok(),
         "the stream seed must encode"
     );
-    let mut seed = vec![4u8, 3];
+    let mut seed = vec![4u8, 2];
     seed.extend_from_slice(&image);
     write(&corpus.join("fuzz_stream_opts/seed"), &seed);
 

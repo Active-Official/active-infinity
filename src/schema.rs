@@ -124,10 +124,15 @@ impl Schema {
     /// whole schema. Refusing here means the useless schema can never be
     /// pinned, and the error names the schema, not the data. The same two
     /// checks stay in `validate_instance` / `check_constraints` as the
-    /// fail-closed backstop. Shapes outside this finding (satisfiability,
-    /// bound kinds, slot kinds — R2-INF-SCH-02) are deliberately not
-    /// checked here; a non-`SchemaField` slot is skipped, not refused,
-    /// so its behaviour is exactly what it was before this fix.
+    /// fail-closed backstop. Bound kinds are checked here too
+    /// (R2-INF-SCH-02): a unit-confused bound -- a quantity in a non-time
+    /// unit, a unitful bound on a unitless field, a unitless bound on a
+    /// duration field, a quantity as a length bound -- is refused at load
+    /// for the same reason, with the same checks kept as the backstop in
+    /// `check_constraints`. Shapes outside these findings (satisfiability,
+    /// slot kinds) are deliberately not checked here; a non-`SchemaField`
+    /// slot is skipped, not refused, so its behaviour is exactly what it
+    /// was before this fix.
     fn check_enforceable(&self) -> Result<()> {
         let root = self
             .module
@@ -150,6 +155,22 @@ impl Schema {
                 return Err(Error::Schema(
                     "nested closed tables are not enforceable by this reader",
                 ));
+            }
+            // Bound kinds are checked at load time (R2-INF-SCH-02) so a
+            // schema carrying a unit-confused bound can never be pinned;
+            // the same checks stay in `check_constraints` as the
+            // fail-closed backstop.
+            if let Some(min) = spec.min {
+                check_numeric_bound_kind(&self.module, &spec.typ, min)?;
+            }
+            if let Some(max) = spec.max {
+                check_numeric_bound_kind(&self.module, &spec.typ, max)?;
+            }
+            if let Some(min_len) = spec.min_len {
+                check_length_bound_kind(&self.module, min_len)?;
+            }
+            if let Some(max_len) = spec.max_len {
+                check_length_bound_kind(&self.module, max_len)?;
             }
         }
         Ok(())
@@ -254,7 +275,12 @@ impl Schema {
     /// pinned schema hash means nothing. Comparisons are exact per numeric kind:
     /// an integer bound against an integer value never goes through `f64`, and a
     /// mixed integer/float comparison is refused because rounding would make it
-    /// vacuous.
+    /// vacuous. Durations compare in nanoseconds (R2-INF-SCH-02): a bound and a
+    /// value written in different time units, or as `DurationMs` versus a
+    /// quantity, are normalized at resolution before they are compared, and a
+    /// bound whose kind does not match the field -- a unitful bound on a
+    /// unitless field, a unitless bound on a duration field, a non-time unit
+    /// as a duration bound, a quantity as a length bound -- is refused outright.
     fn check_constraints(
         &self,
         spec: &SchemaFieldSpec,
@@ -268,6 +294,14 @@ impl Schema {
             ));
         }
         if spec.min.is_some() || spec.max.is_some() {
+            // Backstop for the load-time bound-kind check (R2-INF-SCH-02):
+            // a unit-confused bound is refused before any comparison.
+            if let Some(min) = spec.min {
+                check_numeric_bound_kind(&self.module, &spec.typ, min)?;
+            }
+            if let Some(max) = spec.max {
+                check_numeric_bound_kind(&self.module, &spec.typ, max)?;
+            }
             let value = numeric(instance, id)
                 .ok_or(Error::Schema("a bounded field must hold a numeric value"))?;
             if let Some(min) = spec.min {
@@ -291,12 +325,14 @@ impl Schema {
             };
             let length = text.chars().count() as u64;
             if let Some(min) = spec.min_len {
+                check_length_bound_kind(&self.module, min)?;
                 let bound = length_bound(&self.module, min)?;
                 if length < bound {
                     return Err(Error::Schema("instance field is shorter than its minimum"));
                 }
             }
             if let Some(max) = spec.max_len {
+                check_length_bound_kind(&self.module, max)?;
                 let bound = length_bound(&self.module, max)?;
                 if length > bound {
                     return Err(Error::Schema("instance field is longer than its maximum"));
@@ -326,35 +362,179 @@ impl Schema {
     }
 }
 
-/// A numeric value of an instance or a schema bound.
+/// A numeric value of an instance or a schema bound, in a single unit.
+///
+/// Durations are normalized to nanoseconds at resolution (R2-INF-SCH-02):
+/// a `DurationMs` is its millisecond count times 1,000,000 and a quantity
+/// in a time unit is its value times the unit's nanosecond factor, so two
+/// durations compare in the same unit however they were written. A plain
+/// `Int`/`Float` stays a bare number: it has no unit to normalize. A
+/// quantity in a non-time unit is not a number here at all -- there is no
+/// factor that turns metres into a duration, so it resolves to `None` and
+/// the caller refuses the bound instead of comparing a bare number.
+///
+/// A float keeps the value it was normalized from and the factor it was
+/// multiplied by alongside the normalized product (SCH-02-F1, round 2):
+/// two distinct floats can round to the same product -- 5.123456789 and
+/// 5.1234567890000005 seconds both normalize to exactly 5_123_456_789.0
+/// ns -- and comparing the products alone would accept the out-of-range
+/// one. `above` / `below` compare the products first and resolve a tie
+/// exactly (see `exact_float_product_eq`); a tie that is not proven
+/// exactly equal fails closed.
 #[derive(Clone, Copy)]
 enum Numeric {
     Int(i128),
-    Float(f64),
+    Float {
+        /// The value times the factor, rounded once to `f64`.
+        nanos: f64,
+        /// The float before normalization.
+        value: f64,
+        /// The nanosecond factor it was multiplied by (1 for a plain float).
+        factor: i128,
+    },
 }
 
-/// Resolve a node to a finite number.
+/// Resolve a node to a finite number, normalizing durations to nanoseconds.
 ///
 /// A non-finite float is not a number for constraint purposes: every comparison
-/// against it is false, which would make a bound vacuous.
+/// against it is false, which would make a bound vacuous. A quantity in a
+/// non-time unit is not a number either: its unit has no nanosecond factor,
+/// so it resolves to `None` and the bound is refused rather than compared
+/// as the bare inner number. Integer normalization is checked: a product
+/// that overflows `i128` is refused the same way. A float keeps its original
+/// value and factor (SCH-02-F1): the normalized product alone cannot decide
+/// a bound check when two distinct floats round to it.
 fn numeric(module: &InfinityModule, id: NodeId) -> Option<Numeric> {
     match module.get(id)? {
         Inode::Int(value) => Some(Numeric::Int(i128::from(*value))),
-        Inode::DurationMs(value) => Some(Numeric::Int(i128::from(*value))),
-        Inode::Float(value) if value.is_finite() => Some(Numeric::Float(*value)),
-        Inode::Quantity { value, .. } => match module.get(*value)? {
-            Inode::Int(value) => Some(Numeric::Int(i128::from(*value))),
-            Inode::Float(value) if value.is_finite() => Some(Numeric::Float(*value)),
-            _ => None,
-        },
+        Inode::DurationMs(value) => {
+            let nanos = i128::from(*value).checked_mul(1_000_000)?;
+            Some(Numeric::Int(nanos))
+        }
+        Inode::Float(value) if value.is_finite() => Some(Numeric::Float {
+            nanos: *value,
+            value: *value,
+            factor: 1,
+        }),
+        Inode::Quantity { value, unit } => {
+            let factor = unit.nanoseconds_per_unit()?;
+            match module.get(*value)? {
+                Inode::Int(value) => {
+                    let nanos = i128::from(*value).checked_mul(factor)?;
+                    Some(Numeric::Int(nanos))
+                }
+                Inode::Float(value) if value.is_finite() => {
+                    let nanos = *value * (factor as f64);
+                    if nanos.is_finite() {
+                        Some(Numeric::Float {
+                            nanos,
+                            value: *value,
+                            factor,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
+}
+
+/// Whether `a * fa` equals `b * fb` exactly, for finite floats `a` / `b`
+/// and positive integer factors `fa` / `fb` (SCH-02-F1, round 2).
+///
+/// This is the tie-break for `above` / `below` when two normalized
+/// products compare equal: the products are each one rounded `f64`
+/// multiplication, so their equality proves nothing about the exact
+/// products, and no second rounded `f64` division may be used as the
+/// proof either. Instead each exact product is decomposed into integer
+/// significand/exponent arithmetic (see `exact_product_parts`): a float
+/// is an integer significand times a power of two, the factor is an
+/// integer, and the product is therefore an odd integer times a power
+/// of two. Two products are exactly equal if and only if those two
+/// parts agree. Zero is handled before decomposition (a zero product
+/// equals only a zero product); a positive factor never flips a sign,
+/// so opposite signs are unequal. Callers pass finite floats and
+/// positive factors only -- `numeric()` guarantees both.
+fn exact_float_product_eq(a: f64, fa: i128, b: f64, fb: i128) -> bool {
+    debug_assert!(a.is_finite() && b.is_finite());
+    debug_assert!(fa > 0 && fb > 0);
+    if a == 0.0 || b == 0.0 {
+        return a == 0.0 && b == 0.0;
+    }
+    if a.is_sign_negative() != b.is_sign_negative() {
+        return false;
+    }
+    let (odd_a, exp_a) = exact_product_parts(a, fa);
+    let (odd_b, exp_b) = exact_product_parts(b, fb);
+    odd_a == odd_b && exp_a == exp_b
+}
+
+/// Decompose the exact product `value * factor` -- finite non-zero
+/// `value`, positive `factor` -- into `(odd, exp)` with `odd` odd and
+/// `value * factor == odd * 2^exp`.
+///
+/// A finite non-zero `f64` is an integer significand `m` times a power
+/// of two: `m` is the 52-bit fraction with the implicit leading bit for
+/// a normal (`value == m * 2^(field - 1075)`), or the bare fraction for
+/// a subnormal (`value == m * 2^-1074`). Multiplying by the factor keeps
+/// the product an integer (`m < 2^53`, the largest time factor is
+/// 604_800_000_000_000 < 2^50, so the product is `< 2^103` and fits in
+/// `i128`); stripping its factors of two leaves the odd part and folds
+/// the count into the exponent. The decomposition is unique, so equality
+/// of both parts is exact equality of the products -- no float rounding
+/// is involved anywhere in the comparison.
+fn exact_product_parts(value: f64, factor: i128) -> (i128, i32) {
+    let bits = value.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (significand, exponent) = if field == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), field - 1075)
+    };
+    let product = i128::from(significand) * factor;
+    let zeros = product.trailing_zeros();
+    (product >> zeros, exponent + zeros as i32)
 }
 
 fn below(value: &Numeric, bound: &Numeric) -> Result<bool> {
     match (value, bound) {
         (Numeric::Int(value), Numeric::Int(bound)) => Ok(value < bound),
-        (Numeric::Float(value), Numeric::Float(bound)) => Ok(value < bound),
+        (
+            Numeric::Float {
+                nanos: value_nanos,
+                value,
+                factor: value_factor,
+            },
+            Numeric::Float {
+                nanos: bound_nanos,
+                value: bound,
+                factor: bound_factor,
+            },
+        ) => {
+            if value_nanos < bound_nanos {
+                Ok(true)
+            } else if value_nanos > bound_nanos {
+                Ok(false)
+            } else {
+                // The normalized products tie, which proves nothing: a
+                // strict product inequality decides the comparison
+                // (correctly-rounded multiplication by a positive factor
+                // is monotone), but a tie may hide an exact difference
+                // in either direction. Refuse unless the exact products
+                // are proven equal -- failing closed on both sides, so
+                // no out-of-range value can slip through a tie.
+                Ok(!exact_float_product_eq(
+                    *value,
+                    *value_factor,
+                    *bound,
+                    *bound_factor,
+                ))
+            }
+        }
         _ => Err(Error::Schema(
             "mixed integer/float bounds are not enforceable",
         )),
@@ -364,7 +544,33 @@ fn below(value: &Numeric, bound: &Numeric) -> Result<bool> {
 fn above(value: &Numeric, bound: &Numeric) -> Result<bool> {
     match (value, bound) {
         (Numeric::Int(value), Numeric::Int(bound)) => Ok(value > bound),
-        (Numeric::Float(value), Numeric::Float(bound)) => Ok(value > bound),
+        (
+            Numeric::Float {
+                nanos: value_nanos,
+                value,
+                factor: value_factor,
+            },
+            Numeric::Float {
+                nanos: bound_nanos,
+                value: bound,
+                factor: bound_factor,
+            },
+        ) => {
+            if value_nanos > bound_nanos {
+                Ok(true)
+            } else if value_nanos < bound_nanos {
+                Ok(false)
+            } else {
+                // As in `below`: a product tie is resolved exactly, and
+                // fails closed unless exact equality is proven.
+                Ok(!exact_float_product_eq(
+                    *value,
+                    *value_factor,
+                    *bound,
+                    *bound_factor,
+                ))
+            }
+        }
         _ => Err(Error::Schema(
             "mixed integer/float bounds are not enforceable",
         )),
@@ -372,11 +578,77 @@ fn above(value: &Numeric, bound: &Numeric) -> Result<bool> {
 }
 
 fn length_bound(module: &InfinityModule, id: NodeId) -> Result<u64> {
-    match numeric(module, id) {
-        Some(Numeric::Int(value)) if value >= 0 => {
-            u64::try_from(value).map_err(|_| Error::Schema("length bound is too large"))
+    // A length is a count of characters: only a plain integer node names
+    // one. A quantity or a duration is not a count, however small its
+    // inner number is (R2-INF-SCH-02: Quantity(3, Hours) used to pass as
+    // a 3-character minimum).
+    match module.get(id) {
+        Some(Inode::Int(value)) if *value >= 0 => {
+            u64::try_from(*value).map_err(|_| Error::Schema("length bound is too large"))
         }
         _ => Err(Error::Schema("length bound must be a non-negative integer")),
+    }
+}
+
+/// Whether a min/max bound node may bound a field of the declared type.
+///
+/// A bound is a safety guarantee, so its kind must match the field
+/// (R2-INF-SCH-02): a duration field is bounded only by a duration -- a
+/// `DurationMs` or a quantity in a time unit -- and every other field
+/// only by a plain number. Anything else is refused rather than compared
+/// as a bare number: a unitful bound on a unitless field, a unitless
+/// bound on a duration field (its unit would be undefined), or a quantity
+/// in a non-time unit as a duration bound. Other node kinds keep their
+/// existing validate-time refusal and are not decided here.
+fn check_numeric_bound_kind(module: &InfinityModule, typ: &TypeSpec, id: NodeId) -> Result<()> {
+    let duration = matches!(typ, TypeSpec::Duration);
+    match module.get(id) {
+        Some(Inode::Quantity { unit, .. }) => {
+            if duration {
+                if unit.nanoseconds_per_unit().is_some() {
+                    Ok(())
+                } else {
+                    Err(Error::Schema("schema bound unit is not a time unit"))
+                }
+            } else {
+                Err(Error::Schema(
+                    "schema bound on a non-duration field must be a plain number",
+                ))
+            }
+        }
+        Some(Inode::DurationMs(_)) => {
+            if duration {
+                Ok(())
+            } else {
+                Err(Error::Schema(
+                    "schema bound on a non-duration field must be a plain number",
+                ))
+            }
+        }
+        Some(Inode::Int(_)) | Some(Inode::Float(_)) => {
+            if duration {
+                Err(Error::Schema(
+                    "schema bound on a duration field must be a duration",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a length bound node may bound a string length.
+///
+/// Only a plain integer names a character count. A quantity or a
+/// duration is refused here (R2-INF-SCH-02); other node kinds keep
+/// their existing validate-time refusal in `length_bound`.
+fn check_length_bound_kind(module: &InfinityModule, id: NodeId) -> Result<()> {
+    match module.get(id) {
+        Some(Inode::Quantity { .. }) | Some(Inode::DurationMs(_)) => Err(Error::Schema(
+            "length bound must be a plain non-negative integer",
+        )),
+        _ => Ok(()),
     }
 }
 

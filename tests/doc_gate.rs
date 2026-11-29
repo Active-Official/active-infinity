@@ -4846,39 +4846,57 @@ fn cap_sentence_pin_rejects_arena_placements() {
     }
 }
 
-/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2 (LOW, row 1326):
-/// meta-test for the whole-sentence refusal pin. The row-1321 reviewer
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2 (LOW, row 1326),
+/// reworked by row 1399 (CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F2,
+/// LOW): meta-test for the whole-sentence refusal pin. The row-1321 reviewer
 /// proved the old pin blind by detachment: delete the scope clause from
 /// the normative sentence and restate it anywhere else in section 11, and
 /// both old independent `contains` checks stay green. This test replays
 /// that mutation in memory, on the real spec read from disk: the section-11
-/// slice is flattened, the sentence is replaced by its unscoped form
-/// (refusal fragment only, closed with a period), and the scope clause is
-/// restated as its own sentence at the end of section 11. The mutated
-/// section is rebuilt into a synthetic spec and re-sliced with the same
-/// `section_11` helper the gate uses. The test asserts the mutation is
-/// exactly the detachment case -- the refusal fragment and the scope clause
-/// are both still present, so the old pin would stay green -- and then runs
-/// the gate's actual pin on the mutated slice, expecting it to panic: the
-/// whole-sentence fragment is absent. With the old pin restored this test
-/// FAILS (no panic); with the pin in place it passes.
+/// slice is flattened, the scope clause is deleted from the sentence -- the
+/// mutation is built from fixed literals taken from the live spec (the scope
+/// clause with its context), NOT from `ENCODE_SIDE_REFUSAL_SENTENCE`, so
+/// trimming the const cannot change what the mutation removes -- and the
+/// scope clause is restated as its own sentence at the end of section 11.
+/// The test asserts the detachment actually happened -- the scope clause is
+/// absent from the mutated slice BEFORE the restatement is appended -- and
+/// the mutated section is rebuilt into a synthetic spec and re-sliced with
+/// the same `section_11` helper the gate uses. The test asserts the mutation
+/// is exactly the detachment case -- the refusal fragment and the scope
+/// clause are both still present, so the old pin would stay green -- and
+/// then runs the gate's actual pin on the mutated slice, expecting it to
+/// panic: the whole-sentence fragment is absent. With the old pin restored
+/// this test FAILS (no panic); with the pin in place it passes. Under a
+/// const trimmed to the colon prefix the prefix survives this minimal
+/// deletion, so the pin stays green and this test FAILS (no panic) -- the
+/// trim is caught.
 #[test]
 #[should_panic(expected = "must state the encode-side refusal as one sentence")]
 fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
     let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
     let section = section_11(&spec);
     let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
-    let unscoped =
-        "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`.";
+    // Fixed literals taken from the live spec (section 11, flattened): the
+    // scope clause with its context -- the colon that opens it and the
+    // trailing clause it is attached to. Deliberately NOT
+    // `ENCODE_SIDE_REFUSAL_SENTENCE`: the mutation must not be derived from
+    // the value under test (row 1399), or trimming the const changes what
+    // the mutation removes and the test passes vacuously.
+    let scope_clause_context =
+        ": the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image";
     let restated = "The encode side charges the same decoded budget over the charged slots.";
-    let mutated_flat = flat.replacen(ENCODE_SIDE_REFUSAL_SENTENCE, unscoped, 1);
+    let mutated_flat = flat.replacen(scope_clause_context, ": so an image", 1);
     assert_ne!(
         mutated_flat, flat,
-        "the mutation must replace the normative sentence in the section-11 slice"
+        "the mutation must remove the scope clause from the section-11 slice"
     );
+    // The detachment must actually have happened: the scope clause is absent
+    // from the mutated slice BEFORE the restatement is appended. Without
+    // this, a mutation that left the clause in place would still reach the
+    // pin and the test would pass without ever detaching anything.
     assert!(
-        mutated_flat.contains(unscoped),
-        "the mutated slice must carry the unscoped refusal sentence"
+        !mutated_flat.contains(scope_clause_context),
+        "the mutated slice must not carry the scope clause before the restatement"
     );
     let mutated_flat = format!("{mutated_flat} {restated}");
     assert!(
@@ -4907,6 +4925,101 @@ fn layout_spec_encode_side_refusal_pin_rejects_detached_scope_clause() {
     );
     // The gate's pin must fail: the whole-sentence fragment is absent.
     assert_encode_side_refusal_pin(&mutated);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F2 (LOW, row 1399):
+/// minimal-F2 meta-test for the whole-sentence refusal pin -- the missing
+/// test the row 1326 formal review (finding 2) calls for. It deletes ONLY
+/// the scope clause from the live sentence (keeping the colon and the
+/// trailing `so an image...` clause) and restates the scope clause verbatim
+/// as its own sentence at the end of section 11. The mutation is built from
+/// fixed literals taken from the live spec, not from
+/// `ENCODE_SIDE_REFUSAL_SENTENCE`. This is the trim detector: under a const
+/// trimmed to the colon prefix (the refusal fragment plus the colon) the
+/// prefix survives the deletion -- the mutated sentence still opens with
+/// it -- so the pin stays green and this test FAILS (no panic), while under
+/// the live const the whole-sentence fragment is absent and the pin panics.
+/// The test asserts the scope clause is absent before the restatement, and
+/// that the colon prefix survives the deletion (the mechanism that catches
+/// the trim).
+#[test]
+#[should_panic(expected = "must state the encode-side refusal as one sentence")]
+fn layout_spec_encode_side_refusal_pin_rejects_scope_clause_deleted_and_restated() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    let section = section_11(&spec);
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Fixed literals taken from the live spec (section 11, flattened), the
+    // same scope-clause context the reworked detachment test uses: the
+    // mutation must not be derived from the value under test (row 1399).
+    let scope_clause_context =
+        ": the encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image";
+    let scope_clause_restated =
+        "The encode side charges the same decoded budget over the charged slots (`check_prepared_decoded_budget`, CAND-R2-INF-ENC-02-R3-MIRROR-01).";
+    let mutated_flat = flat.replacen(scope_clause_context, ": so an image", 1);
+    assert_ne!(
+        mutated_flat, flat,
+        "the mutation must delete the scope clause from the section-11 slice"
+    );
+    assert!(
+        !mutated_flat.contains(scope_clause_context),
+        "the mutated slice must not carry the scope clause before the restatement"
+    );
+    // The trim detector: the colon prefix survives the deletion, so under a
+    // const trimmed to that prefix the pin would stay green.
+    assert!(
+        mutated_flat.contains(
+            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`:"
+        ),
+        "the mutated slice must keep the colon prefix (the trim detector)"
+    );
+    let mutated_flat = format!("{mutated_flat} {scope_clause_restated}");
+    assert!(
+        mutated_flat.contains(scope_clause_restated),
+        "the mutated slice must restate the scope clause in section 11"
+    );
+    // Rebuild a synthetic spec carrying the mutated section 11, and slice
+    // it with the same helper the gate uses.
+    let mutated_spec = format!("# Layout\n\n## 11. Limits\n\n{mutated_flat}\n\n## 12. Next\n");
+    let mutated_section = section_11(&mutated_spec);
+    let mutated = mutated_section
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // The old pin stays green on this mutation: both old fragments survive
+    // the detachment.
+    assert!(
+        mutated.contains(
+            "`encode_with_limits`/`encode` refuse what the same-profile decoder refuses on `max_decoded_bytes`"
+        ),
+        "the mutated slice must still contain the refusal fragment (old pin stays green)"
+    );
+    assert!(
+        mutated.contains("charges the same decoded budget over the charged slots"),
+        "the mutated slice must still contain the scope clause (old pin stays green)"
+    );
+    // The gate's pin must fail: the whole-sentence fragment is absent.
+    assert_encode_side_refusal_pin(&mutated);
+}
+
+/// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F2 (LOW, row 1399):
+/// pin the first and last tokens of `ENCODE_SIDE_REFUSAL_SENTENCE` so a
+/// prefix/suffix trim of the const fails loudly. The minimal-F2 meta-test
+/// catches the colon-prefix trim, but a trim to any other contiguous span
+/// (a suffix, or a middle span that drops both ends) would keep the colon
+/// prefix intact and would not be caught there; any contiguous trim changes
+/// the first token, the last token, or both. These literals are the live
+/// sentence's opening and closing tokens, taken from the live spec, and
+/// must move with the const if the sentence legitimately changes.
+#[test]
+fn layout_spec_encode_side_refusal_sentence_pins_first_and_last_tokens() {
+    assert!(
+        ENCODE_SIDE_REFUSAL_SENTENCE.starts_with("`encode_with_limits`"),
+        "the refusal sentence must open with the encode-side token (row 1399: a prefix trim must fail)"
+    );
+    assert!(
+        ENCODE_SIDE_REFUSAL_SENTENCE.ends_with("same `limits`."),
+        "the refusal sentence must close with the decode-side token (row 1399: a suffix trim must fail)"
+    );
 }
 
 /// CAND-R2-INF-ENC-02-R3-MIRROR-01-R1-F4-R1-F1-R1-F2-R1-F1 (LOW, row 1398):

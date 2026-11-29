@@ -348,6 +348,34 @@ impl UnitTag {
         )
     }
 
+    /// Nanoseconds in one of this unit, for the time units only.
+    ///
+    /// The time table is closed (discriminants 0..=7) and nanoseconds are
+    /// the canonical time unit, so the factor is exact: a second is
+    /// 1,000,000,000 ns, an hour 3,600,000,000,000 ns, a week
+    /// 604,800,000,000,000 ns. Every other unit -- including a `Named`
+    /// unit, even one spelling a time unit -- returns `None`: only a
+    /// built-in time tag converts.
+    ///
+    /// Scope (R2-INF-SCH-02): this is the time-only factor table the
+    /// schema bound check needs. It is NOT a general conversion API --
+    /// that is INF-UNIT-01's scope -- so no other dimension is tabled
+    /// here and no `convert` is offered.
+    pub fn nanoseconds_per_unit(&self) -> Option<i128> {
+        let factor = match self {
+            UnitTag::Nanoseconds => 1,
+            UnitTag::Microseconds => 1_000,
+            UnitTag::Milliseconds => 1_000_000,
+            UnitTag::Seconds => 1_000_000_000,
+            UnitTag::Minutes => 60_000_000_000,
+            UnitTag::Hours => 3_600_000_000_000,
+            UnitTag::Days => 86_400_000_000_000,
+            UnitTag::Weeks => 604_800_000_000_000,
+            _ => return None,
+        };
+        Some(factor)
+    }
+
     /// True for the closed built-in table and false for `Named`.
     pub fn is_builtin(&self) -> bool {
         !matches!(self, UnitTag::Named(_))
@@ -638,5 +666,58 @@ mod tests {
             assert!(unit.is_non_arithmetic(), "{unit} must be non-arithmetic");
         }
         assert!(!UnitTag::Meters.is_non_arithmetic());
+    }
+
+    #[test]
+    fn time_units_convert_to_nanoseconds_and_nothing_else_does() {
+        assert_eq!(UnitTag::Nanoseconds.nanoseconds_per_unit(), Some(1));
+        assert_eq!(UnitTag::Microseconds.nanoseconds_per_unit(), Some(1_000));
+        assert_eq!(
+            UnitTag::Milliseconds.nanoseconds_per_unit(),
+            Some(1_000_000)
+        );
+        assert_eq!(UnitTag::Seconds.nanoseconds_per_unit(), Some(1_000_000_000));
+        assert_eq!(
+            UnitTag::Minutes.nanoseconds_per_unit(),
+            Some(60_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Hours.nanoseconds_per_unit(),
+            Some(3_600_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Days.nanoseconds_per_unit(),
+            Some(86_400_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Weeks.nanoseconds_per_unit(),
+            Some(604_800_000_000_000)
+        );
+        // The whole closed time table converts, and nothing outside it does:
+        // every other built-in discriminant, and a named unit even when it
+        // spells a time unit.
+        for disc in 8..=UNIT_MAX_BUILTIN {
+            let unit = UnitTag::from_discriminant(disc).expect("builtin in range");
+            assert_eq!(
+                unit.nanoseconds_per_unit(),
+                None,
+                "{} must not convert to nanoseconds",
+                unit.name()
+            );
+        }
+        assert_eq!(
+            UnitTag::Named("seconds".to_string()).nanoseconds_per_unit(),
+            None
+        );
+        // Factors agree with the discriminants: the time table is exactly 0..=7.
+        for disc in 0..=7 {
+            assert!(
+                UnitTag::from_discriminant(disc)
+                    .expect("time discriminant")
+                    .nanoseconds_per_unit()
+                    .is_some(),
+                "discriminant {disc} must be a time unit"
+            );
+        }
     }
 }

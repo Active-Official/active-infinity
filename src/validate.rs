@@ -181,7 +181,6 @@ impl<'a> Validated<'a> {
                 &module,
                 &mut image,
                 crate::layout::EncodeOpts {
-                    write_hash: true,
                     mark_canonical: true,
                     streamed: header.flags & crate::layout::FLAG_STREAMED != 0,
                     // The module comes from decode_validated, so it has no

@@ -1100,7 +1100,7 @@ refuse what the same-profile decoder
 refuses on `max_decoded_bytes`: the encode side charges the same decoded
 budget over the charged slots (`check_prepared_decoded_budget`,
 CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under
-the default `EncodeOpts` (`mark_canonical: true` and `write_hash: true`)
+the default `EncodeOpts` (`mark_canonical: true`)
 decodes under `decode_with` with the same `limits`.
 `validate_with(verify_canonical:false)` (no materialisation) and the
 zero-copy view accessors are unaffected; default `validate()` and

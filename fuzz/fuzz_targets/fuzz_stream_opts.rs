@@ -36,7 +36,6 @@ fuzz_target!(|data: &[u8]| {
     let chunk = CHUNKS[(data[0] as usize) % CHUNKS.len()];
     let flags = data[1];
     let opts = EncodeOpts {
-        write_hash: flags & 1 != 0,
         mark_canonical: flags & 2 != 0,
         streamed: flags & 4 != 0,
         drop_unreachable: flags & 8 != 0,
@@ -54,13 +53,15 @@ fuzz_target!(|data: &[u8]| {
                 bytes.extend_from_slice(&frame.to_bytes());
             }
             let expected = encode_with(&module, opts).expect("the module encodes with opts");
-            // The decoder fills the header's content-hash field (bytes
-            // 16..48) from the End frame even when the producer left it
-            // zero (`write_hash: false`), so a reassembled image is
-            // compared with that field masked out. Canonicality is
-            // decided by `mark_canonical` alone: without it the decoder
-            // refuses the stream (`infinity/not-canonical`); with it the
-            // stream feeds and reassembles to the options-encoded image.
+            // The encoder always writes the content hash (R2-INF-ENC-03
+            // removed the hash opt-out, which could only produce
+            // an undecodable image), and the decoder fills the header's
+            // content-hash field (bytes 16..48) from the End frame, so a
+            // reassembled image is compared with that field masked out as
+            // well as byte for byte. Canonicality is decided by
+            // `mark_canonical` alone: without it the decoder refuses the
+            // stream (`infinity/not-canonical`); with it the stream feeds
+            // and reassembles to the options-encoded image.
             let same_image = |image: &[u8]| {
                 let mut got = image.to_vec();
                 let mut want = expected.clone();
@@ -74,9 +75,7 @@ fuzz_target!(|data: &[u8]| {
                     got, want,
                     "the stream reassembles to the options-encoded image"
                 );
-                if opts.write_hash {
-                    assert_eq!(image, expected, "a hashed stream reassembles byte for byte");
-                }
+                assert_eq!(image, expected, "a hashed stream reassembles byte for byte");
             };
             if opts.mark_canonical {
                 // Reassemble byte-split through the decoder, in two uneven halves.

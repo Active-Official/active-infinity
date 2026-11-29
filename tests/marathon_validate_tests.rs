@@ -447,7 +447,6 @@ fn the_store_refuses_a_non_canonical_image() {
     let unmarked = active_infinity::encode::encode_with(
         &module,
         active_infinity::layout::EncodeOpts {
-            write_hash: true,
             mark_canonical: false,
             streamed: false,
             drop_unreachable: false,

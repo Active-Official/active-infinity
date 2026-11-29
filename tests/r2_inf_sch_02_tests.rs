@@ -86,13 +86,29 @@ fn quantity_float(
     module.push(Inode::Quantity { value: inner, unit })
 }
 
-/// Duration field bounded by min = 10 Hours, max = 20 Seconds.
-fn hours_seconds_schema() -> Schema {
+/// Duration field bounded below by min = 10 Hours (no maximum).
+///
+/// The SCH-02 audit shape used to be one inverted schema (min 10 Hours,
+/// max 20 Seconds); R2-INF-SCH-01 now refuses inverted Duration pairs at
+/// load, so the fixture is split: the per-side minimum violations are
+/// pinned against this min-only schema, the maximum violation against
+/// `seconds_maximum_schema` below. The three tests' assertions are verbatim.
+fn hours_minimum_schema() -> Schema {
     let module = schema_module_build(|m| {
         let min = quantity(m, 10, UnitTag::Hours);
-        let max = quantity(m, 20, UnitTag::Seconds);
         SchemaFieldSpec {
             min: Some(min),
+            ..bare(TypeSpec::Duration)
+        }
+    });
+    load_schema(&module)
+}
+
+/// Duration field bounded above by max = 20 Seconds (no minimum).
+fn seconds_maximum_schema() -> Schema {
+    let module = schema_module_build(|m| {
+        let max = quantity(m, 20, UnitTag::Seconds);
+        SchemaFieldSpec {
             max: Some(max),
             ..bare(TypeSpec::Duration)
         }
@@ -130,7 +146,7 @@ fn hours_value(hours: i64) -> InfinityModule {
 
 #[test]
 fn fifteen_seconds_is_below_a_ten_hour_minimum() {
-    let schema = hours_seconds_schema();
+    let schema = hours_minimum_schema();
     let err = schema
         .validate_instance(&seconds_value(15))
         .expect_err("15 seconds is below a 10-hour minimum");
@@ -143,7 +159,7 @@ fn fifteen_seconds_is_below_a_ten_hour_minimum() {
 
 #[test]
 fn fifteen_milliseconds_is_below_a_ten_hour_minimum() {
-    let schema = hours_seconds_schema();
+    let schema = hours_minimum_schema();
     let err = schema
         .validate_instance(&instance(vec![("value", Inode::DurationMs(15))]))
         .expect_err("15 milliseconds is below a 10-hour minimum");
@@ -156,7 +172,7 @@ fn fifteen_milliseconds_is_below_a_ten_hour_minimum() {
 
 #[test]
 fn fifteen_hours_is_above_a_twenty_second_maximum() {
-    let schema = hours_seconds_schema();
+    let schema = seconds_maximum_schema();
     let err = schema
         .validate_instance(&hours_value(15))
         .expect_err("15 hours is above a 20-second maximum");
@@ -737,10 +753,9 @@ fn a_default_is_held_to_the_duration_bounds() {
             ..bare(TypeSpec::Duration)
         }
     });
-    let schema = load_schema(&module);
-    let err = schema
-        .validate_instance(&instance(vec![]))
-        .expect_err("a 5-second default is below a 10-second minimum");
+    // R2-INF-SCH-01 (d): the bad default is refused AT LOAD now, not when
+    // the field goes missing at validate time. Same message, earlier.
+    let err = load_schema_err(&module);
     assert_eq!(err.code(), "infinity/schema", "{err}");
     assert!(
         format!("{err}").contains("instance field is below its minimum"),

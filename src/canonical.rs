@@ -739,7 +739,21 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
     // same sort+dedup storage applies below, so ordering by the deduped
     // set and storing the deduped set agree; the sort is by pre-remap
     // node id, which is deterministic here.
-    let deduped_annotations = sorted_annotations(redacted_annotations, &HashMap::new());
+    // R2-INF-ENC-06: sort the redacted list, refuse the pairs the dedup
+    // below would silently drop, then dedup. The sort + dedup are exactly
+    // what `sorted_annotations` does (same key, same predicate, same
+    // `dedup_by` semantics); the refusal runs between them because it must
+    // see the sorted PRE-dedup list -- after dedup the collision is gone
+    // and only a length comparison could report it, without the kind. No
+    // extra sort and no clone: the common case costs one `windows(2)` scan.
+    // Exact duplicates never reach here: the raw list was already deduped
+    // above (step 1c, `sorted_annotations` on the raw list), so a pair
+    // found here differs in the raw texts and collides only through
+    // redaction -- the ENC-06 precondition.
+    let mut deduped_annotations = redacted_annotations;
+    sort_annotations(&mut deduped_annotations);
+    refuse_redacted_annotation_collisions(&deduped_annotations)?;
+    deduped_annotations.dedup_by(|a, b| annotations_are_duplicates(a, b));
     // Rework 8 finding #2 (HIGH): refuse at encode what the decoder
     // refuses. `validate_structure` above now refuses annotation cycles,
     // counts annotation edges against the default depth ceiling
@@ -6899,59 +6913,121 @@ fn type_from_prepared(code: u32, aux: &[(u32, u32)], strings: &[String]) -> Resu
     Ok(spec)
 }
 
+/// Sort key rank of an annotation kind (Intent < Constraint < AiImmutable),
+/// shared by `sorted_annotations` and the R2-INF-ENC-06 refusal in `prepare`.
+fn annotation_kind_rank(annotation: &Annotation) -> u8 {
+    match &annotation.kind {
+        AnnotationKind::Intent(_) => 0,
+        AnnotationKind::Constraint { .. } => 1,
+        AnnotationKind::AiImmutable(_) => 2,
+    }
+}
+
+/// Sort text of an annotation (the Intent text, the Constraint source, or ""
+/// for AiImmutable), shared by `sorted_annotations` and the R2-INF-ENC-06
+/// refusal in `prepare`.
+fn annotation_sort_text(annotation: &Annotation) -> &str {
+    match &annotation.kind {
+        AnnotationKind::Intent(text) => text.as_str(),
+        AnnotationKind::Constraint { source, .. } => source.as_str(),
+        AnnotationKind::AiImmutable(_) => "",
+    }
+}
+
+/// Sort expression of an annotation (the Constraint expr, the AiImmutable
+/// flag as 0/1, or 0 for Intent), shared by `sorted_annotations` and the
+/// R2-INF-ENC-06 refusal in `prepare`.
+fn annotation_sort_expr(annotation: &Annotation) -> u32 {
+    match &annotation.kind {
+        AnnotationKind::Constraint { expr, .. } => expr.0,
+        AnnotationKind::AiImmutable(flag) => u32::from(*flag),
+        AnnotationKind::Intent(_) => 0,
+    }
+}
+
+/// Sort annotations into canonical order: by node, then kind rank, then text,
+/// then expression. This is the sort half of `sorted_annotations`, shared so
+/// `prepare` can inspect the sorted pre-dedup list for the R2-INF-ENC-06
+/// refusal before dedup runs.
+fn sort_annotations(annotations: &mut [Annotation]) {
+    annotations.sort_by(|a, b| {
+        a.node
+            .0
+            .cmp(&b.node.0)
+            .then_with(|| annotation_kind_rank(a).cmp(&annotation_kind_rank(b)))
+            .then_with(|| annotation_sort_text(a).cmp(annotation_sort_text(b)))
+            .then_with(|| annotation_sort_expr(a).cmp(&annotation_sort_expr(b)))
+    });
+}
+
+/// The `sorted_annotations` dedup predicate, shared so `prepare` can refuse
+/// the exact pairs it would drop (R2-INF-ENC-06): two annotations on one
+/// node are duplicates when their kind payloads are equal (Intent text,
+/// Constraint source + expr, AiImmutable flag).
+fn annotations_are_duplicates(a: &Annotation, b: &Annotation) -> bool {
+    a.node == b.node
+        && match (&a.kind, &b.kind) {
+            (AnnotationKind::Intent(x), AnnotationKind::Intent(y)) => x == y,
+            (
+                AnnotationKind::Constraint {
+                    source: s1,
+                    expr: e1,
+                },
+                AnnotationKind::Constraint {
+                    source: s2,
+                    expr: e2,
+                },
+            ) => s1 == s2 && e1 == e2,
+            (AnnotationKind::AiImmutable(x), AnnotationKind::AiImmutable(y)) => x == y,
+            _ => false,
+        }
+}
+
+/// Refuse when redaction maps two annotations on one node onto one
+/// (R2-INF-ENC-06). `sorted_provenance` refuses the same shape for
+/// provenance keys, because the validator refuses duplicate keys;
+/// annotations got the silent treatment instead: `sorted_annotations`
+/// deduped the pair away and `encode()` returned `Ok` with one annotation
+/// lost. The input MUST already be sorted (see `sort_annotations`): equal
+/// annotations are adjacent there, so one `windows(2)` pass finds every
+/// pair the dedup below would silently drop. The collision is detected on
+/// the exact values that will be stored (post-redaction), so no
+/// representable module is refused and no unrepresentable module is
+/// silently truncated.
+///
+/// `Error::Encode` carries only a `&'static str`, so the refusal names the
+/// colliding KIND (one static message per kind) and the single-node
+/// collision, not the numeric node id; the caller holds the module and the
+/// original texts, so it can locate the pair by kind. A numeric node id in
+/// the error would need a new `Error` variant -- a wire-contract change --
+/// which is a coordinator decision, not part of this fix.
+fn refuse_redacted_annotation_collisions(annotations: &[Annotation]) -> Result<()> {
+    for window in annotations.windows(2) {
+        if annotations_are_duplicates(&window[0], &window[1]) {
+            return Err(Error::Encode(match &window[0].kind {
+                AnnotationKind::Intent(_) => {
+                    "Intent annotations on one node collide after redaction; use distinct texts"
+                }
+                AnnotationKind::Constraint { .. } => {
+                    "Constraint annotations on one node collide after redaction; use distinct sources"
+                }
+                AnnotationKind::AiImmutable(_) => {
+                    "AiImmutable annotations on one node collide after redaction"
+                }
+            }));
+        }
+    }
+    Ok(())
+}
+
 fn sorted_annotations(
     mut annotations: Vec<Annotation>,
     strings: &HashMap<String, u32>,
 ) -> Vec<Annotation> {
     // Compare by reference: cloning the intent/source text per comparison made
     // the sort O(n log n x text) and was not bounded by any budget.
-    fn rank(annotation: &Annotation) -> u8 {
-        match &annotation.kind {
-            AnnotationKind::Intent(_) => 0,
-            AnnotationKind::Constraint { .. } => 1,
-            AnnotationKind::AiImmutable(_) => 2,
-        }
-    }
-    fn text_of(annotation: &Annotation) -> &str {
-        match &annotation.kind {
-            AnnotationKind::Intent(text) => text.as_str(),
-            AnnotationKind::Constraint { source, .. } => source.as_str(),
-            AnnotationKind::AiImmutable(_) => "",
-        }
-    }
-    fn expr_of(annotation: &Annotation) -> u32 {
-        match &annotation.kind {
-            AnnotationKind::Constraint { expr, .. } => expr.0,
-            AnnotationKind::AiImmutable(flag) => u32::from(*flag),
-            AnnotationKind::Intent(_) => 0,
-        }
-    }
-    annotations.sort_by(|a, b| {
-        a.node
-            .0
-            .cmp(&b.node.0)
-            .then_with(|| rank(a).cmp(&rank(b)))
-            .then_with(|| text_of(a).cmp(text_of(b)))
-            .then_with(|| expr_of(a).cmp(&expr_of(b)))
-    });
-    annotations.dedup_by(|a, b| {
-        a.node == b.node
-            && match (&a.kind, &b.kind) {
-                (AnnotationKind::Intent(x), AnnotationKind::Intent(y)) => x == y,
-                (
-                    AnnotationKind::Constraint {
-                        source: s1,
-                        expr: e1,
-                    },
-                    AnnotationKind::Constraint {
-                        source: s2,
-                        expr: e2,
-                    },
-                ) => s1 == s2 && e1 == e2,
-                (AnnotationKind::AiImmutable(x), AnnotationKind::AiImmutable(y)) => x == y,
-                _ => false,
-            }
-    });
+    sort_annotations(&mut annotations);
+    annotations.dedup_by(|a, b| annotations_are_duplicates(a, b));
     let _ = strings;
     annotations
 }

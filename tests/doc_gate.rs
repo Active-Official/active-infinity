@@ -1104,6 +1104,21 @@ fn layout_spec_states_the_legacy_1_1_acceptance_and_its_limits() {
 }
 
 #[test]
+fn layout_spec_states_the_minor_refusal_rule() {
+    let spec = fs::read_to_string(repo_path("docs/spec/layout.md")).expect("layout spec exists");
+    // Prose wraps, so the pins are on the words, not the line breaks.
+    let flat = spec.replace('\n', " ");
+    assert!(
+        flat.contains("refuses a newer minor with `infinity/version-minor`"),
+        "layout spec §10 must state that an older reader refuses a newer minor with `infinity/version-minor`"
+    );
+    assert!(
+        flat.contains("no skipping of unknown minor features"),
+        "layout spec §10 must state there is no skipping of unknown minor features"
+    );
+}
+
+#[test]
 fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
     // R2-INF-CANON-01 dialect-bump follow-up F4 (MEDIUM): the old
     // "Old images" text claimed a frozen `v1` suite that never existed

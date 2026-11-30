@@ -1119,6 +1119,21 @@ fn layout_spec_states_the_minor_refusal_rule() {
 }
 
 #[test]
+fn release_procedure_requires_freezing_the_outgoing_dialect_golden() {
+    let release = fs::read_to_string(repo_path("docs/hardening/RELEASE.md")).expect("release");
+    // Step 5 is one long line, so the pins are on the words, not the line breaks.
+    let flat = release.replace('\n', " ");
+    assert!(
+        flat.contains("freeze the outgoing dialect value as a new versioned legacy golden"),
+        "RELEASE.md step 5 must require freezing the outgoing dialect value as a new versioned legacy golden before replacing DIALECT_HASH_GOLDEN"
+    );
+    assert!(
+        flat.contains("add it to `is_accepted_dialect()`"),
+        "RELEASE.md step 5 must require adding the frozen outgoing golden to is_accepted_dialect()"
+    );
+}
+
+#[test]
 fn compatibility_states_the_store_behaviour_and_the_old_binary_export() {
     // R2-INF-CANON-01 dialect-bump follow-up F4 (MEDIUM): the old
     // "Old images" text claimed a frozen `v1` suite that never existed

@@ -287,7 +287,28 @@ pub fn merge(
                 // the parent, never an error for a conflict the merge
                 // already established.
                 let before = conflicts.len();
-                let complete = match ctx.nested_conflicts(name, b, l, r, 0, &mut conflicts) {
+                // R2-INF-MRG-04: escape the first path segment. The
+                // refinement appends deeper segments through
+                // `field_label`, but the initial path was the raw field
+                // name, so a literal `"a.b"` field reported `"a.b.x"`
+                // and two distinct conflicts could report the identical
+                // path. A `Limit` from redaction keeps the historical
+                // raw name: the escaped label is uncomputable in that
+                // corner, and skipping the refinement would drop deeper
+                // conflicts the current code still reports (a shorter
+                // child name can fit the remaining budget where the
+                // longer parent name does not -- `redact_within` fails
+                // iff `cost > remaining`, `redaction_cost` scales with
+                // name length). The existing truncation handling below
+                // then stands the parent or swallows the same `Limit`
+                // exactly as before; any other error still propagates.
+                let initial_path = match ctx.field_label(name) {
+                    Ok(label) => label,
+                    Err(Error::Limit { .. }) => name.to_string(),
+                    Err(error) => return Err(error),
+                };
+                let complete = match ctx.nested_conflicts(&initial_path, b, l, r, 0, &mut conflicts)
+                {
                     Ok(complete) => complete,
                     Err(Error::Limit { .. }) => false,
                     Err(error) => return Err(error),

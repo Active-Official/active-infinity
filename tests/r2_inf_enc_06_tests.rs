@@ -34,16 +34,17 @@
 //! Constraint case: `Err Encode("Constraint annotations on one node collide
 //! after redaction; use distinct sources")`; control still 2/2.
 //!
-//! Exact duplicates (ENC-07 evidence, NOT a claim): two byte-identical
-//! `Intent` annotations are NOT refused by this fix -- `encode()` still
-//! returns `Ok` and the decoded module has 1. The raw list is already
-//! deduped before redaction (`prepare`, step 1c, `sorted_annotations` on
-//! the raw list), so exact duplicates never reach the post-redaction
-//! refusal; only pairs that are raw-distinct and collide through redaction
-//! are refused. ENC-07 stays open as its own row; its dispatch decides
-//! whether that pre-redaction dedup is the right behaviour. The
-//! `r2_inf_enc06_exact_duplicate_is_still_deduped` test below pins the
-//! OBSERVED behaviour so a later change is a deliberate, visible decision.
+//! Exact duplicates -- UPDATED at the R2-INF-ENC-07 dispatch (this fix):
+//! two byte-identical `Intent` annotations are now REFUSED at `encode()`
+//! with `Error::Encode` ("Intent annotations on one node are duplicated;
+//! use distinct texts"), by the new `refuse_duplicate_annotations` check
+//! at the `prepare()` step-1c :706 pre-redaction site. Before ENC-07 they
+//! were silently deduped: `encode()` returned `Ok` and the decoded module
+//! had 1, because the raw list was deduped before redaction
+//! (`sorted_annotations` on the raw list) and exact duplicates never
+//! reached the post-redaction refusal. The test below was updated
+//! deliberately at that dispatch (its own comment anticipated exactly
+//! this); the old observed behaviour is recorded here, not asserted.
 
 use active_infinity::{decode, encode, AnnotationKind, Error, InfinityModule, Inode, NodeId};
 
@@ -168,15 +169,15 @@ fn r2_inf_enc06_distinct_texts_control_still_round_trips() {
 }
 
 #[test]
-fn r2_inf_enc06_exact_duplicate_is_still_deduped() {
-    // (d) OBSERVED behaviour, recorded for the ENC-07 dispatch -- NOT a
-    // claim that ENC-07 is fixed. Two byte-identical Intent annotations
-    // (no secret involved) are still silently deduped: `encode()` returns
-    // `Ok` and the decoded module has 1 annotation. The raw list is
-    // already deduped before redaction (`prepare`, step 1c), so exact
-    // duplicates never reach the post-redaction refusal; this test pins
-    // that fact so any later change to it is deliberate and visible.
-    // ENC-07's row is left alone by this fix.
+fn r2_inf_enc06_exact_duplicate_is_now_refused() {
+    // (d) UPDATED at the R2-INF-ENC-07 dispatch (deliberate, authorized --
+    // the old version of this test pinned the OBSERVED behaviour and its
+    // comment said exactly this update must happen at that dispatch).
+    // Two byte-identical Intent annotations (no secret involved) are now
+    // REFUSED at `encode()` by the ENC-07 check at the `prepare()` step-1c
+    // :706 pre-redaction site; before ENC-07 they were silently deduped
+    // (`encode()` Ok, decoded 1). Same assertion shape as ENC-06 tests
+    // (a)/(b): `Error::Encode`, kind named, code `infinity/encode`.
     let (mut module, subject, _expr) = base_module();
     module.annotate(
         subject,
@@ -186,12 +187,14 @@ fn r2_inf_enc06_exact_duplicate_is_still_deduped() {
         subject,
         AnnotationKind::Intent("note plain end".to_string()),
     );
-    let bytes = encode(&module).expect("ENC-06(d): exact duplicates still encode (observed)");
-    let decoded = decode(&bytes).expect("ENC-06(d): the image must decode");
-    assert_eq!(
-        decoded.annotations().len(),
-        1,
-        "ENC-06(d): OBSERVED -- exact duplicates are deduped to 1 before redaction, not refused"
+    let message = encode_error_message(&module);
+    assert!(
+        message.contains("Intent") && message.contains("duplicated"),
+        "ENC-06(d): the message must name the Intent kind and the duplication: {message}"
+    );
+    assert!(
+        message.contains("one node"),
+        "ENC-06(d): the message must name the single-node duplication: {message}"
     );
 }
 

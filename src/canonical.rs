@@ -702,8 +702,23 @@ pub(crate) fn prepare_with_limits(module: &InfinityModule, limits: Limits) -> Re
     // times the budget for a canonical form of one annotation; dedup
     // again after redaction below, since redaction can map distinct
     // texts onto one.
-    let deduped_raw_annotations =
-        sorted_annotations(module.annotations().to_vec(), &HashMap::new());
+    // R2-INF-ENC-07: sort the raw list, refuse the exact duplicates the
+    // dedup below would silently drop, then dedup. The sort + dedup are
+    // exactly what `sorted_annotations` does (same key, same predicate,
+    // same `dedup_by` semantics); the refusal runs between them because it
+    // must see the sorted PRE-dedup list -- after dedup the duplicates are
+    // gone and only a length comparison could report them, without the
+    // kind. No extra sort and no clone: the common case costs one
+    // `windows(2)` scan. The refusal runs BEFORE redaction, so no
+    // redaction budget is spent on duplicates (Rework 5 finding #6), and
+    // the dedup stays: `canonical_order` must see the deduped set (Rework 4
+    // finding #1a tie-break property). Exact duplicates never reach the
+    // R2-INF-ENC-06 refusal below: they are refused here, on raw identity,
+    // not through redaction.
+    let mut deduped_raw_annotations = module.annotations().to_vec();
+    sort_annotations(&mut deduped_raw_annotations);
+    refuse_duplicate_annotations(&deduped_raw_annotations)?;
+    deduped_raw_annotations.dedup_by(|a, b| annotations_are_duplicates(a, b));
     let redacted_annotations: Vec<Annotation> = deduped_raw_annotations
         .iter()
         .map(|annotation| {
@@ -6948,7 +6963,7 @@ fn annotation_sort_expr(annotation: &Annotation) -> u32 {
 /// Sort annotations into canonical order: by node, then kind rank, then text,
 /// then expression. This is the sort half of `sorted_annotations`, shared so
 /// `prepare` can inspect the sorted pre-dedup list for the R2-INF-ENC-06
-/// refusal before dedup runs.
+/// and R2-INF-ENC-07 refusals before dedup runs.
 fn sort_annotations(annotations: &mut [Annotation]) {
     annotations.sort_by(|a, b| {
         a.node
@@ -6961,9 +6976,9 @@ fn sort_annotations(annotations: &mut [Annotation]) {
 }
 
 /// The `sorted_annotations` dedup predicate, shared so `prepare` can refuse
-/// the exact pairs it would drop (R2-INF-ENC-06): two annotations on one
-/// node are duplicates when their kind payloads are equal (Intent text,
-/// Constraint source + expr, AiImmutable flag).
+/// the exact pairs it would drop (R2-INF-ENC-06, R2-INF-ENC-07): two
+/// annotations on one node are duplicates when their kind payloads are
+/// equal (Intent text, Constraint source + expr, AiImmutable flag).
 fn annotations_are_duplicates(a: &Annotation, b: &Annotation) -> bool {
     a.node == b.node
         && match (&a.kind, &b.kind) {
@@ -7013,6 +7028,45 @@ fn refuse_redacted_annotation_collisions(annotations: &[Annotation]) -> Result<(
                 }
                 AnnotationKind::AiImmutable(_) => {
                     "AiImmutable annotations on one node collide after redaction"
+                }
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse exact-duplicate annotations on one node (R2-INF-ENC-07).
+/// `sorted_annotations` deduped the pair away and `encode()` returned `Ok`
+/// with one annotation lost -- silent loss of user metadata with no secret
+/// precondition at all; only a caller that annotates the same node twice
+/// with the same kind is needed (a loop, a builder re-applying defaults,
+/// idempotent retries, merged configs). The validator could never have
+/// stored both (it requires strictly increasing `(node, kind, a, b)`
+/// tuples), so the encoder must either refuse or preserve -- it does
+/// neither. The input MUST already be sorted (see `sort_annotations`):
+/// equal annotations are adjacent there, so one `windows(2)` pass finds
+/// every pair the dedup below would silently drop. The refusal names the
+/// KIND (one static message per kind) and the single-node duplication;
+/// `Error::Encode` carries only a `&'static str`, so the numeric node id
+/// cannot be embedded -- the same limit the R2-INF-ENC-06 refusal
+/// records, and the caller holds the module and can locate the pair by
+/// kind. Do NOT move this refusal into `sorted_annotations`: it has three
+/// other call sites, and a refusal there would fire outside the encode
+/// path. Do NOT place the primary refusal in `validate_structure`: the
+/// :706 site is where the drop happens, and it fires before any redaction
+/// budget is spent.
+fn refuse_duplicate_annotations(annotations: &[Annotation]) -> Result<()> {
+    for window in annotations.windows(2) {
+        if annotations_are_duplicates(&window[0], &window[1]) {
+            return Err(Error::Encode(match &window[0].kind {
+                AnnotationKind::Intent(_) => {
+                    "Intent annotations on one node are duplicated; use distinct texts"
+                }
+                AnnotationKind::Constraint { .. } => {
+                    "Constraint annotations on one node are duplicated; use distinct sources"
+                }
+                AnnotationKind::AiImmutable(_) => {
+                    "AiImmutable annotations on one node are duplicated"
                 }
             }));
         }

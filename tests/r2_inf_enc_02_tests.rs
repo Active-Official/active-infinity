@@ -814,17 +814,19 @@ fn r2_inf_enc02_annotations_small_limit() {
 }
 
 #[test]
-fn r2_inf_enc02_duplicate_annotations_deduped_before_max_annotations() {
-    // CAND-R2-INF-ENC-02-R3-DOC4 (LOW, row 1312): the enforced
-    // `max_annotations` quantity is the canonical (deduped) annotation
-    // table, not the module's input list: `prepare_with_limits` dedupes
-    // annotations (`sorted_annotations`, src/canonical.rs:705/:741/:1290)
-    // before `check_prepared_limits` checks `prepared.annotations.len()`
-    // (src/canonical.rs:1424-1428). 5,000 identical annotations under
-    // `Limits::strict()` (max_annotations 4096, src/layout.rs:576)
-    // therefore encode `Ok` with a 1-entry emitted table; a decoded
-    // image can never carry duplicates, so this pins a local-caller-cost
-    // property only.
+fn r2_inf_enc02_duplicate_annotations_is_now_refused_before_max_annotations() {
+    // CAND-R2-INF-ENC-02-R3-DOC4 (LOW, row 1312) -- UPDATED at the
+    // R2-INF-ENC-07 dispatch (deliberate, authorized): the old version of
+    // this test pinned that 5,000 identical annotations encode `Ok` under
+    // `Limits::strict()` (max_annotations 4096) because the canonical
+    // table held 1 after dedup. Under ENC-07 exact duplicates are
+    // REFUSED at `encode()` by `refuse_duplicate_annotations` at the
+    // `prepare()` step-1c :706 pre-redaction site, so duplicates can
+    // never reach the `check_prepared_limits` ceiling check and the
+    // DOC4 property (the ceiling counts the deduped table, not the input
+    // list) is vacuous for annotations; row 1312's pin is superseded
+    // by ENC-07 (to be annotated at merge). The old observed behaviour
+    // is recorded here, not asserted.
     assert!(Limits::strict().max_annotations < 5000);
     let mut m = InfinityModule::new();
     let node = m.push(Inode::Null);
@@ -837,13 +839,20 @@ fn r2_inf_enc02_duplicate_annotations_deduped_before_max_annotations() {
         5000,
         "CAND-R2-INF-ENC-02-R3-DOC4: input list holds 5000 annotations"
     );
-    let bytes = encode_with_limits(&m, Limits::strict()).expect(
-        "CAND-R2-INF-ENC-02-R3-DOC4: 5000 identical annotations fit a max_annotations of 4096 because the canonical table holds 1",
+    let error = encode_with_limits(&m, Limits::strict())
+        .expect_err("ENC-07: 5000 identical annotations must now be refused, not encoded Ok");
+    assert_eq!(error.code(), "infinity/encode", "{error:?}");
+    let message = match error {
+        Error::Encode(message) => message.to_string(),
+        other => panic!("ENC-07: expected Error::Encode, got {other:?}"),
+    };
+    assert!(
+        message.contains("Intent") && message.contains("duplicated"),
+        "ENC-07: the message must name the Intent kind and the duplication: {message}"
     );
-    assert_eq!(
-        span_count(&bytes, Section::Annotations),
-        1,
-        "CAND-R2-INF-ENC-02-R3-DOC4: emitted annotation table holds the 1 deduped entry"
+    assert!(
+        message.contains("one node"),
+        "ENC-07: the message must name the single-node duplication: {message}"
     );
 }
 

@@ -662,13 +662,38 @@ fn p8_descendant_annotations_break_the_tie() {
         forward.structurally_eq(&reversed),
         "R2-INF-CANON-01 rework 4 #1: the two build orders must be structurally equal"
     );
-    // Duplicate variant: a no-op duplicate annotation (deduped away in
-    // storage) must not move the bytes.
+    // Duplicate variant -- UPDATED at the R2-INF-ENC-07 dispatch
+    // (deliberate, authorized): a duplicate annotation used to be a
+    // no-op (deduped away in storage, so it must not move the bytes);
+    // under ENC-07 `encode()` REFUSES exact duplicates with
+    // `Error::Encode` naming the Intent kind and the duplication, so
+    // the duplicate module must now fail at `encode()`. The old
+    // observed behaviour is recorded here, not asserted.
     let dup = descendant_annotation_module(false, true);
-    let c = assert_fixed_point(&dup, "p8 duplicate");
-    assert_eq!(
-        c, a,
-        "R2-INF-CANON-01 rework 4 #1: a duplicate annotation that canonicalization dedups away must not change the bytes"
+    let message = match encode(&dup) {
+        Ok(bytes) => panic!(
+            "ENC-07: p8 duplicate encode must refuse the duplicate annotation, got Ok ({} bytes)",
+            bytes.len()
+        ),
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "ENC-07: the p8 duplicate refusal must be the Encode code, got {error:?}"
+            );
+            match error {
+                Error::Encode(message) => message.to_string(),
+                other => panic!("ENC-07: expected Error::Encode, got {other:?}"),
+            }
+        }
+    };
+    assert!(
+        message.contains("Intent") && message.contains("duplicated"),
+        "ENC-07: the p8 duplicate message must name the Intent kind and the duplication: {message}"
+    );
+    assert!(
+        message.contains("one node"),
+        "ENC-07: the p8 duplicate message must name the single-node duplication: {message}"
     );
 }
 
@@ -826,13 +851,38 @@ fn p9_annotation_expression_annotations_break_the_tie() {
         forward.structurally_eq(&reversed),
         "R2-INF-CANON-01 rework 5 #2: the two build orders must be structurally equal"
     );
-    // Duplicate variant: a no-op duplicate constraint (deduped away in
-    // storage) must not move the bytes.
+    // Duplicate variant -- UPDATED at the R2-INF-ENC-07 dispatch
+    // (deliberate, authorized): a duplicate constraint used to be a
+    // no-op (deduped away in storage, so it must not move the bytes);
+    // under ENC-07 `encode()` REFUSES exact duplicates with
+    // `Error::Encode` naming the Constraint kind and the duplication,
+    // so the duplicate module must now fail at `encode()`. The old
+    // observed behaviour is recorded here, not asserted.
     let dup = annotation_expression_module(false, true);
-    let c = assert_fixed_point(&dup, "p9 duplicate");
-    assert_eq!(
-        c, a,
-        "R2-INF-CANON-01 rework 5 #2: a duplicate constraint that canonicalization dedups away must not change the bytes"
+    let message = match encode(&dup) {
+        Ok(bytes) => panic!(
+            "ENC-07: p9 duplicate encode must refuse the duplicate constraint, got Ok ({} bytes)",
+            bytes.len()
+        ),
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "ENC-07: the p9 duplicate refusal must be the Encode code, got {error:?}"
+            );
+            match error {
+                Error::Encode(message) => message.to_string(),
+                other => panic!("ENC-07: expected Error::Encode, got {other:?}"),
+            }
+        }
+    };
+    assert!(
+        message.contains("Constraint") && message.contains("duplicated"),
+        "ENC-07: the p9 duplicate message must name the Constraint kind and the duplication: {message}"
+    );
+    assert!(
+        message.contains("one node"),
+        "ENC-07: the p9 duplicate message must name the single-node duplication: {message}"
     );
 }
 
@@ -842,8 +892,17 @@ fn p9_annotation_expression_annotations_break_the_tie() {
 /// costs 200,000 x 512 (~100 MiB) and refuses with "redaction scan
 /// bytes"; post-fix the raw list is deduped first and the module
 /// encodes, byte-identical to the single-annotation module.
+///
+/// UPDATED at the R2-INF-ENC-07 dispatch (deliberate, authorized): the
+/// old assertion -- the 200k-duplicate module encodes, byte-identical
+/// to the single-annotation module -- is dead, because ENC-07 REFUSES
+/// exact duplicates at `encode()` before redaction. The purpose is
+/// still satisfied by the refusal itself: the refusal runs BEFORE
+/// redaction (one `windows(2)` scan over the sorted raw list), so no
+/// redaction budget is spent on the duplicates -- a refusal proves no
+/// redaction budget was spent.
 #[test]
-fn p10_duplicate_annotations_do_not_spend_the_redaction_budget() {
+fn p10_duplicate_annotations_are_refused_before_the_redaction_budget() {
     fn build(dupes: usize) -> InfinityModule {
         let mut module = InfinityModule::new();
         let secret = module.push(Inode::Secret(SecretBytes::from("secret-123")));
@@ -860,13 +919,33 @@ fn p10_duplicate_annotations_do_not_spend_the_redaction_budget() {
         module.set_root(Some(root));
         module
     }
-    let single = encode(&build(1)).expect("the single-annotation module must encode");
-    let many = encode(&build(200_000)).expect(
-        "R2-INF-CANON-01 rework 5 #6: 200k duplicate annotations must encode once deduped before redaction",
+    // The single-annotation module must still encode: the refusal fires
+    // only on exact duplicates, never on a lone annotation.
+    encode(&build(1)).expect("the single-annotation module must encode");
+    let message = match encode(&build(200_000)) {
+        Ok(bytes) => panic!(
+            "ENC-07: p10 encode must refuse the 200k duplicate annotations, got Ok ({} bytes)",
+            bytes.len()
+        ),
+        Err(error) => {
+            assert_eq!(
+                error.code(),
+                "infinity/encode",
+                "ENC-07: the p10 refusal must be the Encode code, got {error:?}"
+            );
+            match error {
+                Error::Encode(message) => message.to_string(),
+                other => panic!("ENC-07: expected Error::Encode, got {other:?}"),
+            }
+        }
+    };
+    assert!(
+        message.contains("Intent") && message.contains("duplicated"),
+        "ENC-07: the p10 message must name the Intent kind and the duplication: {message}"
     );
-    assert_eq!(
-        single, many,
-        "R2-INF-CANON-01 rework 5 #6: the 200k-duplicate module must be byte-identical to the single-annotation module"
+    assert!(
+        message.contains("one node"),
+        "ENC-07: the p10 message must name the single-node duplication: {message}"
     );
 }
 

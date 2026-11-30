@@ -460,7 +460,8 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 ///
 /// Loss table: this projection is lossy by design, and it differs from the
 /// JSON projection in its envelope -- it carries bindings, annotations,
-/// provenance and extensions where JSON carries the root value only. The
+/// provenance and extensions; JSON carries value, bindings, annotations and
+/// provenance but not extensions (R2-INF-IOP-01). The
 /// full per-projection loss table is the canonical one in the
 /// `to_redacted_json` documentation (INF-INTEROP-06); this function
 /// points there instead of repeating it. An `Env` default travels here
@@ -760,7 +761,7 @@ fn carries_secret(payload: &[u8], secrets: &[Vec<u8>], work: &mut usize) -> Resu
 /// root label has no dotted path (it is reachable only through an array
 /// element, a `Ref` or another wrapper, or only as an annotation subject),
 /// and its annotation carries no path field.
-struct NodePaths {
+pub(crate) struct NodePaths {
     parents: Vec<Option<(NodeId, String)>>,
     roots: Vec<Option<String>>,
 }
@@ -784,7 +785,10 @@ struct NodePaths {
 /// projection's redaction, and a spent path budget only omits paths (the
 /// edge is left unparented) instead of refusing a projection that would
 /// otherwise succeed.
-fn node_paths(module: &InfinityModule, secrets: &[String]) -> NodePaths {
+///
+/// The JSON projection reuses these tables (R2-INF-IOP-01), so the two
+/// projections agree about an annotation subject's dotted path.
+pub(crate) fn node_paths(module: &InfinityModule, secrets: &[String]) -> NodePaths {
     let count = module.node_count();
     let mut paths = NodePaths {
         parents: vec![None; count],
@@ -851,7 +855,7 @@ fn node_paths(module: &InfinityModule, secrets: &[String]) -> NodePaths {
 /// climb is bounded by the node count: the canonical module is acyclic, so
 /// the bound only guards against a caller-built cycle reaching this
 /// function.
-fn node_path(paths: &NodePaths, id: NodeId) -> Option<String> {
+pub(crate) fn node_path(paths: &NodePaths, id: NodeId) -> Option<String> {
     let mut segments: Vec<&str> = Vec::new();
     let mut current = id;
     let mut base = None;

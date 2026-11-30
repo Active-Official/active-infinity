@@ -40,7 +40,7 @@ document covers the projections only.
 ## 1. Shared redacted tree
 
 Both projections render one intermediate tree, built by
-`interop::project_root`:
+`interop::project_envelope` (JSON, over `interop::prepare_projection`) and `interop::project_node_with` (Protobuf, via `protobuf::to_protobuf`):
 
 | Projected value | JSON | Protobuf field |
 |---|---|---|
@@ -178,7 +178,7 @@ Two limits are documented rather than hidden:
 
 ## 3. JSON
 
-`interop::to_redacted_json` and `to_redacted_json_pretty` return the root value.
+`interop::to_redacted_json` and `to_redacted_json_pretty` return an envelope object with four keys, always present and in this order: `value` (the projected root, `null` when there is none), `bindings` (projected bindings by redacted name, `{}` when there are none), `annotations` (one object per annotation, `[]` when there are none) and `provenance` (the projected provenance, `null` when there is none). Extensions are not carried (a consumer that needs them reads the Protobuf form).
 Properties consumers depend on:
 
 - deterministic output: canonical field order from the module, no maps with

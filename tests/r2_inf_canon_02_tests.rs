@@ -805,7 +805,7 @@ fn root_published_locator_literal_encodes_and_projects_to_the_marker() {
         let value: serde_json::Value =
             serde_json::from_str(&json).expect("the json projection parses");
         assert_eq!(
-            value["copy"],
+            value["value"]["copy"],
             serde_json::Value::String("***SECRET***".to_string()),
             "the projected `copy` value must be the marker, got {json}"
         );

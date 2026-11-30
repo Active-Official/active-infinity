@@ -111,9 +111,15 @@ fn a_secret_reached_through_metadata_is_still_redacted() {
             .any(|window| window == CANARY.as_bytes());
         assert!(!leaked, "{name} leaked a bound secret");
     }
-    // The bound secret is not part of the rendered root, so the projection
-    // omits it entirely; what matters is that its bytes never appear.
-    assert!(!json.contains("token"), "{json}");
+    // The bound secret now renders under its binding name as the marker
+    // (R2-INF-IOP-01); what matters is that its bytes never appear (the
+    // canary check above already proves that).
+    let value: serde_json::Value = serde_json::from_str(&json).expect("the json projection parses");
+    assert_eq!(
+        value["bindings"]["token"],
+        serde_json::Value::String("***SECRET***".to_string()),
+        "the bound secret must project as the marker under its binding name: {json}"
+    );
     // The address still comes from the image, and the projection is not one.
     assert!(validate(&image).is_ok());
     assert!(validate(json.as_bytes()).is_err());

@@ -41,6 +41,20 @@
 //! (15: the merge is clean pre-fix, so the "must conflict" assertion
 //! fails; 18-20: the ghost survives; 21: the merge is clean pre-fix);
 //! all 21 pass after the rework.
+//!
+//! Round-3 rework at main `55fa03e` (R2 review NOT CLEAN: Medium Alert 1):
+//! the exact-count accounting collected a sole orphaned candidate even
+//! when the deleted cone had no orphaned counterpart at all (left
+//! rebuilt the module without it) and the candidate was a pre-existing
+//! binding-only twin. `resolve_deleted_group` now preserves proven
+//! survivors -- candidates an all-sides-unchanged binding or annotation
+//! names, whose base target lies outside the union of every base cone
+//! in the group and survives only through metadata -- and collects the
+//! rest. Tests 22-24 are the reviewer's missing tests: 22 (rebuilt-left
+//! binding twin), 23 (annotation-only analogue), 24 (table twin bound
+//! by a child). Fail-before at `55fa03e`: tests 22-24 FAIL (clean with
+//! the binding/annotation silently dropped); all 24 pass after the
+//! rework.
 
 use active_infinity::{
     content_hash, decode, encode, merge, Annotation, AnnotationKind, InfinityModule, Inode, Merge,
@@ -645,6 +659,49 @@ fn leaf_with_twin() -> (InfinityModule, NodeId, NodeId) {
     (module, f, twin)
 }
 
+/// Left rebuilt WITHOUT any `f` arena node: only `g`, the binding-only
+/// `twin`, and the unchanged `b2 -> twin` binding.
+fn rebuilt_left_with_twin() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let g = module.push(Inode::Int(1));
+    let twin = module.push(Inode::Int(10));
+    let root = module.push(Inode::Table {
+        fields: vec![("g".to_string(), g)],
+    });
+    module.set_root(Some(root));
+    module.bind("b2", twin);
+    module
+}
+
+/// A module with a leaf field `f = 10` and a binding-only `Int(10)` node
+/// `twin` carrying an `Intent("keep")` annotation (no binding anywhere).
+/// Returns the module and the twin leaf.
+fn leaf_with_annotated_twin() -> (InfinityModule, NodeId) {
+    let mut module = InfinityModule::new();
+    let f = module.push(Inode::Int(10));
+    let g = module.push(Inode::Int(1));
+    let twin = module.push(Inode::Int(10));
+    let root = module.push(Inode::Table {
+        fields: vec![("f".to_string(), f), ("g".to_string(), g)],
+    });
+    module.set_root(Some(root));
+    module.annotate(twin, AnnotationKind::Intent("keep".into()));
+    (module, twin)
+}
+
+/// The annotated-twin module rebuilt WITHOUT any `f` arena node.
+fn rebuilt_left_with_annotated_twin() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let g = module.push(Inode::Int(1));
+    let twin = module.push(Inode::Int(10));
+    let root = module.push(Inode::Table {
+        fields: vec![("g".to_string(), g)],
+    });
+    module.set_root(Some(root));
+    module.annotate(twin, AnnotationKind::Intent("keep".into()));
+    module
+}
+
 #[test]
 fn binding_only_twin_leaf_conflicts_rather_than_guessing() {
     // ROUND-2 REWORK (R1 review Medium M2): the binding exclusion this
@@ -926,4 +983,120 @@ fn same_valued_leaf_twin_retarget_conflicts_rather_than_ghosting() {
             .all(|c| c.field == "<annotations>" || c.field == "<bindings>"),
         "no other conflict is at stake, got {conflicts:?}"
     );
+}
+
+#[test]
+fn rebuilt_left_binding_only_twin_is_preserved() {
+    // ROUND-3 REWORK (R2 review Medium Alert 1): base and right contain
+    // `f = Int(10)`, `g = Int(1)` and a binding-only `twin = Int(10)`
+    // with `b2 -> twin`; left is REBUILT with no `f` arena node at all
+    // (only `g`, `twin`, unchanged `b2 -> twin`). The deleted-`f` group
+    // has count=1 and the twin is the sole orphaned matching candidate,
+    // so the old exact-count accounting collected it and
+    // `reconcile_metadata` silently removed the unchanged `b2`. The
+    // twin is a proven survivor -- the all-sides-unchanged binding names
+    // a base node outside the union of the group's deleted cones, and
+    // that node survives only through the binding -- so the merge keeps
+    // `b2` and its `Int(10)` target. (Fail-before: clean with
+    // binding_b2=None and int10_count=0.)
+    let (base, _, _) = leaf_with_twin();
+    let left = rebuilt_left_with_twin();
+    let (right, _, _) = leaf_with_twin();
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert_eq!(int_at(&merged, &["g"]), 1);
+    let target = binding_target(&merged, "b2");
+    assert!(target.is_some(), "b2 must survive, got {target:?}");
+    assert!(
+        matches!(merged.get(target.unwrap()), Some(Inode::Int(10))),
+        "b2 must still target Int(10), got {:?}",
+        merged.get(target.unwrap())
+    );
+    assert_eq!(count_int(&merged, 10), 1);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn rebuilt_left_annotation_only_twin_is_preserved() {
+    // ROUND-3 REWORK (R2 review Medium Alert 1, annotation analogue):
+    // the twin carries an `Intent("keep")` annotation on all three
+    // sides and NO binding names it. Annotations use the same collection
+    // accounting (`reconcile_metadata` drops annotations naming orphaned
+    // non-live nodes), so the rebuilt-left shape silently dropped the
+    // unchanged annotation too. The annotation names a base node outside
+    // the deleted union that survives only through metadata, so it is a
+    // proven survivor and the merge keeps it with its `Int(10)` target.
+    // (Fail-before: clean with annotations=0 and int10_count=0.)
+    let (base, _) = leaf_with_annotated_twin();
+    let left = rebuilt_left_with_annotated_twin();
+    let (right, _) = leaf_with_annotated_twin();
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert_eq!(int_at(&merged, &["g"]), 1);
+    assert_eq!(merged.annotations().len(), 1);
+    let annotation = intent_annotation(&merged, "keep").expect("the Intent annotation survives");
+    assert!(
+        matches!(merged.get(annotation.node), Some(Inode::Int(10))),
+        "the annotation must still sit on Int(10), got {:?}",
+        merged.get(annotation.node)
+    );
+    assert_eq!(count_int(&merged, 10), 1);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn rebuilt_left_table_twin_bound_by_child_is_preserved() {
+    // ROUND-3 REWORK (table analogue of test 22): base and right contain
+    // `f = {x: 10}`, `g = 1` and a binding-only table `T = {x: 10}` with
+    // `b -> T.x`; left is REBUILT with no `f` node (only `g`, `T`,
+    // unchanged `b -> T.x`). The survivor's base counterpart is an
+    // ANCESTOR of the binding target (`T`, not `T.x`), so the union
+    // comparison must walk up from the base target to the cone that
+    // matches the candidate. (Fail-before: clean with binding_b=None and
+    // int10_count=0.)
+    let mk = || {
+        let mut module = InfinityModule::new();
+        let fx = module.push(Inode::Int(10));
+        let f = module.push(Inode::Table {
+            fields: vec![("x".to_string(), fx)],
+        });
+        let g = module.push(Inode::Int(1));
+        let tx = module.push(Inode::Int(10));
+        let t = module.push(Inode::Table {
+            fields: vec![("x".to_string(), tx)],
+        });
+        let root = module.push(Inode::Table {
+            fields: vec![("f".to_string(), f), ("g".to_string(), g)],
+        });
+        module.set_root(Some(root));
+        module.bind("b", tx);
+        let _ = t;
+        module
+    };
+    let base = mk();
+    let mut left = InfinityModule::new();
+    let g = left.push(Inode::Int(1));
+    let tx = left.push(Inode::Int(10));
+    let t = left.push(Inode::Table {
+        fields: vec![("x".to_string(), tx)],
+    });
+    let root = left.push(Inode::Table {
+        fields: vec![("g".to_string(), g)],
+    });
+    left.set_root(Some(root));
+    left.bind("b", tx);
+    let _ = t;
+    let right = mk();
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert_eq!(int_at(&merged, &["g"]), 1);
+    let target = binding_target(&merged, "b");
+    assert!(target.is_some(), "b must survive, got {target:?}");
+    assert!(
+        matches!(merged.get(target.unwrap()), Some(Inode::Int(10))),
+        "b must still target Int(10), got {:?}",
+        merged.get(target.unwrap())
+    );
+    assert_eq!(count_int(&merged, 10), 1);
+    assert_canonical(&merged);
 }

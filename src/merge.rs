@@ -54,7 +54,12 @@
 //! retargets. When more identical orphaned
 //! cones exist than deleted fields account for, and metadata names one
 //! of them, the merge reports `<annotations>` / `<bindings>` instead of
-//! guessing which cone was deleted. A node that still survives through
+//! guessing which cone was deleted. A sole orphaned candidate is
+//! collected only when no all-sides-unchanged metadata proves it is some
+//! other node (round-3 rework of the R2 review's Medium Alert 1): a
+//! binding or annotation naming a base node outside the union of every
+//! deleted cone of the group, surviving only through metadata, preserves
+//! its candidate instead of collecting it. A node that still survives through
 //! another field keeps its annotation or binding (the live-guard in
 //! `reconcile_metadata`). Free text in metadata is compared **redacted** (secret literals
 //! are replaced by the marker first), so a metadata comparison cannot be used
@@ -82,7 +87,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ir::{AnnotationKind, InfinityModule, Inode, NodeId, Provenance};
+use crate::ir::{Annotation, AnnotationKind, InfinityModule, Inode, NodeId, Provenance};
 use crate::layout::EncodeOpts;
 use crate::stream::merge_fragment;
 use crate::{decode, encode, encode_with, Error, Result};
@@ -562,6 +567,16 @@ struct RemapState {
     orphaned: BTreeSet<NodeId>,
 }
 
+/// One metadata triple offered as survivor evidence (R2-INF-MRG-01
+/// round 3): the node one binding name, or one annotation subject or
+/// constraint expression, names on each side. Grouped so
+/// `survivor_witness` stays under clippy's argument limit.
+struct SurvivorTriple {
+    base: NodeId,
+    left: NodeId,
+    right: NodeId,
+}
+
 /// One structural shape of deleted base cone (R2-INF-MRG-01).
 ///
 /// Deleted fields whose base cones are canonically structurally equal
@@ -575,6 +590,12 @@ struct DeletedGroup {
     /// A base node id whose cone the fragment holds, for the cheap
     /// prefilter that runs before any fragment is built.
     base_root: NodeId,
+    /// Every base node id whose cone the fragment holds (round-3 rework
+    /// of the R2 review's Medium Alert 1): the union of these cones is
+    /// what a base binding/annotation target is judged against, not the
+    /// representative `base_root` alone -- a target inside ANY of them
+    /// belongs to a deleted field.
+    base_roots: Vec<NodeId>,
     /// How many deleted fields share this cone structure.
     count: usize,
 }
@@ -1582,7 +1603,13 @@ impl Ctx<'_> {
     /// anyway. A deleted cone with no orphaned counterpart (the left
     /// side rebuilt the module without it) collects nothing, and its
     /// metadata -- now naming a node no field reaches, like the
-    /// binding-only node in the no-op guard -- is kept.
+    /// binding-only node in the no-op guard -- is kept. A sole orphaned
+    /// candidate is collected only when no all-sides-unchanged metadata
+    /// proves it is some other node (round-3 rework of the R2 review's
+    /// Medium Alert 1): a candidate an unchanged binding or annotation
+    /// names, whose base target lies outside the union of every base
+    /// cone in the group and survives only through metadata, is a
+    /// proven survivor and is preserved, not collected.
     ///
     /// Every fragment built and every comparison is charged to the merge
     /// work budget, so a hostile wide cone fails closed with `Limit`.
@@ -1601,17 +1628,34 @@ impl Ctx<'_> {
             let fragment = subtree_fragment(self.base, base_root)?;
             self.charge(fragment.node_count())?;
             match self.matching_group(&mut groups, &fragment)? {
-                Some(index) => groups[index].count += 1,
+                Some(index) => {
+                    groups[index].count += 1;
+                    groups[index].base_roots.push(base_root);
+                }
                 None => groups.push(DeletedGroup {
                     fragment,
                     base_root,
+                    base_roots: vec![base_root],
                     count: 1,
                 }),
             }
         }
+        // Group-independent survivor evidence, built once (round-3
+        // rework of the R2 review's Medium Alert 1): the nodes the base
+        // root still reaches through fields, and every base node's field
+        // parents (for walking up from a binding/annotation target to
+        // the cone that matches a candidate).
+        let base_live = self.field_reachable(self.base)?;
+        let base_parents = self.base_parent_map()?;
         let mut roots: Vec<NodeId> = Vec::new();
         for group in &groups {
-            roots.extend(self.resolve_deleted_group(group, &orphaned, conflicts)?);
+            roots.extend(self.resolve_deleted_group(
+                group,
+                &orphaned,
+                &base_live,
+                &base_parents,
+                conflicts,
+            )?);
         }
         roots.sort();
         roots.dedup();
@@ -1633,10 +1677,33 @@ impl Ctx<'_> {
     /// answer instead. The same removal closes Medium M1: with no
     /// "elsewhere" judgment left, no candidate can be judged against
     /// the wrong cone of a shared-shape group.
+    ///
+    /// Round-3 rework of the R2 review's Medium Alert 1: the accounting
+    /// above is NOT sufficient on its own. When the left side rebuilt
+    /// the module without the deleted cone, a pre-existing binding-only
+    /// cone with the same structure becomes the sole candidate, and
+    /// collecting it silently drops metadata unchanged on all three
+    /// sides. Before collecting on the `candidates.len() <= group.count`
+    /// path, `proven_survivors` therefore removes every candidate an
+    /// all-sides-unchanged binding or annotation proves is some other
+    /// node: the base target lies outside the union of EVERY base cone
+    /// in the group (not the representative alone), survives only
+    /// through metadata (it is not field-reachable in base), and its
+    /// cone -- and the right side's -- agrees structurally with the
+    /// candidate's. This is not the removed R1 exclusion restored: the
+    /// R1 rule fired on name equality alone, so a retargeted binding
+    /// excluded the true deleted cone; this rule additionally requires
+    /// the base target to be metadata-only and both other sides to
+    /// agree structurally, which is what keeps the M2 retargets
+    /// (tests 19/20) collecting. The excess path below is unchanged
+    /// and still fails closed whenever more candidates exist than
+    /// deleted fields account for.
     fn resolve_deleted_group(
         &self,
         group: &DeletedGroup,
         orphaned: &[NodeId],
+        base_live: &BTreeSet<NodeId>,
+        base_parents: &BTreeMap<NodeId, Vec<NodeId>>,
         conflicts: &mut ConflictSet,
     ) -> Result<Vec<NodeId>> {
         let base_node = self
@@ -1655,7 +1722,11 @@ impl Ctx<'_> {
             }
         }
         if candidates.len() <= group.count {
-            return Ok(candidates);
+            let survivors = self.proven_survivors(group, &candidates, base_live, base_parents)?;
+            return Ok(candidates
+                .into_iter()
+                .filter(|candidate| !survivors.contains(candidate))
+                .collect());
         }
         let (annotations_at_stake, bindings_at_stake) = self.metadata_names_cones(&candidates)?;
         if annotations_at_stake {
@@ -1665,6 +1736,222 @@ impl Ctx<'_> {
             conflicts.push("<bindings>".to_string(), ConflictKind::KindMismatch)?;
         }
         Ok(Vec::new())
+    }
+
+    /// The field-parent of every base node (R2-INF-MRG-01 round 3).
+    ///
+    /// Built once per deleted-field scan: the survivor check walks up
+    /// from a base binding/annotation target to the cone that matches a
+    /// candidate, and a node can have several field parents (shared
+    /// cones), so every parent is recorded. Every node and edge is
+    /// charged, like the other walks.
+    fn base_parent_map(&self) -> Result<BTreeMap<NodeId, Vec<NodeId>>> {
+        let mut parents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        for (index, node) in self.base.nodes().iter().enumerate() {
+            self.charge(1)?;
+            let id = NodeId(index as u32);
+            let children = node.children();
+            self.charge(children.len())?;
+            for child in children {
+                parents.entry(child).or_default().push(id);
+            }
+        }
+        Ok(parents)
+    }
+
+    /// Candidates that are proven survivors of this deleted group
+    /// (R2-INF-MRG-01 round 3, R2 review Medium Alert 1): an orphaned
+    /// left cone that an all-sides-unchanged binding or annotation
+    /// proves is some other node than the deleted field's leftover, so
+    /// collecting it would silently drop metadata unchanged on all three
+    /// sides.
+    ///
+    /// A candidate is a proven survivor when some metadata triple
+    /// witnesses it through `survivor_witness`: a binding name, or an
+    /// annotation subject or constraint expression, that names a node
+    /// inside the candidate's left cone, names a base node outside the
+    /// union of EVERY base cone in the group and not field-reachable in
+    /// base, and agrees structurally on the right side too. The union
+    /// (not the representative alone) is what keeps the M1 shape
+    /// collecting: with two identical deleted fields `f` and `h`, a
+    /// binding into `h.x` lies inside the union, so neither cone is a
+    /// survivor. The metadata-only condition is what keeps the M2
+    /// retargets collecting: their base targets live under a surviving
+    /// field, so the orphaned candidate is not needed to keep them.
+    /// Every fragment built and every comparison is charged to the
+    /// merge work budget, so a hostile annotation flood fails closed
+    /// with `Limit`.
+    fn proven_survivors(
+        &self,
+        group: &DeletedGroup,
+        candidates: &[NodeId],
+        base_live: &BTreeSet<NodeId>,
+        base_parents: &BTreeMap<NodeId, Vec<NodeId>>,
+    ) -> Result<BTreeSet<NodeId>> {
+        let mut deleted_union: BTreeSet<NodeId> = BTreeSet::new();
+        for base_root in &group.base_roots {
+            deleted_union.extend(self.cone_nodes(self.base, *base_root)?);
+        }
+        let base_bindings = binding_map(self.base)?;
+        let left_bindings = binding_map(self.left)?;
+        let right_bindings = binding_map(self.right)?;
+        let mut survivors: BTreeSet<NodeId> = BTreeSet::new();
+        for candidate in candidates {
+            let left_cone = self.cone_nodes(self.left, *candidate)?;
+            let candidate_fragment = subtree_fragment(self.left, *candidate)?;
+            for (name, left_target) in &left_bindings {
+                if !left_cone.contains(left_target) {
+                    continue;
+                }
+                let Some(base_target) = base_bindings.get(*name) else {
+                    continue;
+                };
+                let Some(right_target) = right_bindings.get(*name) else {
+                    continue;
+                };
+                if self.survivor_witness(
+                    &deleted_union,
+                    base_live,
+                    base_parents,
+                    &candidate_fragment,
+                    SurvivorTriple {
+                        base: *base_target,
+                        left: *left_target,
+                        right: *right_target,
+                    },
+                )? {
+                    survivors.insert(*candidate);
+                    break;
+                }
+            }
+            if survivors.contains(candidate) {
+                continue;
+            }
+            'annotations: for left_annotation in self.left.annotations() {
+                for left_anchor in annotation_anchors(left_annotation) {
+                    let Some(left_anchor) = left_anchor else {
+                        continue;
+                    };
+                    if !left_cone.contains(&left_anchor) {
+                        continue;
+                    }
+                    for base_annotation in self.base.annotations() {
+                        for base_anchor in annotation_anchors(base_annotation) {
+                            let Some(base_anchor) = base_anchor else {
+                                continue;
+                            };
+                            for right_annotation in self.right.annotations() {
+                                for right_anchor in annotation_anchors(right_annotation) {
+                                    let Some(right_anchor) = right_anchor else {
+                                        continue;
+                                    };
+                                    if self.survivor_witness(
+                                        &deleted_union,
+                                        base_live,
+                                        base_parents,
+                                        &candidate_fragment,
+                                        SurvivorTriple {
+                                            base: base_anchor,
+                                            left: left_anchor,
+                                            right: right_anchor,
+                                        },
+                                    )? {
+                                        survivors.insert(*candidate);
+                                        break 'annotations;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(survivors)
+    }
+
+    /// Whether one metadata triple proves `candidate_fragment`'s
+    /// candidate is a survivor (R2-INF-MRG-01 round 3, R2 review Medium
+    /// Alert 1). The triple names one node on each side: the base node
+    /// must lie outside the union of every base cone in the group and
+    /// must not be field-reachable in base (the value survives only
+    /// through metadata); the named sub-cones must agree structurally
+    /// on all three sides; and some ancestor-or-self of the base node
+    /// must have the candidate's whole cone (the base node itself when
+    /// the metadata names the candidate root, an ancestor when it names
+    /// a child of a table twin).
+    ///
+    /// The ancestor walk needs no union/liveness re-check: both sets
+    /// are descendant-closed, so an ancestor of an outside, non-live
+    /// node is outside and non-live too. A candidate with only partial
+    /// evidence -- a binding the right side retargeted or deleted, for
+    /// instance -- is NOT a proven survivor: the metadata plan has
+    /// already decided such a binding's fate (`TakeRight`/`Delete`/a
+    /// conflict), so collecting the cone cannot silently drop a binding
+    /// all three sides kept.
+    ///
+    /// Known residual (documented, not hidden): a left side that
+    /// deletes the field, destroys the genuine twin node entirely, and
+    /// retargets the binding onto the deleted leaf produces inputs
+    /// observationally identical to a genuine rebuilt-left survivor, so
+    /// no structural check can tell them apart and this rule preserves
+    /// the ghost there. That shape needs a deliberate double change
+    /// (drop the twin AND retarget); the fail-closed alternative --
+    /// conflicting on every survivor shape -- would refuse every
+    /// genuine rebuild, so preservation is the trade the reviewer
+    /// asked for ("preserve proven survivors").
+    fn survivor_witness(
+        &self,
+        deleted_union: &BTreeSet<NodeId>,
+        base_live: &BTreeSet<NodeId>,
+        base_parents: &BTreeMap<NodeId, Vec<NodeId>>,
+        candidate_fragment: &InfinityModule,
+        triple: SurvivorTriple,
+    ) -> Result<bool> {
+        if deleted_union.contains(&triple.base) {
+            return Ok(false);
+        }
+        if base_live.contains(&triple.base) {
+            return Ok(false);
+        }
+        let base_head = self
+            .base
+            .get(triple.base)
+            .ok_or(Error::NodeRef(triple.base.0))?;
+        let left_head = self
+            .left
+            .get(triple.left)
+            .ok_or(Error::NodeRef(triple.left.0))?;
+        let right_head = self
+            .right
+            .get(triple.right)
+            .ok_or(Error::NodeRef(triple.right.0))?;
+        if !same_shape_head(base_head, left_head) || !same_shape_head(right_head, left_head) {
+            return Ok(false);
+        }
+        let base_fragment = subtree_fragment(self.base, triple.base)?;
+        let left_fragment = subtree_fragment(self.left, triple.left)?;
+        if !self.same_cone(&base_fragment, &left_fragment)? {
+            return Ok(false);
+        }
+        let right_fragment = subtree_fragment(self.right, triple.right)?;
+        if !self.same_cone(&right_fragment, &left_fragment)? {
+            return Ok(false);
+        }
+        let mut stack = vec![triple.base];
+        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let ancestor_fragment = subtree_fragment(self.base, id)?;
+            if self.same_cone(&ancestor_fragment, candidate_fragment)? {
+                return Ok(true);
+            }
+            if let Some(parents) = base_parents.get(&id) {
+                stack.extend(parents.iter().copied());
+            }
+        }
+        Ok(false)
     }
 
     /// Whether left metadata names any node in any of `cones`
@@ -2118,6 +2405,17 @@ fn field_map(fields: &[(String, NodeId)]) -> Result<BTreeMap<&str, NodeId>> {
         .iter()
         .map(|(name, id)| (name.as_str(), *id))
         .collect())
+}
+
+/// The nodes one annotation names (R2-INF-MRG-01 round 3): its subject,
+/// and its constraint expression when it has one. A survivor witness may
+/// name the candidate through either.
+fn annotation_anchors(annotation: &Annotation) -> [Option<NodeId>; 2] {
+    let expr = match &annotation.kind {
+        AnnotationKind::Constraint { expr, .. } => Some(*expr),
+        _ => None,
+    };
+    [Some(annotation.node), expr]
 }
 
 fn binding_map(module: &InfinityModule) -> Result<BTreeMap<&str, NodeId>> {

@@ -343,14 +343,17 @@ fn a_misaligned_out_len_is_refused() {
 }
 
 #[test]
-fn success_reports_ok_after_a_failure() {
+fn success_preserves_the_failure_code() {
     let junk = [0xffu8; 8];
     // SAFETY: junk is readable.
     let status = unsafe { active_infinity_validate(junk.as_ptr(), junk.len()) };
     assert_eq!(status, -1);
     assert_ne!(last_error(), "infinity/ok");
 
-    // The output path is the one that used to keep the stale failure.
+    // R2-INF-FFI-01: the output path used to overwrite the failure code
+    // with "infinity/ok" on success, freeing the buffer a saved
+    // `last_error()` pointer names. A success now leaves the code alone,
+    // so the failure code survives the successful call.
     let good = vector("empty.ainf");
     let mut out = vec![0u8; good.len()];
     let mut out_len = out.len();
@@ -359,7 +362,7 @@ fn success_reports_ok_after_a_failure() {
         active_infinity_reencode(good.as_ptr(), good.len(), out.as_mut_ptr(), &mut out_len)
     };
     assert_eq!(status, 0, "{}", last_error());
-    assert_eq!(last_error(), "infinity/ok");
+    assert_eq!(last_error(), "infinity/magic");
 }
 
 #[test]
@@ -577,7 +580,8 @@ fn alloc_and_free_do_not_change_the_last_error() {
     // SAFETY: the pointer and length come from the allocation above.
     unsafe { active_infinity_free(pointer, 8) };
     assert_eq!(last_error(), "infinity/magic");
-    // A status-bearing call still reports its own result.
+    // A status-bearing call still reports its own result -- but a success
+    // leaves the code alone, so the failure code survives it (R2-INF-FFI-01).
     let bytes = vector("full.ainf");
     let mut out = vec![0u8; 64];
     // SAFETY: buffers follow the contract.
@@ -589,7 +593,7 @@ fn alloc_and_free_do_not_change_the_last_error() {
         )
     };
     assert_eq!(status, 0);
-    assert_eq!(last_error(), "infinity/ok");
+    assert_eq!(last_error(), "infinity/magic");
 }
 
 /// `validate_canonical` accepts every canonical vector, so the comparison with

@@ -299,12 +299,18 @@ pub fn merge(
                 // child name can fit the remaining budget where the
                 // longer parent name does not -- `redact_within` fails
                 // iff `cost > remaining`, `redaction_cost` scales with
-                // name length). The existing truncation handling below
-                // then stands the parent or swallows the same `Limit`
-                // exactly as before; any other error still propagates.
-                let initial_path = match ctx.field_label(name) {
-                    Ok(label) => label,
-                    Err(Error::Limit { .. }) => name.to_string(),
+                // name length). Round 2: the label computed below is
+                // REUSED for the parent push instead of calling
+                // `field_label(name)` a second time -- the second call
+                // charged the same redaction twice, and near the budget
+                // boundary it failed with `Limit`, which the fallback
+                // swallowed, silently dropping a real conflict into a
+                // `Clean` merge. Only the `Limit` arm keeps the
+                // historical second call (it fails the same way and is
+                // swallowed); any other error still propagates.
+                let (initial_path, initial_label_ok) = match ctx.field_label(name) {
+                    Ok(label) => (label, true),
+                    Err(Error::Limit { .. }) => (name.to_string(), false),
                     Err(error) => return Err(error),
                 };
                 let complete = match ctx.nested_conflicts(&initial_path, b, l, r, 0, &mut conflicts)
@@ -321,14 +327,32 @@ pub fn merge(
                     // conflicts stand alone — erroring here would
                     // discard a real conflict report for a merge whose
                     // conflicts are already established.
-                    match ctx.field_label(name) {
-                        Ok(label) => match conflicts.push(label, kind) {
+                    // R2-INF-MRG-04 (round 2): reuse the label computed
+                    // above instead of calling `field_label(name)` a
+                    // second time. The second call charged the same
+                    // redaction twice; near the budget boundary it
+                    // failed with `Limit` and was swallowed, so the
+                    // parent -- and with it the whole conflict -- was
+                    // silently dropped. Only when the initial call
+                    // itself returned `Limit` (raw-name arm) does the
+                    // fallback keep its historical second call, which
+                    // fails the same way and is swallowed.
+                    if initial_label_ok {
+                        match conflicts.push(initial_path, kind) {
                             Ok(()) => {}
                             Err(Error::Limit { .. }) => {}
                             Err(error) => return Err(error),
-                        },
-                        Err(Error::Limit { .. }) => {}
-                        Err(error) => return Err(error),
+                        }
+                    } else {
+                        match ctx.field_label(name) {
+                            Ok(label) => match conflicts.push(label, kind) {
+                                Ok(()) => {}
+                                Err(Error::Limit { .. }) => {}
+                                Err(error) => return Err(error),
+                            },
+                            Err(Error::Limit { .. }) => {}
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
             }

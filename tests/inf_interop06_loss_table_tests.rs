@@ -59,10 +59,13 @@ fn env_module(name: &str, default: Option<Inode>) -> InfinityModule {
     module
 }
 
-/// Parse the redacted JSON projection and hand back its JSON value.
+/// Parse the redacted JSON projection and hand back the ROOT value, under
+/// the envelope's `value` key (R2-INF-IOP-01).
 fn projected(module: &InfinityModule) -> serde_json::Value {
     let json = to_redacted_json(module).expect("a legal module must project");
-    serde_json::from_str(&json).expect("the projection must be valid JSON")
+    let value: serde_json::Value =
+        serde_json::from_str(&json).expect("the projection must be valid JSON");
+    value["value"].clone()
 }
 
 /// The W4 reproduction, shape and all: an Env without a default renders
@@ -72,8 +75,8 @@ fn env_without_default_renders_name_only() {
     let module = env_module("HOME", None);
     assert_eq!(
         to_redacted_json(&module).expect("a legal module must project"),
-        "{\"$env\":\"HOME\"}",
-        "Env-without-default must keep rendering exactly as today"
+        "{\"value\":{\"$env\":\"HOME\"},\"bindings\":{},\"annotations\":[],\"provenance\":null}",
+        "Env-without-default must keep rendering exactly as today, nested under value"
     );
 }
 
@@ -114,7 +117,7 @@ fn env_with_secret_default_redacts_to_marker() {
         "a secret default must never reach the projection: {json}"
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&json).expect("valid JSON"),
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid JSON")["value"],
         serde_json::json!({ "$env": "TOKEN", "default": SECRET_MARKER }),
         "a secret default must project as the marker"
     );
@@ -142,7 +145,7 @@ fn env_with_secret_ref_default_redacts_to_marker() {
         "a SecretRef default must not leak its locator: {json}"
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&json).expect("valid JSON"),
+        serde_json::from_str::<serde_json::Value>(&json).expect("valid JSON")["value"],
         serde_json::json!({ "$env": "TOKEN", "default": SECRET_MARKER }),
         "a SecretRef default must project as the marker"
     );
@@ -272,11 +275,12 @@ fn semantic_tag_is_dropped_inner_projects() {
     );
 }
 
-/// The JSON envelope is the root value only: bindings, annotations,
-/// provenance and extensions never appear in it, however canary-laden
-/// they are. (Protobuf carries them; JSON does not -- loss-table row.)
+/// The JSON envelope carries the root value, the bindings, the annotations
+/// and the provenance (R2-INF-IOP-01): only extensions stay out, however
+/// canary-laden they are. (Protobuf carries them too; the loss-table row
+/// now reads "extensions only".)
 #[test]
-fn json_envelope_is_root_only() {
+fn json_envelope_carries_value_bindings_annotations_provenance() {
     let mut module = InfinityModule::new();
     let value = module.push(Inode::Str("v".into()));
     let bound = module.push(Inode::Str("bound-canary".into()));
@@ -296,22 +300,44 @@ fn json_envelope_is_root_only() {
         }],
     }));
     let json = to_redacted_json(&module).expect("a legal module must project");
+    let value = serde_json::from_str::<serde_json::Value>(&json).expect("valid JSON");
     assert_eq!(
-        json, "\"v\"",
-        "JSON must be the root value and nothing else"
+        value["value"],
+        serde_json::json!("v"),
+        "the root value nests under value: {json}"
     );
-    for canary in [
-        "bound-canary",
-        "annotation-canary",
-        "extension-canary",
-        "provenance-canary",
-        "entry-canary",
-    ] {
-        assert!(
-            !json.contains(canary),
-            "JSON envelope leaked {canary}: {json}"
-        );
-    }
+    assert_eq!(
+        value["bindings"]["bound"],
+        serde_json::json!("bound-canary"),
+        "the binding survives under its name: {json}"
+    );
+    let annotations = value["annotations"]
+        .as_array()
+        .expect("annotations is an array");
+    assert_eq!(
+        annotations.len(),
+        1,
+        "the one annotation must survive: {json}"
+    );
+    assert_eq!(
+        annotations[0]["text"],
+        serde_json::json!("annotation-canary"),
+        "the annotation text survives: {json}"
+    );
+    assert_eq!(
+        value["provenance"]["producer"],
+        serde_json::json!("provenance-canary"),
+        "the provenance producer survives: {json}"
+    );
+    assert_eq!(
+        value["provenance"]["entries"]["k"],
+        serde_json::json!("entry-canary"),
+        "the provenance entry survives: {json}"
+    );
+    assert!(
+        !json.contains("extension-canary"),
+        "JSON envelope leaked an extension: {json}"
+    );
 }
 
 /// The `active-core` bridge drops provenance and extensions entirely:

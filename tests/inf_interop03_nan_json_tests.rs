@@ -44,11 +44,14 @@ fn array_module(values: Vec<Inode>) -> InfinityModule {
     module
 }
 
-/// Parse the projection and hand back its JSON value; the projection must
-/// always be valid JSON, tagged floats included.
+/// Parse the projection and hand back the ROOT value, under the envelope's
+/// `value` key (R2-INF-IOP-01); the projection must always be valid JSON,
+/// tagged floats included.
 fn projected(module: &InfinityModule) -> serde_json::Value {
     let json = to_redacted_json(module).expect("a legal module must project");
-    serde_json::from_str(&json).expect("the projection must be valid JSON")
+    let value: serde_json::Value =
+        serde_json::from_str(&json).expect("the projection must be valid JSON");
+    value["value"].clone()
 }
 
 /// A rendered float tag must be exactly `{"$float": "<class>"}`: one key,
@@ -63,7 +66,9 @@ fn assert_float_tag(value: &serde_json::Value, expected: &str) {
 
 /// W4's reproduction, extended to all three non-finite classes: the root
 /// `[Float(NaN), Float(+inf), Float(-inf)]` rendered as `[null,null,null]`.
-/// It must now render as three tagged objects, with no `null` anywhere.
+/// It must now render as three tagged objects, with no `null` in the value
+/// array (the envelope's `provenance` key is `null` by design when there
+/// is none).
 #[test]
 fn probe_json_nan_no_longer_null() {
     let module = array_module(vec![
@@ -71,13 +76,12 @@ fn probe_json_nan_no_longer_null() {
         Inode::Float(f64::INFINITY),
         Inode::Float(f64::NEG_INFINITY),
     ]);
-    let raw = to_redacted_json(&module).expect("a legal module must project");
-    assert!(
-        !raw.contains("null"),
-        "no non-finite float may render as null; got {raw}"
-    );
     let value = projected(&module);
     let items = value.as_array().expect("the root is an array");
+    assert!(
+        items.iter().all(|item| !item.is_null()),
+        "no non-finite float may render as null; got {value}"
+    );
     assert_eq!(items.len(), 3, "all three floats must survive, got {value}");
     assert_float_tag(&items[0], "NaN");
     assert_float_tag(&items[1], "Infinity");
@@ -131,7 +135,8 @@ fn probe_json_real_null_still_null() {
     let module = array_module(vec![Inode::Null, Inode::Float(f64::NAN)]);
     let raw = to_redacted_json(&module).expect("a legal module must project");
     assert_eq!(
-        raw, "[null,{\"$float\":\"NaN\"}]",
+        raw,
+        "{\"value\":[null,{\"$float\":\"NaN\"}],\"bindings\":{},\"annotations\":[],\"provenance\":null}",
         "a real null stays null next to a tagged NaN; got {raw}"
     );
 }
@@ -218,8 +223,17 @@ fn probe_json_pretty_tags_non_finite_floats() {
         pretty.contains("\"$float\": \"NaN\"") && pretty.contains("\"$float\": \"-Infinity\""),
         "the pretty printer must tag both classes; got {pretty}"
     );
+    // The envelope's `provenance` key is `null` by design when there is
+    // none, so the no-null check reads the parsed value array, not the raw
+    // string.
+    let pretty_value: serde_json::Value =
+        serde_json::from_str(&pretty).expect("the pretty projection must be valid JSON");
     assert!(
-        !pretty.contains("null"),
+        pretty_value["value"]
+            .as_array()
+            .expect("the root is an array")
+            .iter()
+            .all(|item| !item.is_null()),
         "no non-finite float may render as null; got {pretty}"
     );
 }

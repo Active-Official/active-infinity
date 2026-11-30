@@ -1170,7 +1170,7 @@ fn json_projection_keeps_a_builtin_unit_name_verbatim() {
     assert_eq!(
         active_infinity::interop::to_redacted_json(&module)
             .expect("a built-in unit plus a secret substring must project"),
-        r#"{"quantity":{"value":1,"unit":"seconds"},"secret":"***SECRET***"}"#
+        r#"{"value":{"quantity":{"value":1,"unit":"seconds"},"secret":"***SECRET***"},"bindings":{},"annotations":[],"provenance":null}"#
     );
     let protobuf = active_infinity::to_protobuf(&module)
         .expect("a built-in unit plus a secret substring must project");
@@ -1263,7 +1263,7 @@ fn json_projection_keeps_a_redacted_nonempty_named_unit() {
     assert_eq!(
         active_infinity::interop::to_redacted_json(&module)
             .expect("a redaction that leaves a usable unit name must project"),
-        r#"{"quantity":{"value":1,"unit":"x"},"secret":""}"#
+        r#"{"value":{"quantity":{"value":1,"unit":"x"},"secret":""},"bindings":{},"annotations":[],"provenance":null}"#
     );
     active_infinity::to_protobuf(&module)
         .expect("a redaction that leaves a usable unit name must project");

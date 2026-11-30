@@ -601,7 +601,7 @@ mod bridge {
     /// it.
     pub fn to_active_core(module: &InfinityModule) -> Result<CoreModule> {
         // A hand-built module is arbitrary input: validate its structure
-        // first, exactly as `project_root` does — otherwise a named unit
+        // first, exactly as `prepare_projection` does — otherwise a named unit
         // spelling a built-in (`Named("seconds")`) would lower to
         // `CoreUnit::Custom("seconds")` with no tripwire (F1, INF-UNIT-03
         // §4.7). The same call also refuses every other structurally
@@ -1130,14 +1130,32 @@ impl Drop for Projected {
     }
 }
 
-/// Project a module's root value with every secret redacted.
+/// The shared preparation for one JSON projection: the canonical-redacted
+/// module plus its secret tables and the ONE shared node/redaction/byte
+/// budget for the whole projection.
 ///
-/// A projection walks the graph iteratively (INF-INTEROP-08), so a module with cycles or
-/// dangling references is refused instead of risking the stack. The Protobuf
-/// projection starts from [`project_node_with`] because it already holds the
-/// secret table and the encoded image.
+/// `to_protobuf` keeps the same discipline on its side (one budget for the
+/// root and every binding); the JSON envelope shares it across the root
+/// value, every binding and every annotation, so a binding aliasing the
+/// root's DAG cannot spend a second allowance (R2-INF-IOP-01).
 #[cfg(feature = "json")]
-pub(crate) fn project_root(module: &InfinityModule) -> Result<Projected> {
+struct PreparedProjection {
+    canonical: InfinityModule,
+    secrets: Vec<String>,
+    hash_secrets: Vec<Vec<u8>>,
+    placeholder: &'static str,
+    budget: usize,
+    redaction: usize,
+    bytes: usize,
+}
+
+/// Canonicalize + validate + collect the secret tables for one projection.
+///
+/// This is the setup the root-only projection always did; the envelope
+/// reuses it so the root, the bindings and the annotations cannot drift
+/// apart (same canonical module, same secrets, same budgets).
+#[cfg(feature = "json")]
+fn prepare_projection(module: &InfinityModule) -> Result<PreparedProjection> {
     // Project the *canonical* module, exactly as the protobuf path does.
     // The module is redacted in memory first (R2-INF-CANON-02, Option A):
     // the canonical encode refuses a whole secret used as a structural
@@ -1153,21 +1171,308 @@ pub(crate) fn project_root(module: &InfinityModule) -> Result<Projected> {
     module.validate_structure(u32::MAX as u64, crate::layout::Limits::default().max_depth)?;
     let secrets = secret_texts(module);
     let hash_secrets = secret_bytes(module);
-    let mut budget = 0usize;
-    let mut redaction = PROJECTION_REDACTION_BUDGET;
-    let mut bytes = PROJECTION_BYTES;
     let placeholder = hiding_placeholder(&secrets);
-    build_projected(
-        module,
-        module.root(),
-        &secrets,
-        &hash_secrets,
+    Ok(PreparedProjection {
+        canonical,
+        secrets,
+        hash_secrets,
         placeholder,
-        0,
-        &mut budget,
-        &mut redaction,
-        &mut bytes,
-    )
+        budget: 0,
+        redaction: PROJECTION_REDACTION_BUDGET,
+        bytes: PROJECTION_BYTES,
+    })
+}
+
+#[cfg(feature = "json")]
+impl PreparedProjection {
+    /// Project the module root (`Null` when there is none).
+    fn root(&mut self) -> Result<Projected> {
+        build_projected(
+            &self.canonical,
+            self.canonical.root(),
+            &self.secrets,
+            &self.hash_secrets,
+            self.placeholder,
+            0,
+            &mut self.budget,
+            &mut self.redaction,
+            &mut self.bytes,
+        )
+    }
+
+    /// Project one node with the shared tables and budgets.
+    fn node(&mut self, id: NodeId) -> Result<Projected> {
+        project_node_with(
+            &self.canonical,
+            id,
+            &self.secrets,
+            &self.hash_secrets,
+            self.placeholder,
+            &mut self.budget,
+            &mut self.redaction,
+            &mut self.bytes,
+        )
+    }
+}
+
+/// Project a module as the redacted JSON envelope (R2-INF-IOP-01).
+///
+/// The top-level object always carries the same four keys, in this order:
+/// `value` (the projected root, JSON `null` when there is none),
+/// `bindings` (projected bindings by redacted name, `{}` when there are
+/// none), `annotations` (one object per annotation, `[]` when there are
+/// none) and `provenance` (the projected provenance, JSON `null` when
+/// there is none). Extensions are NOT carried (out of scope for the fix).
+///
+/// Redaction mirrors [`crate::protobuf::to_protobuf`] on the same
+/// canonical-redacted module: bindings project through
+/// [`project_node_with`] with the one shared budget, binding names redact
+/// with [`redact_within`] (two names redacting to one key are refused,
+/// same message as the protobuf projection), annotations mirror
+/// `encode_annotation` (subject dotted path via
+/// [`crate::protobuf::node_paths`]/[`crate::protobuf::node_path`], kind
+/// text redacted whole-value), and provenance goes through the existing
+/// [`provenance_json_for`] path. The path tables keep their own fresh
+/// redaction budget, exactly as the protobuf projection does, so path
+/// work can never starve the value projection's redaction.
+#[cfg(feature = "json")]
+pub(crate) fn project_envelope(module: &InfinityModule) -> Result<Projected> {
+    let mut prepared = prepare_projection(module)?;
+    let value = prepared.root()?;
+    // Bindings, in canonical (sorted, redacted-name) order -- the same
+    // determinism rule the root record applies to its fields. The names
+    // are redacted against the shared budget, and two names redacting to
+    // one key are refused rather than merged, exactly as the protobuf
+    // projection refuses them. (In practice the canonical redaction has
+    // already disambiguated such a pair with a `~2` suffix, so this is
+    // defense-in-depth; see the checks log.)
+    let bindings_in: Vec<(String, NodeId)> = prepared.canonical.bindings().to_vec();
+    let mut bindings: Vec<(String, Projected)> = Vec::with_capacity(bindings_in.len());
+    for (name, id) in &bindings_in {
+        let projected = prepared.node(*id)?;
+        let redacted = redact_within(name, &prepared.secrets, &mut prepared.redaction)?;
+        bindings.push((redacted, projected));
+    }
+    bindings.sort_by(|a, b| a.0.cmp(&b.0));
+    if bindings.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(Error::Encode("two binding names redact to the same key"));
+    }
+    // Annotations, in `module.annotations()` order, with subject paths
+    // from the same tables the protobuf projection uses.
+    let paths = crate::protobuf::node_paths(&prepared.canonical, &prepared.secrets);
+    let annotations_in: Vec<crate::ir::Annotation> = prepared.canonical.annotations().to_vec();
+    let mut annotations: Vec<Projected> = Vec::with_capacity(annotations_in.len());
+    for annotation in &annotations_in {
+        annotations.push(annotation_to_projected(
+            annotation,
+            &paths,
+            &prepared.secrets,
+            &mut prepared.redaction,
+        )?);
+    }
+    // Provenance, through the existing `provenance_json_for` path. That
+    // helper returns `None` both when the module has no provenance and
+    // when a redacted-key collision refuses the projection; the absence
+    // case is distinguished here, so a collision is a loud refusal
+    // instead of a silent `null`.
+    let provenance = match prepared.canonical.provenance() {
+        None => Projected::Null,
+        Some(_) => match provenance_json_for(&prepared.canonical) {
+            Some(value) => value_to_projected(value),
+            None => {
+                return Err(Error::Encode("two provenance keys redact to the same key"));
+            }
+        },
+    };
+    Ok(Projected::Record(vec![
+        ("value".to_string(), value),
+        ("bindings".to_string(), Projected::Record(bindings)),
+        ("annotations".to_string(), Projected::Array(annotations)),
+        ("provenance".to_string(), provenance),
+    ]))
+}
+
+/// One annotation as a JSON object (R2-INF-IOP-01), mirroring
+/// `protobuf::encode_annotation`.
+///
+/// Shape: `{"node": <dotted path, or "@node[N]" when the subject has
+/// none>, "kind": "intent", "text": <redacted>}` /
+/// `{"node": ..., "kind": "constraint", "source": <redacted>, "expr": <node index>,
+/// "expr_path": <dotted path, omitted when the expr has none>}` /
+/// `{"node": ..., "kind": "ai_immutable", "flag": true|false}`.
+/// The subject's dotted path is the protobuf path ("" is the module root);
+/// the kind text redacts whole-value, so a secret-bearing text becomes the
+/// marker instead of leaking in part.
+#[cfg(feature = "json")]
+fn annotation_to_projected(
+    annotation: &crate::ir::Annotation,
+    paths: &crate::protobuf::NodePaths,
+    secrets: &[String],
+    redaction: &mut usize,
+) -> Result<Projected> {
+    let node = match crate::protobuf::node_path(paths, annotation.node) {
+        Some(path) => Projected::Text(path),
+        None => Projected::Text(format!("@node[{}]", annotation.node.0)),
+    };
+    let mut fields = vec![("node".to_string(), node)];
+    match &annotation.kind {
+        AnnotationKind::Intent(text) => {
+            fields.push(("kind".to_string(), Projected::Text("intent".to_string())));
+            fields.push((
+                "text".to_string(),
+                Projected::Text(redacted_value_within(text, secrets, redaction)?),
+            ));
+        }
+        AnnotationKind::Constraint { source, expr } => {
+            fields.push((
+                "kind".to_string(),
+                Projected::Text("constraint".to_string()),
+            ));
+            fields.push((
+                "source".to_string(),
+                Projected::Text(redacted_value_within(source, secrets, redaction)?),
+            ));
+            fields.push(("expr".to_string(), Projected::Int(expr.index() as i64)));
+            if let Some(path) = crate::protobuf::node_path(paths, *expr) {
+                fields.push(("expr_path".to_string(), Projected::Text(path)));
+            }
+        }
+        AnnotationKind::AiImmutable(flag) => {
+            fields.push((
+                "kind".to_string(),
+                Projected::Text("ai_immutable".to_string()),
+            ));
+            fields.push(("flag".to_string(), Projected::Bool(*flag)));
+        }
+    }
+    Ok(Projected::Record(fields))
+}
+
+/// Convert a `serde_json::Value` into a `Projected` tree (R2-INF-IOP-01).
+///
+/// The one exception to "no whole-tree `serde_json::Value`"
+/// (INF-INTEROP-08): provenance already projects through
+/// [`provenance_json_for`], which returns a `Value`, so the envelope
+/// converts that value instead of rebuilding the provenance projection.
+/// The conversion is iterative -- an explicit frame stack replaces
+/// recursion, so a deep provenance value cannot overflow the stack the
+/// way a recursive converter could. Numbers keep their JSON kind: an
+/// integer that fits `i64` stays an integer, a larger unsigned integer
+/// becomes a float (provenance timestamps are `u64` but fit in practice).
+#[cfg(feature = "json")]
+fn value_to_projected(value: serde_json::Value) -> Projected {
+    enum Frame {
+        Array {
+            rest: Vec<serde_json::Value>,
+            done: Vec<Projected>,
+        },
+        Object {
+            rest: Vec<(String, serde_json::Value)>,
+            key: Option<String>,
+            done: Vec<(String, Projected)>,
+        },
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut next: Option<serde_json::Value> = Some(value);
+    let mut pending: Option<Projected> = None;
+    loop {
+        if let Some(current) = next.take() {
+            match current {
+                serde_json::Value::Array(items) => {
+                    let mut rest = items;
+                    rest.reverse();
+                    stack.push(Frame::Array {
+                        rest,
+                        done: Vec::new(),
+                    });
+                }
+                serde_json::Value::Object(map) => {
+                    let mut rest: Vec<(String, serde_json::Value)> = map.into_iter().collect();
+                    rest.reverse();
+                    stack.push(Frame::Object {
+                        rest,
+                        key: None,
+                        done: Vec::new(),
+                    });
+                }
+                scalar => {
+                    pending = Some(scalar_to_projected(scalar));
+                }
+            }
+            continue;
+        }
+        let Some(frame) = stack.pop() else {
+            return pending.expect("value_to_projected always produces one projection");
+        };
+        match frame {
+            Frame::Array { mut rest, mut done } => {
+                if let Some(value) = pending.take() {
+                    done.push(value);
+                }
+                match rest.pop() {
+                    Some(child) => {
+                        stack.push(Frame::Array { rest, done });
+                        next = Some(child);
+                    }
+                    None => pending = Some(Projected::Array(done)),
+                }
+            }
+            Frame::Object {
+                mut rest,
+                mut key,
+                mut done,
+            } => {
+                if let Some(value) = pending.take() {
+                    let key = key
+                        .take()
+                        .expect("an Object frame with a pending child always holds its key");
+                    done.push((key, value));
+                }
+                match rest.pop() {
+                    Some((child_key, child)) => {
+                        stack.push(Frame::Object {
+                            rest,
+                            key: Some(child_key),
+                            done,
+                        });
+                        next = Some(child);
+                    }
+                    None => pending = Some(Projected::Record(done)),
+                }
+            }
+        }
+    }
+}
+
+/// One JSON scalar as a [`Projected`] leaf; composites are handled by
+/// [`value_to_projected`]'s frame stack, never here.
+#[cfg(feature = "json")]
+fn scalar_to_projected(value: serde_json::Value) -> Projected {
+    match value {
+        serde_json::Value::Null => Projected::Null,
+        serde_json::Value::Bool(flag) => Projected::Bool(flag),
+        serde_json::Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                Projected::Int(int)
+            } else if let Some(uint) = number.as_u64() {
+                if uint <= i64::MAX as u64 {
+                    Projected::Int(uint as i64)
+                } else {
+                    Projected::Float(uint as f64)
+                }
+            } else {
+                Projected::Float(
+                    number
+                        .as_f64()
+                        .expect("a JSON number is always representable as f64"),
+                )
+            }
+        }
+        serde_json::Value::String(text) => Projected::Text(text),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            unreachable!("composites never reach scalar_to_projected")
+        }
+    }
 }
 
 /// The module's secret literals, for a caller that projects many nodes.
@@ -2595,7 +2900,7 @@ mod projection {
     ///
     /// | Source | What the projection carries | What is lost |
     /// | --- | --- | --- |
-    /// | Envelope | the root value only | bindings, annotations, provenance, extensions, content hash and image size: a consumer that needs the metadata reads the Protobuf form |
+    /// | Envelope | `{"value": <root>, "bindings": {...}, "annotations": [...], "provenance": {...} | null}` — the root value plus bindings, annotations and provenance, redacted with the same rules as the Protobuf form (R2-INF-IOP-01); all four keys are always present (`value` is `null` with no root, `bindings` is `{}` with none, `annotations` is `[]` with none, `provenance` is `null` with none) | extensions, content hash and image size: a consumer that needs those reads the Protobuf form |
     /// | Data key starting with `$` | the key, escaped by doubling (`$env` becomes `$$env`) | the unescaped spelling: markers (`$env`, `$expr`, `$float`, `$active.blob`) are reserved, so data can never impersonate one |
     ///
     /// ## Protobuf only (`to_protobuf`)
@@ -2661,7 +2966,8 @@ mod projection {
     /// # Example
     ///
     /// An `Env` with a default renders the default as a nested projected
-    /// value; without one it renders exactly as it always has:
+    /// value; without one the `Env` object has no `default` key. Either way
+    /// the `Env` object is the envelope's `value` (R2-INF-IOP-01):
     ///
     /// ```
     /// use active_infinity::{InfinityModule, Inode};
@@ -2676,7 +2982,7 @@ mod projection {
     /// module.set_root(Some(env));
     /// assert_eq!(
     ///     to_redacted_json(&module).unwrap(),
-    ///     r#"{"$env":"HOME","default":"/home/dave"}"#
+    ///     r#"{"value":{"$env":"HOME","default":"/home/dave"},"bindings":{},"annotations":[],"provenance":null}"#
     /// );
     ///
     /// let mut plain = InfinityModule::new();
@@ -2687,19 +2993,19 @@ mod projection {
     /// plain.set_root(Some(env));
     /// assert_eq!(
     ///     to_redacted_json(&plain).unwrap(),
-    ///     r#"{"$env":"HOME"}"#
+    ///     r#"{"value":{"$env":"HOME"},"bindings":{},"annotations":[],"provenance":null}"#
     /// );
     /// ```
     pub fn to_redacted_json(module: &InfinityModule) -> Result<String> {
         let mut out = String::new();
-        write_json(&project_root(module)?, false, &mut out);
+        write_json(&project_envelope(module)?, false, &mut out);
         Ok(out)
     }
 
     /// Pretty-printed form of [`to_redacted_json`].
     pub fn to_redacted_json_pretty(module: &InfinityModule) -> Result<String> {
         let mut out = String::new();
-        write_json(&project_root(module)?, true, &mut out);
+        write_json(&project_envelope(module)?, true, &mut out);
         Ok(out)
     }
 

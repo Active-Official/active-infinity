@@ -1031,7 +1031,7 @@ forwarded unchanged.
 
 | Code | Condition |
 |------|-----------|
-| `infinity/ok` | the last call on this thread succeeded |
+| `infinity/ok` | no failing call has occurred on this thread yet |
 | `infinity/null-input` | a null input pointer with a non-zero length |
 | `infinity/null-output` | a null mandatory output pointer |
 | `infinity/null-name` | a null module name |

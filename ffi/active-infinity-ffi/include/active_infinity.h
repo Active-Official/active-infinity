@@ -12,12 +12,15 @@
  *   `wasm32-unknown-unknown`, a panic traps the instance instead of returning
  *   -3, so a host must treat a trap as a failed call.
  * - After a call that reports a status, active_infinity_last_error() gives the
- *   stable `infinity/...` code for the calling thread (`infinity/ok` on
- *   success). `active_infinity_alloc` and `active_infinity_free` never change
- *   it: they are allocation primitives, and a binding may free an internal
- *   buffer between a failed call and its read of the code.
+ *   stable `infinity/...` code for the calling thread: the code of the last
+ *   failing call, or `infinity/ok` before any failing call on the thread.
+ *   A successful call never changes it. `active_infinity_alloc` and
+ *   `active_infinity_free` never change it either: they are allocation
+ *   primitives, and a binding may free an internal buffer between a failed
+ *   call and its read of the code.
  *   Copy the string immediately: the pointer is owned by the library and is
- *   released by the next call on that thread. Never keep it.
+ *   released by the next FAILING call on that thread. Never keep it across
+ *   a call that can fail.
  * - Output functions take `out` and `out_len`. On entry `*out_len` is the
  *   capacity of `out`; on success it is the bytes written; on -2 it is the
  *   required size. `out_len` must be aligned for `size_t`; a misaligned pointer

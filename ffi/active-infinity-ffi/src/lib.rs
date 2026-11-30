@@ -143,6 +143,15 @@ pub const EXPORTS: &[&str] = &[
     "active_infinity_redacted_json",
 ];
 
+/// Record a failure code for this thread.
+///
+/// Called ONLY on failure paths (and the panic paths, which report
+/// `infinity/panic`): a success never calls this. Replacing the
+/// thread-local `CString` drops the previous one, freeing the buffer a
+/// previously returned `last_error()` pointer names -- so a success that
+/// reset the code to ok here made a saved failure pointer dangle
+/// (R2-INF-FFI-01). The slot therefore changes only on a failing call,
+/// and reads `"infinity/ok"` until the first failure on the thread.
 fn set_error(code: &str) {
     let text = CString::new(code.replace('\0', " ")).unwrap_or_else(|_| {
         CString::new("infinity/error").expect("static fallback must not contain NUL")
@@ -194,7 +203,6 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
     // SAFETY: writing the required size is always allowed.
     unsafe { *out_len = bytes.len() };
     if bytes.is_empty() {
-        set_error("infinity/ok");
         return OK;
     }
     if out.is_null() || capacity < bytes.len() {
@@ -203,7 +211,6 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
     }
     // SAFETY: the caller guarantees `out` has `capacity` writable bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
-    set_error("infinity/ok");
     OK
 }
 
@@ -542,10 +549,7 @@ pub unsafe extern "C" fn active_infinity_validate(ptr: *const u8, len: usize) ->
             return INVALID;
         };
         match validate(bytes) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -573,10 +577,7 @@ pub unsafe extern "C" fn active_infinity_validate_canonical(ptr: *const u8, len:
             return INVALID;
         };
         match validate_canonical(bytes, active_infinity::Limits::default()) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -728,7 +729,6 @@ pub unsafe extern "C" fn active_infinity_limits_default(limits: *mut ActiveInfin
         unsafe {
             *limits = limits_to_ffi(&Limits::default());
         }
-        set_error("infinity/ok");
         OK
     })
 }
@@ -762,10 +762,7 @@ pub unsafe extern "C" fn active_infinity_validate_with_limits(
         // SAFETY: forwarded caller contract.
         let limits = unsafe { limits_or_default(limits) };
         match validate_canonical(bytes, limits) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -856,7 +853,6 @@ pub unsafe extern "C" fn active_infinity_content_hash(
             Ok(hash) => {
                 // SAFETY: the caller guarantees 32 writable bytes.
                 unsafe { std::ptr::copy_nonoverlapping(hash.as_ptr(), out32, 32) };
-                set_error("infinity/ok");
                 OK
             }
             Err(error) => {

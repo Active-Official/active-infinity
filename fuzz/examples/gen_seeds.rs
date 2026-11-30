@@ -251,7 +251,6 @@ fn main() {
     let module = decode(&image).expect("the fixture decodes");
     let stream_opts = EncodeOpts {
         mark_canonical: true,
-        streamed: false,
         drop_unreachable: false,
     };
     assert!(

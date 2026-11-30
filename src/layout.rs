@@ -137,17 +137,11 @@ pub const FLAG_ANNOTATIONS: u16 = 1 << 1;
 pub const FLAG_PROVENANCE: u16 = 1 << 2;
 /// Header flag: an extension directory is present.
 pub const FLAG_EXTENSIONS: u16 = 1 << 3;
-/// Header flag: the module was reassembled from a stream.
-pub const FLAG_STREAMED: u16 = 1 << 4;
 /// Header flag: a secret table is present.
 pub const FLAG_SECRETS: u16 = 1 << 5;
 /// All flags this reader understands.
-pub const FLAG_KNOWN_MASK: u16 = FLAG_CANONICAL
-    | FLAG_ANNOTATIONS
-    | FLAG_PROVENANCE
-    | FLAG_EXTENSIONS
-    | FLAG_STREAMED
-    | FLAG_SECRETS;
+pub const FLAG_KNOWN_MASK: u16 =
+    FLAG_CANONICAL | FLAG_ANNOTATIONS | FLAG_PROVENANCE | FLAG_EXTENSIONS | FLAG_SECRETS;
 
 /// Node flag bit 0 (meaning depends on kind).
 pub const NODE_FLAG_0: u8 = 1 << 0;
@@ -827,8 +821,6 @@ impl DecodeOpts {
 pub struct EncodeOpts {
     /// Mark the image canonical (the encoder always writes canonical form).
     pub mark_canonical: bool,
-    /// Preserve the `streamed` flag when re-encoding a reassembled module.
-    pub streamed: bool,
     /// Drop nodes unreachable from the module roots instead of refusing them.
     ///
     /// Default `false`: `encode()` fails closed on an unreachable node
@@ -846,7 +838,6 @@ impl Default for EncodeOpts {
     fn default() -> Self {
         Self {
             mark_canonical: true,
-            streamed: false,
             drop_unreachable: false,
         }
     }

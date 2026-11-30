@@ -656,18 +656,20 @@ fn encode_with_no_flags(module: &InfinityModule) -> Vec<u8> {
 
 #[test]
 fn encode_options_round_trip() {
+    // R2-INF-LAY-02: the `streamed` option is deleted with the flag; the
+    // remaining options still round-trip, and no bit 4 is ever emitted.
     let module = fixture();
     let bytes = active_infinity::encode_with(
         &module,
         EncodeOpts {
             mark_canonical: true,
-            streamed: true,
             drop_unreachable: false,
         },
     )
     .unwrap();
     let meta = validate(&bytes).unwrap();
-    assert_ne!(meta.flags & active_infinity::layout::FLAG_STREAMED, 0);
+    assert_ne!(meta.flags & active_infinity::FLAG_CANONICAL, 0);
+    assert_eq!(meta.flags & 0x10, 0, "encode must never emit bit 4");
     assert!(decode(&bytes).is_ok());
 }
 

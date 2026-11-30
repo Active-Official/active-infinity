@@ -50,7 +50,7 @@ the byte length is derived from the section body (§4).
 | 1 | `annotations` | an annotation table is present |
 | 2 | `provenance` | a provenance block is present |
 | 3 | `extensions` | an extension directory is present |
-| 4 | `streamed` | the module was reassembled from a stream |
+| 4 | reserved | must be zero |
 | 5 | `secrets` | a secret table is present |
 | 6..15 | reserved | must be zero |
 

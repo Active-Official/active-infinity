@@ -1053,8 +1053,10 @@ this is an encoder-side error rather than a wire error.
 
 - The **major** version changes when any documented byte layout changes. Readers
   refuse an unknown major.
-- The **minor** version changes for additive, skippable features. This reader
-  refuses a newer minor instead of guessing.
+- The **minor** version changes for additive features. This reader
+  refuses a newer minor with `infinity/version-minor` instead of guessing:
+  there is no skipping of unknown minor features, so an older reader
+  cannot read a newer-minor image at all.
 - Existing kind ids, unit discriminants, aux tags, operator codes and error
   codes are never reused or renumbered.
 - New units are added as named units until the built-in table is revised in a

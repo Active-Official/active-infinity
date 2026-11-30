@@ -38,7 +38,12 @@
  * Every live allocation is recorded, and
  * `active_infinity_free` consults that record: a foreign pointer, a forged tag
  * and a wrong length are each a no-op (the buffer is leaked at worst) instead
- * of heap corruption. Buffers are 8-byte aligned.
+ * of heap corruption. Buffers are 8-byte aligned. The live buffers together
+ * hold at most 1 GiB of payload bytes (`ACTIVE_INFINITY_MAX_LIVE_BYTES`):
+ * an allocation that would push the live total past the ceiling returns
+ * NULL, exactly as an over-sized single request does, and the ceiling is
+ * reserved before the memory is committed, so concurrent callers cannot
+ * each commit 1 GiB before any of them is refused.
  *
  * Generational free (INF-FFI-01): `active_infinity_alloc_gen` reports the
  * allocation's generation through an out-pointer, and
@@ -84,6 +89,9 @@ extern "C" {
 
 /* Largest single active_infinity_alloc request. */
 #define ACTIVE_INFINITY_MAX_ALLOC_BYTES (1024u * 1024u * 1024u)
+
+/* Largest total of live payload bytes across all live allocations. */
+#define ACTIVE_INFINITY_MAX_LIVE_BYTES (1024u * 1024u * 1024u)
 
 /* Largest module name accepted by active_infinity_from_active. */
 #define ACTIVE_INFINITY_MAX_NAME_BYTES 4096u

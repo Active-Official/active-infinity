@@ -159,7 +159,6 @@ fn schema_from_bytes_canonicalizes_non_canonical_input() {
         schema.module(),
         active_infinity::layout::EncodeOpts {
             mark_canonical: false,
-            streamed: false,
             drop_unreachable: false,
         },
     )

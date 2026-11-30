@@ -2245,22 +2245,16 @@ pub fn redact_module(module: &InfinityModule) -> Result<InfinityModule> {
 
 /// [`redact_module`] over image bytes, returning image bytes.
 ///
-/// The source image's `streamed` flag is preserved (rework 3 F4): a
-/// secret-free streamed image is returned byte-identical, not re-encoded
-/// with the flag dropped.
+/// There is no `streamed` flag anymore (R2-INF-LAY-02): bit 4 of the header
+/// flags word is reserved, so a bit-4 image is refused by the header parse
+/// inside the decode below. A secret-free canonical image is still returned
+/// byte-identical by the re-encode.
 pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
     // R2-INF-CANON-02 rework 2 F2: decode leniently. A legacy image whose
     // labels copy a whole secret is non-canonical under 1.2, so the
     // canonical proof refuses it -- but the redaction below removes those
     // copies before the re-encode, which is the recovery path. The hash is
     // still verified (`verify_hash` stays on).
-    // R2-INF-CANON-02 rework 3 F4: read the source header's `streamed`
-    // bit first -- the re-encode below must carry it, or a secret-free
-    // streamed image comes back with different flags (and a different
-    // hash). `Header::parse` only reads the header; the lenient decode
-    // below still does the structural validation.
-    let header = crate::layout::Header::parse(bytes)?;
-    let streamed = header.flags & crate::layout::FLAG_STREAMED != 0;
     let module = crate::decode_with(
         bytes,
         DecodeOpts {
@@ -2268,13 +2262,7 @@ pub fn redact_image(bytes: &[u8]) -> Result<Vec<u8>> {
             ..Default::default()
         },
     )?;
-    crate::encode_with(
-        &redact_module(&module)?,
-        crate::EncodeOpts {
-            streamed,
-            ..Default::default()
-        },
-    )
+    crate::encode(&redact_module(&module)?)
 }
 
 /// The canonical redacted module a projection starts from.

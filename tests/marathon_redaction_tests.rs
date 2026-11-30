@@ -7,7 +7,7 @@
 //! as a binding name is still a copy, and a redacting consumer must not read it.
 
 use active_infinity::{
-    content_hash, decode, encode, encode_with, interop, validate_canonical, EncodeOpts,
+    content_hash, decode, encode, error::Error, hash_image, interop, validate_canonical,
     InfinityModule, Inode, InterpPart,
 };
 
@@ -244,25 +244,28 @@ fn a_field_name_that_contains_a_secret_is_replaced_not_collapsed() {
 }
 
 #[test]
-fn a_streamed_image_without_a_secret_is_returned_unchanged() {
-    // R2-INF-CANON-02 rework 3 F4: `redact_image` used to re-encode with
-    // default `streamed: false`, dropping FLAG_STREAMED (flags 0x11 ->
-    // 0x1) and changing the hash even when nothing was redacted.
+fn a_bit_4_image_is_refused_by_redact_image() {
+    // R2-INF-LAY-02: there is no `streamed` flag anymore (R2-INF-CANON-02
+    // rework 3 F4 used to preserve it, so a secret-free streamed image came
+    // back byte-identical). A bit-4 image is now refused by `redact_image`
+    // at the header parse, before any redaction runs. This is the
+    // redaction-suite pin for new-suite case (e); it duplicates (e)'s
+    // mechanism on the SECRET-canary module shape rather than the tiny one.
     let mut module = InfinityModule::new();
     let text = module.push(Inode::Str(SECRET.to_string()));
     let root = module.push(Inode::Table {
         fields: vec![("value".to_string(), text)],
     });
     module.set_root(Some(root));
-    let image = encode_with(
-        &module,
-        EncodeOpts {
-            streamed: true,
-            ..Default::default()
-        },
-    )
-    .expect("encode streamed");
-    assert_eq!(interop::redact_image(&image).expect("redact"), image);
+    let mut image = encode(&module).expect("encode");
+    image[8] |= 0x10;
+    let hash = hash_image(&image).expect("hash");
+    image[16..48].copy_from_slice(&hash);
+    let error = interop::redact_image(&image).expect_err("a bit-4 image must be refused");
+    assert!(
+        matches!(error, Error::UnknownFlags(0x10)),
+        "expected UnknownFlags(0x10), got {error:?}"
+    );
 }
 
 #[test]

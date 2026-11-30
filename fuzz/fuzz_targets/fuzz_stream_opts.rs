@@ -37,7 +37,6 @@ fuzz_target!(|data: &[u8]| {
     let flags = data[1];
     let opts = EncodeOpts {
         mark_canonical: flags & 2 != 0,
-        streamed: flags & 4 != 0,
         drop_unreachable: flags & 8 != 0,
     };
     // The module is the fuzz bytes decoded as an image, or the fixture

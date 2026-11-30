@@ -448,7 +448,6 @@ fn the_store_refuses_a_non_canonical_image() {
         &module,
         active_infinity::layout::EncodeOpts {
             mark_canonical: false,
-            streamed: false,
             drop_unreachable: false,
         },
     )

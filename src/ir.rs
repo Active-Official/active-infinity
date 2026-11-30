@@ -1157,7 +1157,7 @@ impl fmt::Debug for InfinityModule {
         // Redacting a large module clones the arena and scans every text field
         // against every secret. A debug print is not worth that cost, so a big
         // module prints a summary instead of its contents.
-        if self.nodes.len() > 65_536 || self.string_bytes() > (1 << 20) {
+        if self.nodes.len() > 65_536 || self.decoded_payload_bytes() > (1 << 20) {
             return f
                 .debug_struct("InfinityModule")
                 .field("nodes", &self.nodes.len())

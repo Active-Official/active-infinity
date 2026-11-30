@@ -140,6 +140,7 @@ pub const EXPORTS: &[&str] = &[
     "active_infinity_content_hash",
     "active_infinity_reencode",
     "active_infinity_from_active",
+    "active_infinity_from_active_with_name_len",
     "active_infinity_redacted_json",
 ];
 
@@ -218,7 +219,11 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
 ///
 /// `CStr::from_ptr` scans until a NUL with no bound; an unterminated name would
 /// read past the caller's buffer. This walks at most the cap and stops at the
-/// first NUL, so a hostile string is refused instead of read.
+/// first NUL. The cap bounds the SCAN, not the caller's allocation: a short
+/// unterminated buffer is still read up to 4096 bytes past its end before it
+/// is refused, so the caller MUST provide a NUL-terminated string.
+/// Prefer `active_infinity_from_active_with_name_len`, which takes the name
+/// length and never reads past it.
 unsafe fn bounded_name<'a>(name: *const c_char) -> Option<&'a CStr> {
     let mut length = 0usize;
     // The cap counts name bytes; the terminator sits at index `MAX_NAME_BYTES`
@@ -914,13 +919,34 @@ pub unsafe extern "C" fn active_infinity_reencode(
     })
 }
 
+/// Shared tail of both `from_active` symbols: compile already-validated
+/// text under an already-validated name and write the image out.
+/// The caller has already checked the source and the name and turned
+/// them into `&str`s; codec errors are reported via `set_error`.
+unsafe fn compile_and_write(text: &str, name: &str, out: *mut u8, out_len: *mut usize) -> i32 {
+    match active_infinity::interop::from_active_source(text, name)
+        .and_then(|module| encode(&module))
+    {
+        // SAFETY: forwarded caller contract.
+        Ok(image) => unsafe { write_output(&image, out, out_len) },
+        Err(error) => {
+            set_error(error.code());
+            INVALID
+        }
+    }
+}
+
 /// Compile Active text into a canonical AINF image.
 ///
 /// `name` is the module name (a NUL-terminated UTF-8 string); it is used for
 /// diagnostics and provenance, never for the hash.
 ///
 /// # Safety
-/// `source`/`source_len` describe UTF-8 bytes; `name` is NUL-terminated;
+/// `source`/`source_len` describe UTF-8 bytes; `name` MUST be NUL-terminated:
+/// an unterminated name is undefined behaviour that may crash the process --
+/// the scan reads up to 4096 bytes past a short unterminated buffer before
+/// refusing it. Prefer `active_infinity_from_active_with_name_len`, which
+/// takes the name length and never reads past it.
 /// `out`/`out_len` follow the calling convention.
 #[no_mangle]
 pub unsafe extern "C" fn active_infinity_from_active(
@@ -960,16 +986,77 @@ pub unsafe extern "C" fn active_infinity_from_active(
             set_error("infinity/utf8");
             return INVALID;
         };
-        match active_infinity::interop::from_active_source(text, name)
-            .and_then(|module| encode(&module))
-        {
-            // SAFETY: forwarded caller contract.
-            Ok(image) => unsafe { write_output(&image, out, out_len) },
-            Err(error) => {
-                set_error(error.code());
-                INVALID
-            }
+        // SAFETY: forwarded caller contract.
+        unsafe { compile_and_write(text, name, out, out_len) }
+    })
+}
+
+/// Compile Active text into a canonical AINF image, with an explicit name length.
+///
+/// `name` points to `name_len` bytes of a UTF-8 module name; at most
+/// `name_len` bytes are ever read. The name must contain a NUL within those
+/// `name_len` bytes: the name is the bytes before the first NUL, and bytes
+/// after the NUL within `name_len` are ignored (C-string semantics). A name
+/// longer than `MAX_NAME_BYTES` bytes, or with no NUL within `name_len`, is
+/// refused with -1 / `infinity/name-too-long`. Unlike
+/// `active_infinity_from_active`, this symbol never scans past `name_len`,
+/// so a short unterminated name cannot crash the host.
+///
+/// # Safety
+/// `source`/`source_len` describe UTF-8 bytes; `name` points to `name_len`
+/// readable bytes; `out`/`out_len` follow the calling convention.
+#[no_mangle]
+pub unsafe extern "C" fn active_infinity_from_active_with_name_len(
+    source: *const u8,
+    source_len: usize,
+    name: *const c_char,
+    name_len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guarded(|| {
+        // Check the declared length before building a slice from it: the cap is
+        // what keeps a hostile length from reaching `from_raw_parts`.
+        if source_len > MAX_SOURCE_BYTES {
+            set_error("infinity/limit");
+            return INVALID;
         }
+        // SAFETY: forwarded caller contract.
+        let Some(bytes) = (unsafe { input(source, source_len) }) else {
+            set_error("infinity/null-input");
+            return INVALID;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            set_error("infinity/utf8");
+            return INVALID;
+        };
+        if name.is_null() {
+            set_error("infinity/null-name");
+            return INVALID;
+        }
+        // Check the declared name length BEFORE building a slice from it,
+        // mirroring the source_len pattern above: the cap is what keeps a
+        // hostile length from reaching `from_raw_parts`, and the scan below
+        // is bounded by the caller's own length, never by the cap alone.
+        if name_len > MAX_NAME_BYTES {
+            set_error("infinity/name-too-long");
+            return INVALID;
+        }
+        // SAFETY: the caller guarantees `name` points to `name_len`
+        // readable bytes, and `name_len` is at most MAX_NAME_BYTES.
+        let raw = unsafe { slice::from_raw_parts(name.cast::<u8>(), name_len) };
+        // The name is the bytes before the first NUL within `name_len`;
+        // bytes after the NUL are ignored. No NUL means no name at all.
+        let Some(nul) = raw.iter().position(|&b| b == 0) else {
+            set_error("infinity/name-too-long");
+            return INVALID;
+        };
+        let Ok(name) = std::str::from_utf8(&raw[..nul]) else {
+            set_error("infinity/utf8");
+            return INVALID;
+        };
+        // SAFETY: forwarded caller contract.
+        unsafe { compile_and_write(text, name, out, out_len) }
     })
 }
 

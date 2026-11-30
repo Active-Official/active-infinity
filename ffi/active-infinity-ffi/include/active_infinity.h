@@ -214,11 +214,29 @@ int32_t active_infinity_content_hash(const uint8_t *ptr, size_t len,
 int32_t active_infinity_reencode(const uint8_t *ptr, size_t len, uint8_t *out,
                                  size_t *out_len);
 
-/* Compile Active text (UTF-8) into canonical AINF. `name` is NUL-terminated
- * and at most ACTIVE_INFINITY_MAX_NAME_BYTES long. */
+/* Compile Active text (UTF-8) into canonical AINF. `name` MUST be
+ * NUL-terminated and at most ACTIVE_INFINITY_MAX_NAME_BYTES long; an
+ * unterminated name is undefined behaviour that may crash the process
+ * (the scan reads up to 4096 bytes past a short unterminated buffer
+ * before refusing it). Prefer
+ * active_infinity_from_active_with_name_len, which takes the name
+ * length and never reads past it. */
 int32_t active_infinity_from_active(const uint8_t *source, size_t source_len,
                                     const char *name, uint8_t *out,
                                     size_t *out_len);
+
+/* Compile Active text (UTF-8) into canonical AINF, with an explicit name
+ * length. At most `name_len` bytes of `name` are read; the name must
+ * contain a NUL within `name_len` (the name is the bytes before the first
+ * NUL; bytes after it are ignored). A name longer than
+ * ACTIVE_INFINITY_MAX_NAME_BYTES, or with no NUL within `name_len`, is
+ * refused with -1 / `infinity/name-too-long`. */
+int32_t active_infinity_from_active_with_name_len(const uint8_t *source,
+                                                  size_t source_len,
+                                                  const char *name,
+                                                  size_t name_len,
+                                                  uint8_t *out,
+                                                  size_t *out_len);
 
 /* Redacted JSON projection: secret values become the redaction marker.
  * The input must be canonical (INF-02): a non-canonical image is refused

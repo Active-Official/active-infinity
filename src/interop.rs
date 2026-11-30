@@ -3721,6 +3721,23 @@ pub fn resolve_path(module: &InfinityModule, path: &str) -> Option<NodeId> {
         let mut current = root;
         let mut found = true;
         for segment in &segments {
+            // Follow `Ref`/`Semantic` wrappers before matching the node as a
+            // table (R2-INF-IOP-03): both are transparent to the value, and
+            // the evaluator follows them, so the path walk must too. The
+            // dereference happens per segment, so the empty path (`""`, one
+            // empty segment) keeps its existing meaning, and the returned
+            // node id is never dereferenced: only descent follows wrappers.
+            // The segment walk itself cannot loop -- each segment descends
+            // exactly one edge and the segment list is finite -- so the
+            // visited set and the `PROJECTION_DEPTH` bound cover only the
+            // unwrap chain.
+            current = match deref_path_wrappers(module, current) {
+                Some(id) => id,
+                None => {
+                    found = false;
+                    break;
+                }
+            };
             match module.get(current) {
                 Some(Inode::Table { fields }) | Some(Inode::SchemaTable { fields, .. }) => {
                     match fields.iter().find(|(name, _)| name == segment) {
@@ -3749,6 +3766,33 @@ pub fn resolve_path(module: &InfinityModule, path: &str) -> Option<NodeId> {
             .map(|(_, id)| *id);
     }
     None
+}
+
+/// Follow `Ref`/`Semantic` wrappers from `id` until a non-wrapper node is
+/// reached, mirroring `build_projected` and `resolves_to_secret`, which treat
+/// both wrappers as transparent to the value.
+///
+/// Returns `None` -- fail closed -- when the chain cycles (a `Ref` cycle; a
+/// validated module cannot contain one, but `resolve_path` takes arbitrary
+/// hand-built modules), when it runs past `PROJECTION_DEPTH` unwraps, or
+/// when a `Ref` target does not exist in the module.
+fn deref_path_wrappers(module: &InfinityModule, mut id: NodeId) -> Option<NodeId> {
+    let mut visited: HashSet<NodeId> = HashSet::new();
+    let mut hops = 0usize;
+    while let Some(Inode::Ref(inner) | Inode::Semantic { inner, .. }) = module.get(id) {
+        if !visited.insert(id) {
+            return None;
+        }
+        hops += 1;
+        if hops > PROJECTION_DEPTH {
+            return None;
+        }
+        id = *inner;
+    }
+    if hops > 0 && module.get(id).is_none() {
+        return None;
+    }
+    Some(id)
 }
 
 fn adjacency(module: &InfinityModule) -> (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) {

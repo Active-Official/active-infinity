@@ -34,7 +34,7 @@ use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use active_infinity::{
@@ -83,6 +83,19 @@ const ALLOC_ALIGN: usize = 8;
 /// generational [`active_infinity_free_gen`] exists.
 static LIVE_ALLOCS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
+/// Live-allocation accounting (R2-INF-FFI-03): the number of live buffers
+/// and the total of their payload bytes, reserved by compare-and-swap
+/// BEFORE `alloc_zeroed` and released only when a buffer is freed.
+///
+/// The registry (`LIVE_ALLOCS`) maps address to generation and cannot
+/// carry a byte total without changing its value type, so the counters
+/// live beside it instead. Both are `SeqCst`: the reservation must be
+/// atomic with the commit, and performance is irrelevant here. The byte
+/// counter holds payload bytes only -- the 24-byte header overhead is not
+/// charged.
+static LIVE_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIVE_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// One generation per allocation, minted in order (INF-FFI-01). Generation 0
 /// is never handed out, so a zeroed header is never a valid generation.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -97,19 +110,92 @@ fn next_generation() -> u64 {
     generation
 }
 
-/// Largest number of buffers this process may hold at once.
+/// Largest number of buffers this process may hold at once, and the
+/// aggregate live-bytes ceiling that bounds them together (R2-INF-FFI-03).
 ///
 /// Each live buffer costs a registry entry, so an allocation storm in one
 /// tenant used to grow process-wide memory without a ceiling (cross-cutting
-/// pass 3, #1). The caller sees a null return, the same refusal as an
-/// over-sized request.
+/// pass 3, #1). The count alone does not bound the bytes: 5 x 256 MiB is
+/// only 5 buffers but 1.25 GiB live, above the 1 GiB single-allocation cap
+/// the docs present as the bound. Both ceilings are therefore enforced
+/// together, by reservation before the allocation happens (see
+/// `MAX_LIVE_BYTES`): no caller can hold, or even transiently commit,
+/// more live bytes than the documented bound. The caller sees a null
+/// return, the same refusal as an over-sized request.
 pub const MAX_LIVE_ALLOCATIONS: usize = 1 << 16;
+
+/// Largest total of live payload bytes this process may hold at once
+/// (R2-INF-FFI-03), exactly equal to `MAX_ALLOC_BYTES`.
+///
+/// The docs present 1 GiB as the bound ("Largest single `alloc` request");
+/// the aggregate makes that bound real: the sum of every live buffer's
+/// payload length never exceeds 1 GiB. The count is payload bytes only --
+/// the 24-byte `ALLOC_HEADER` overhead is not charged -- matching the
+/// audit's accounting (5 x 256 MiB = 1,342,177,280 bytes).
+///
+/// Enforced by reservation, not by a post-allocation check: `alloc_tagged`
+/// reserves one count slot and `len` bytes with atomic compare-and-swap
+/// BEFORE `alloc_zeroed` runs, so concurrent callers cannot each commit
+/// 1 GiB before any of them is refused. A failed reservation returns null
+/// (no `last_error` change, like every other `alloc` refusal); the
+/// reservation is released when the buffer is freed, and only then.
+pub const MAX_LIVE_BYTES: usize = 1 << 30;
 
 fn live_allocations() -> Option<std::sync::MutexGuard<'static, BTreeMap<usize, u64>>> {
     // Fail closed: if the registry is poisoned its contents cannot be trusted,
     // and handing out or freeing an address it no longer tracks is worse than
     // refusing the call.
     LIVE_ALLOCS.lock().ok()
+}
+
+/// Reserve one live-buffer slot and `len` live bytes, atomically with the
+/// allocation they pay for (R2-INF-FFI-03). Returns false when either
+/// ceiling is reached, in which case nothing stays reserved: a failed
+/// byte reservation releases the count slot it just took.
+///
+/// Written as explicit compare-and-swap loops, not `fetch_update`: the
+/// crate's MSRV is 1.85 and `fetch_update`'s rename `try_update` is only
+/// stable since 1.95, while `fetch_update` itself is deprecated on the
+/// current toolchain -- the loop is the form that is clean on both.
+fn reserve_live(len: usize) -> bool {
+    loop {
+        let count = LIVE_ALLOC_COUNT.load(Ordering::SeqCst);
+        if count >= MAX_LIVE_ALLOCATIONS {
+            return false;
+        }
+        if LIVE_ALLOC_COUNT
+            .compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    loop {
+        let bytes = LIVE_ALLOC_BYTES.load(Ordering::SeqCst);
+        let Some(total) = bytes.checked_add(len) else {
+            LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        };
+        if total > MAX_LIVE_BYTES {
+            LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        if LIVE_ALLOC_BYTES
+            .compare_exchange(bytes, total, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    true
+}
+
+/// Release one live-buffer slot and `len` live bytes. Called only for a
+/// buffer whose reservation is live: when its allocation fails before the
+/// registry insert, and when it is freed on the success path.
+fn unreserve_live(len: usize) {
+    LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+    LIVE_ALLOC_BYTES.fetch_sub(len, Ordering::SeqCst);
 }
 
 const OK: i32 = 0;
@@ -352,9 +438,18 @@ fn alloc_tagged(len: usize) -> (*mut u8, u64) {
     let Ok(layout) = Layout::from_size_align(total, ALLOC_ALIGN) else {
         return (ptr::null_mut(), 0);
     };
+    // Reserve BEFORE allocating: the count and byte ceilings are checked
+    // atomically with the commit, so N concurrent callers each requesting
+    // 1 GiB cannot all allocate before any is refused (R2-INF-FFI-03,
+    // second facet). A failed reservation returns null without touching
+    // `last_error`, like every other `alloc` refusal.
+    if !reserve_live(len) {
+        return (ptr::null_mut(), 0);
+    }
     // SAFETY: `total` is non-zero and the layout is valid for the allocator.
     let base = unsafe { std::alloc::alloc_zeroed(layout) };
     if base.is_null() {
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     }
     let generation = next_generation();
@@ -369,20 +464,15 @@ fn alloc_tagged(len: usize) -> (*mut u8, u64) {
     let Some(mut live) = live_allocations() else {
         // SAFETY: `base` came from `alloc_zeroed` with this layout.
         unsafe { std::alloc::dealloc(base, layout) };
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     };
-    if live.len() >= MAX_LIVE_ALLOCATIONS {
-        // One tenant's allocation storm must not exhaust memory for every
-        // caller in the process (cross-cutting pass 3, #1).
-        // SAFETY: `base` came from `alloc_zeroed` with this layout.
-        unsafe { std::alloc::dealloc(base, layout) };
-        return (ptr::null_mut(), 0);
-    }
     if live.insert(pointer as usize, generation).is_some() {
         // A fresh allocation cannot alias a live one; fail closed rather than
         // hand out two names for one buffer.
         // SAFETY: `base` came from `alloc_zeroed` with this layout.
         unsafe { std::alloc::dealloc(base, layout) };
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     }
     (pointer, generation)
@@ -457,6 +547,10 @@ fn free_tagged(ptr: *mut u8, len: usize) {
     unsafe { ptr::write_bytes(base, 0, ALLOC_HEADER) };
     // SAFETY: `base` came from `alloc_zeroed` with exactly this layout.
     unsafe { std::alloc::dealloc(base, layout) };
+    // The buffer is gone: release its reservation. Only the success path
+    // unreserves -- every refused free above returns early, so a buffer
+    // that stays live keeps its bytes counted (R2-INF-FFI-03).
+    unreserve_live(len);
 }
 
 /// Release a buffer from [`active_infinity_alloc_gen`], generationally.
@@ -531,6 +625,10 @@ fn free_gen_tagged(ptr: *mut u8, len: usize, generation: u64) -> i32 {
     unsafe { ptr::write_bytes(base, 0, ALLOC_HEADER) };
     // SAFETY: `base` came from `alloc_zeroed` with exactly this layout.
     unsafe { std::alloc::dealloc(base, layout) };
+    // The buffer is gone: release its reservation. Only the success path
+    // unreserves -- every refused free above returns `INVALID` early, so a
+    // buffer that stays live keeps its bytes counted (R2-INF-FFI-03).
+    unreserve_live(len);
     OK
 }
 

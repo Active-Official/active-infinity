@@ -26,6 +26,21 @@
 //! and after (before: the merge is clean and the ghost survives -- the
 //! conflict is the fix's doing, so these two tests FAIL before the fix
 //! at the "merge is a conflict" assertion, not at a ghost assertion).
+//!
+//! Round-2 rework at main `3c0cd36` (R1 review NOT CLEAN: Mediums M1+M2):
+//! the binding-based candidate exclusion is REMOVED -- a left binding
+//! cannot prove a candidate is some other node, so the excess-candidate
+//! conflict is the fail-closed answer instead, and the M1 "elsewhere"
+//! hole closes with it (no elsewhere judgment remains to be wrong).
+//! Test 15 is renamed `binding_only_twin_leaf_conflicts_rather_than_guessing`
+//! and now pins the conflict outcome (same shape, same position -- not a
+//! renumber, not a weakening: the merge now refuses to guess instead of
+//! silently dropping on a binding guess). Tests 18-21 are the reviewer's
+//! missing tests: 18 (M1), 19 (M2a), 20-21 (M2b, correct-collection and
+//! fail-closed halves). Fail-before at `3c0cd36`: tests 15 and 18-21 FAIL
+//! (15: the merge is clean pre-fix, so the "must conflict" assertion
+//! fails; 18-20: the ghost survives; 21: the merge is clean pre-fix);
+//! all 21 pass after the rework.
 
 use active_infinity::{
     content_hash, decode, encode, merge, Annotation, AnnotationKind, InfinityModule, Inode, Merge,
@@ -631,12 +646,18 @@ fn leaf_with_twin() -> (InfinityModule, NodeId, NodeId) {
 }
 
 #[test]
-fn binding_only_twin_leaf_does_not_block_the_drop() {
-    // The binding disambiguation: two orphaned `Int(10)` leaves match
-    // the deleted field's cone, but the twin is the target of binding
-    // `b2`, and base's `b2` names a node OUTSIDE the deleted cone -- so
-    // the twin is base's binding-only node, not the deleted field. The
-    // annotation on `f` drops, the binding and its node survive.
+fn binding_only_twin_leaf_conflicts_rather_than_guessing() {
+    // ROUND-2 REWORK (R1 review Medium M2): the binding exclusion this
+    // test used to pin is REMOVED -- a left binding cannot prove a
+    // candidate is some other node, because a retargeted binding names
+    // the same component by name and structural target equality cannot
+    // prove identity for same-valued retargets. Two orphaned `Int(10)`
+    // leaves match one deleted field, so the merge now fails closed
+    // with `<annotations>` (the annotation on `f` names a node in one
+    // of the two identical cones) and `<bindings>` (binding `b2` names a
+    // node in one of them) instead of guessing which cone was deleted.
+    // The ghost never survives cleanly; the twin is no longer silently
+    // dropped on a binding guess either.
     let (mut base, base_f, _) = leaf_with_twin();
     base.annotate(base_f, AnnotationKind::Intent("keep".into()));
     let (mut left, left_f, _) = leaf_with_twin();
@@ -644,13 +665,23 @@ fn binding_only_twin_leaf_does_not_block_the_drop() {
     remove_field_at(&mut left, &[], "f");
     let (mut right, right_f, _) = leaf_with_twin();
     right.annotate(right_f, AnnotationKind::Intent("keep".into()));
-    let merged = clean(merge(&base, &left, &right).expect("merge"));
-    assert!(!has_path(&merged, &["f"]));
-    assert_eq!(merged.annotations().len(), 0);
-    let bound = binding_target(&merged, "b2").expect("binding b2 survives");
-    assert_eq!(merged.get(bound), Some(&Inode::Int(10)));
-    assert_eq!(count_int(&merged, 10), 1);
-    assert_canonical(&merged);
+    let outcome = merge(&base, &left, &right).expect("merge");
+    assert!(outcome.module().is_none(), "the merge must conflict");
+    let conflicts = outcome.conflicts();
+    assert!(
+        conflicts.iter().any(|c| c.field == "<annotations>"),
+        "expected an <annotations> conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.field == "<bindings>"),
+        "expected a <bindings> conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts
+            .iter()
+            .all(|c| c.field == "<annotations>" || c.field == "<bindings>"),
+        "no other conflict is at stake, got {conflicts:?}"
+    );
 }
 
 #[test]
@@ -744,4 +775,155 @@ fn deleted_secret_field_annotation_is_dropped() {
     );
     assert_eq!(merged.node_count(), 2);
     assert_canonical(&merged);
+}
+
+#[test]
+fn two_identical_deleted_fields_with_binding_into_nonrepresentative_field() {
+    // R1 review Medium M1: two identical deleted fields `f={x:10}` and
+    // `h={x:10}` with `b -> h.x`; left deletes both fields but retains
+    // the nodes/binding, right is unchanged. The group has `count=2`,
+    // and "elsewhere" must be judged against the union of BOTH cones,
+    // not the representative `f` alone -- and since the round-2 fix
+    // removes the exclusion entirely, both cones are collected and the
+    // binding and ghost disappear. (Pre-fix the `h` candidate is
+    // excluded because base's binding target is outside `f`, so only
+    // `f` is collected and `b` plus `h.x` survive cleanly.)
+    let mk = || {
+        build(&[
+            ("f", Spec::Table(vec![("x", Spec::Int(10))])),
+            ("h", Spec::Table(vec![("x", Spec::Int(10))])),
+            ("g", Spec::Int(1)),
+        ])
+    };
+    let mut base = mk();
+    let hx = node_at(&base, &["h", "x"]);
+    base.bind("b", hx);
+    let mut left = mk();
+    let hx = node_at(&left, &["h", "x"]);
+    left.bind("b", hx);
+    remove_field_at(&mut left, &[], "f");
+    remove_field_at(&mut left, &[], "h");
+    let mut right = mk();
+    let hx = node_at(&right, &["h", "x"]);
+    right.bind("b", hx);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert!(!has_path(&merged, &["h"]));
+    assert_eq!(binding_target(&merged, "b"), None);
+    assert_eq!(count_int(&merged, 10), 0);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn retargeted_binding_into_deleted_cone_drops_binding_and_ghost() {
+    // R1 review Medium M2, different-valued variant: base `f={x:10}`,
+    // `y=20`, `b -> y`. Left deletes `f` and retargets `b -> f.x`;
+    // right remains base. Metadata planning accepts the one-sided
+    // binding change, so the retarget must not exclude the true deleted
+    // cone: the cone is collected and the binding and ghost disappear.
+    // (Pre-fix the candidate contains left's binding target while
+    // base's same-named target is outside `f`, so the candidate is
+    // excluded, no cone is collected, and the clean output retains
+    // `f.x` through `b`.)
+    let mk = || {
+        build(&[
+            ("f", Spec::Table(vec![("x", Spec::Int(10))])),
+            ("y", Spec::Int(20)),
+            ("g", Spec::Int(1)),
+        ])
+    };
+    let mut base = mk();
+    let y = node_at(&base, &["y"]);
+    base.bind("b", y);
+    let mut left = mk();
+    let fx = node_at(&left, &["f", "x"]);
+    let y = node_at(&left, &["y"]);
+    left.bind("b", y);
+    remove_field_at(&mut left, &[], "f");
+    left.bind("b", fx);
+    let mut right = mk();
+    let y = node_at(&right, &["y"]);
+    right.bind("b", y);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert_eq!(int_at(&merged, &["y"]), 20);
+    assert_eq!(binding_target(&merged, "b"), None);
+    assert_eq!(count_int(&merged, 10), 0);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn same_valued_twin_retarget_collects_the_deleted_cone() {
+    // R1 review Medium M2, same-valued twin variant (correct-collection
+    // half): base `f={x:10}`, `y={x:10}`, `b -> y.x`. Left deletes `f`
+    // and retargets `b -> f.x`; right remains base. The two targets are
+    // structurally identical, so no name or structural check can prove
+    // which cone `b` names -- but the `y` cone is still field-reachable
+    // in left, so it is not a candidate at all: exactly one orphaned
+    // cone matches one deleted field, it is collected, and the binding
+    // and ghost disappear while `y.x` survives. (Pre-fix the `f`
+    // candidate is excluded because base's `b` target is outside `f`,
+    // and the ghost survives cleanly with both `Int(10)` nodes present.)
+    let mk = || {
+        build(&[
+            ("f", Spec::Table(vec![("x", Spec::Int(10))])),
+            ("y", Spec::Table(vec![("x", Spec::Int(10))])),
+            ("g", Spec::Int(1)),
+        ])
+    };
+    let mut base = mk();
+    let yx = node_at(&base, &["y", "x"]);
+    base.bind("b", yx);
+    let mut left = mk();
+    let fx = node_at(&left, &["f", "x"]);
+    let yx = node_at(&left, &["y", "x"]);
+    left.bind("b", yx);
+    remove_field_at(&mut left, &[], "f");
+    left.bind("b", fx);
+    let mut right = mk();
+    let yx = node_at(&right, &["y", "x"]);
+    right.bind("b", yx);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!has_path(&merged, &["f"]));
+    assert_eq!(int_at(&merged, &["y", "x"]), 10);
+    assert_eq!(binding_target(&merged, "b"), None);
+    assert_eq!(count_int(&merged, 10), 1);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn same_valued_leaf_twin_retarget_conflicts_rather_than_ghosting() {
+    // R1 review Medium M2, same-valued twin variant (fail-closed half):
+    // base `f=10` leaf plus a binding-only `Int(10)` twin bound as `b2`,
+    // with an `Intent` annotation on `f`. Left deletes `f` and retargets
+    // `b2` onto the deleted leaf. Two identical orphaned leaves match
+    // one deleted field, so the merge reports `<annotations>` and
+    // `<bindings>` instead of guessing -- never a clean ghost. (Pre-fix
+    // the `f` candidate is excluded and the twin is collected instead,
+    // so the annotation and binding survive cleanly.)
+    let (mut base, base_f, _) = leaf_with_twin();
+    base.annotate(base_f, AnnotationKind::Intent("keep".into()));
+    let (mut left, left_f, _) = leaf_with_twin();
+    left.annotate(left_f, AnnotationKind::Intent("keep".into()));
+    remove_field_at(&mut left, &[], "f");
+    left.bind("b2", left_f);
+    let (mut right, right_f, _) = leaf_with_twin();
+    right.annotate(right_f, AnnotationKind::Intent("keep".into()));
+    let outcome = merge(&base, &left, &right).expect("merge");
+    assert!(outcome.module().is_none(), "the merge must conflict");
+    let conflicts = outcome.conflicts();
+    assert!(
+        conflicts.iter().any(|c| c.field == "<annotations>"),
+        "expected an <annotations> conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts.iter().any(|c| c.field == "<bindings>"),
+        "expected a <bindings> conflict, got {conflicts:?}"
+    );
+    assert!(
+        conflicts
+            .iter()
+            .all(|c| c.field == "<annotations>" || c.field == "<bindings>"),
+        "no other conflict is at stake, got {conflicts:?}"
+    );
 }

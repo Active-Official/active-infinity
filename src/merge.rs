@@ -46,9 +46,12 @@
 //! deleted, by matching the field's base cone against the nodes the left
 //! root no longer reaches: a candidate matches only when its whole cone
 //! is canonically structurally equal to the base cone -- secrets by
-//! presence only, never by value alone -- and a candidate a left binding
-//! proves is some other node is excluded (its name also exists in base,
-//! naming a node outside the deleted cone). When more identical orphaned
+//! presence only, never by value alone. There is deliberately no
+//! binding-based exclusion of candidates (round-2 rework of R2-INF-MRG-01):
+//! a left binding retargeted onto a deleted cone names the same component
+//! by name, so name equality cannot prove a candidate is some other node,
+//! and structural target equality cannot prove identity for same-valued
+//! retargets. When more identical orphaned
 //! cones exist than deleted fields account for, and metadata names one
 //! of them, the merge reports `<annotations>` / `<bindings>` instead of
 //! guessing which cone was deleted. A node that still survives through
@@ -1440,9 +1443,8 @@ impl Ctx<'_> {
     /// The nodes of the cone rooted at `root` in `module`.
     ///
     /// The same walk `collect_cone` does, but returning the set instead
-    /// of recording it: the deleted-field scan needs the base cone (to
-    /// tell whether a base binding names a node inside it) and each
-    /// candidate cone (to tell whether left metadata names a node in it).
+    /// of recording it: the deleted-field scan needs each candidate cone
+    /// (to tell whether left metadata names a node in it).
     /// Every visited node and edge is charged, like the other walks.
     fn cone_nodes(&self, module: &InfinityModule, root: NodeId) -> Result<BTreeSet<NodeId>> {
         let mut seen: BTreeSet<NodeId> = BTreeSet::new();
@@ -1617,11 +1619,20 @@ impl Ctx<'_> {
     }
 
     /// Resolve one group of structurally identical deleted base cones
-    /// (R2-INF-MRG-01): find the orphaned left cones that match it, drop
-    /// the ones a left binding proves are other nodes, and apply the
-    /// accounting rule -- collect when the survivors are accountable to
-    /// deleted fields, conflict (via `conflicts`) when an excess has
-    /// metadata at stake, collect nothing otherwise.
+    /// (R2-INF-MRG-01): find the orphaned left cones that match it and
+    /// apply the accounting rule -- collect when the survivors are
+    /// accountable to deleted fields, conflict (via `conflicts`) when an
+    /// excess has metadata at stake, collect nothing otherwise.
+    ///
+    /// There is deliberately NO binding-based exclusion here (round-2
+    /// rework of the R1 review's Medium M2): a left binding retargeted
+    /// onto a deleted cone names the same component by name, so name
+    /// equality cannot prove the candidate is some other node, and
+    /// structural target equality cannot prove identity for same-valued
+    /// retargets. The excess-candidate conflict is the fail-closed
+    /// answer instead. The same removal closes Medium M1: with no
+    /// "elsewhere" judgment left, no candidate can be judged against
+    /// the wrong cone of a shared-shape group.
     fn resolve_deleted_group(
         &self,
         group: &DeletedGroup,
@@ -1643,7 +1654,6 @@ impl Ctx<'_> {
                 candidates.push(*id);
             }
         }
-        let candidates = self.exclude_bound_elsewhere(group, candidates)?;
         if candidates.len() <= group.count {
             return Ok(candidates);
         }
@@ -1655,47 +1665,6 @@ impl Ctx<'_> {
             conflicts.push("<bindings>".to_string(), ConflictKind::KindMismatch)?;
         }
         Ok(Vec::new())
-    }
-
-    /// Drop every candidate a left binding proves is not the deleted cone
-    /// (R2-INF-MRG-01).
-    ///
-    /// Bindings are matched by name, as `metadata_plan` matches them: a
-    /// candidate cone holding the target of a left binding whose name
-    /// also exists in base, with base's target for that name lying
-    /// OUTSIDE the deleted base cone, is base's binding-only node, not
-    /// the deleted field -- the binding names the same component in both
-    /// modules, so the candidate cannot be the deleted cone. A binding
-    /// whose base target lies INSIDE the deleted cone excludes nothing:
-    /// it is consistent with the candidate being the deleted cone, and
-    /// consistency is not proof the other way. A binding with no base
-    /// counterpart (added on the left) excludes nothing either.
-    fn exclude_bound_elsewhere(
-        &self,
-        group: &DeletedGroup,
-        candidates: Vec<NodeId>,
-    ) -> Result<Vec<NodeId>> {
-        let left_bindings = binding_map(self.left)?;
-        if candidates.is_empty() || left_bindings.is_empty() {
-            return Ok(candidates);
-        }
-        let base_cone = self.cone_nodes(self.base, group.base_root)?;
-        let base_bindings = binding_map(self.base)?;
-        let mut kept: Vec<NodeId> = Vec::new();
-        for id in candidates {
-            let cone = self.cone_nodes(self.left, id)?;
-            let excluded = left_bindings.iter().any(|(name, target)| {
-                cone.contains(target)
-                    && match base_bindings.get(*name) {
-                        Some(base_target) => !base_cone.contains(base_target),
-                        None => false,
-                    }
-            });
-            if !excluded {
-                kept.push(id);
-            }
-        }
-        Ok(kept)
     }
 
     /// Whether left metadata names any node in any of `cones`

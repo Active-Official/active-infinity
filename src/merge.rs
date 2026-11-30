@@ -36,7 +36,24 @@
 //! no counterpart there — the right side renamed or restructured it —
 //! loses its annotation or binding instead of ghosting the stale value
 //! back into the module, and a node that still survives through another
-//! field keeps its original annotation or binding. Free text in metadata is compared **redacted** (secret literals
+//! field keeps its original annotation or binding.
+//!
+//! When a side deletes a field the other side kept unchanged -- or both
+//! sides delete it -- the deletion stands, but the deleted cone's nodes
+//! stay in the left arena, and an annotation or binding naming one of
+//! them would ghost the value back into the module (R2-INF-MRG-01). The
+//! merge therefore collects the left cone of every field the left side
+//! deleted, by matching the field's base cone against the nodes the left
+//! root no longer reaches: a candidate matches only when its whole cone
+//! is canonically structurally equal to the base cone -- secrets by
+//! presence only, never by value alone -- and a candidate a left binding
+//! proves is some other node is excluded (its name also exists in base,
+//! naming a node outside the deleted cone). When more identical orphaned
+//! cones exist than deleted fields account for, and metadata names one
+//! of them, the merge reports `<annotations>` / `<bindings>` instead of
+//! guessing which cone was deleted. A node that still survives through
+//! another field keeps its annotation or binding (the live-guard in
+//! `reconcile_metadata`). Free text in metadata is compared **redacted** (secret literals
 //! are replaced by the marker first), so a metadata comparison cannot be used
 //! to guess a secret. A binary extension payload is hashed over its redacted
 //! bytes (INF-MERGE-02), so the same rule holds where there is no text to
@@ -291,6 +308,16 @@ pub fn merge(
             }
         }
     }
+    // Fields the left side deleted (R2-INF-MRG-01): a `KeepLeft` on a
+    // field the left side deleted while the right side kept it unchanged
+    // carries no `Delete` decision and no left cone reference, and a
+    // both-sides delete has a `Delete` but no left field to collect from
+    // either -- so the scan below finds the left cones by matching each
+    // deleted field's base cone against the nodes the left root no longer
+    // reaches. An ambiguity it cannot resolve soundly joins the conflicts
+    // here, before the early return below.
+    let left_deleted_roots = ctx.scan_deleted_left_cones(&mut conflicts)?;
+
     if !conflicts.is_empty() {
         conflicts.sort();
         return Ok(Merge::Conflicts(conflicts.into_vec()));
@@ -345,6 +372,13 @@ pub fn merge(
                     ctx.collect_cone(&merged, left_id, &mut state)?;
                 }
             }
+        }
+        // A field the left side deleted orphans its left cone exactly as
+        // a `Delete` decision does (R2-INF-MRG-01): the scan above found
+        // the cone roots, and `merged` still holds the left nodes under
+        // their left ids here, as for the `Delete` arm above.
+        for root in left_deleted_roots {
+            ctx.collect_cone(&merged, root, &mut state)?;
         }
         let table = merged
             .node_mut(root)
@@ -523,6 +557,23 @@ enum Decision {
 struct RemapState {
     remap: BTreeMap<NodeId, NodeId>,
     orphaned: BTreeSet<NodeId>,
+}
+
+/// One structural shape of deleted base cone (R2-INF-MRG-01).
+///
+/// Deleted fields whose base cones are canonically structurally equal
+/// share one group: the group counts how many deleted fields the shape
+/// accounts for, so the candidate search can tell an exact accounting
+/// (one orphaned cone per deleted field) from an excess that no deleted
+/// field explains.
+struct DeletedGroup {
+    /// The fragment of the first deleted field's base cone in the group.
+    fragment: InfinityModule,
+    /// A base node id whose cone the fragment holds, for the cheap
+    /// prefilter that runs before any fragment is built.
+    base_root: NodeId,
+    /// How many deleted fields share this cone structure.
+    count: usize,
 }
 
 /// One module-level component the field merge does not own.
@@ -1385,6 +1436,296 @@ impl Ctx<'_> {
         }
         Ok(live)
     }
+
+    /// The nodes of the cone rooted at `root` in `module`.
+    ///
+    /// The same walk `collect_cone` does, but returning the set instead
+    /// of recording it: the deleted-field scan needs the base cone (to
+    /// tell whether a base binding names a node inside it) and each
+    /// candidate cone (to tell whether left metadata names a node in it).
+    /// Every visited node and edge is charged, like the other walks.
+    fn cone_nodes(&self, module: &InfinityModule, root: NodeId) -> Result<BTreeSet<NodeId>> {
+        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            self.charge(1)?;
+            let node = module.get(id).ok_or(Error::NodeRef(id.0))?;
+            let children = node.children();
+            self.charge(children.len())?;
+            stack.extend(children);
+        }
+        Ok(seen)
+    }
+
+    /// Whether two cone fragments are canonically structurally equal
+    /// (R2-INF-MRG-01), charging both fragments' node counts -- the same
+    /// charging `unchanged_from_base` applies to its two fragments. A
+    /// fragment that cannot be prepared counts as different, never as
+    /// equal: an unpreparable cone is not collected on a guess.
+    fn same_cone(&self, first: &InfinityModule, second: &InfinityModule) -> Result<bool> {
+        self.charge(first.node_count() + second.node_count())?;
+        Ok(first.try_structurally_eq(second).unwrap_or(false))
+    }
+
+    /// Base cone roots of fields the left side deleted (R2-INF-MRG-01).
+    ///
+    /// Walks the base, left and right tables in parallel from the roots,
+    /// following field names: a field present in base but absent in left
+    /// is a deletion by the left side, whether the right side kept it
+    /// unchanged or deleted it too. The walk is independent of the
+    /// decision tree on purpose: a nested deletion under a `KeepLeft`
+    /// parent produces no decision at all, and a field both sides deleted
+    /// produces no child decision inside a nested merge, so neither
+    /// appears in the decisions the apply steps see. Only tables are
+    /// descended into; a field whose value is not a table on either side
+    /// cannot hide a nested deletion, and a shape change there is the
+    /// decision tree's business (a conflict), not this walk's. A base
+    /// table reached through two fields is walked once per left
+    /// counterpart, so a left side that un-shared it still has both
+    /// copies examined. Every visited table and field is charged.
+    fn deleted_base_cones(&self) -> Result<Vec<NodeId>> {
+        let mut deleted: Vec<NodeId> = Vec::new();
+        let Some(base_root) = self.base.root() else {
+            return Ok(deleted);
+        };
+        let Some(left_root) = self.left.root() else {
+            return Ok(deleted);
+        };
+        let right_root = self.right.root();
+        let mut visited: BTreeSet<(NodeId, Option<NodeId>)> = BTreeSet::new();
+        let mut stack: Vec<(NodeId, Option<NodeId>, Option<NodeId>)> =
+            vec![(base_root, Some(left_root), right_root)];
+        while let Some((base_id, left_id, right_id)) = stack.pop() {
+            if !visited.insert((base_id, left_id)) {
+                continue;
+            }
+            self.charge(1)?;
+            let Some(base_fields) = table_fields(self.base, base_id)? else {
+                continue;
+            };
+            self.charge(base_fields.len())?;
+            let left_fields = match left_id {
+                Some(id) => table_fields(self.left, id)?,
+                None => None,
+            };
+            let right_fields = match right_id {
+                Some(id) => table_fields(self.right, id)?,
+                None => None,
+            };
+            for (name, base_child) in &base_fields {
+                let left_child = left_fields
+                    .as_ref()
+                    .and_then(|fields| fields.get(*name))
+                    .copied();
+                let right_child = right_fields
+                    .as_ref()
+                    .and_then(|fields| fields.get(*name))
+                    .copied();
+                match left_child {
+                    None => deleted.push(*base_child),
+                    Some(left_child_id) => {
+                        if table_fields(self.base, *base_child)?.is_some()
+                            && table_fields(self.left, left_child_id)?.is_some()
+                        {
+                            stack.push((*base_child, Some(left_child_id), right_child));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// The index of the group whose fragment matches `fragment`, if any
+    /// (R2-INF-MRG-01). Each comparison is charged through `same_cone`;
+    /// a budget failure propagates instead of counting as "different".
+    fn matching_group(
+        &self,
+        groups: &mut [DeletedGroup],
+        fragment: &InfinityModule,
+    ) -> Result<Option<usize>> {
+        for (index, group) in groups.iter_mut().enumerate() {
+            if self.same_cone(&group.fragment, fragment)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Left cone roots orphaned by a field the left side deleted
+    /// (R2-INF-MRG-01), for the post-pass to drop with the field.
+    ///
+    /// Node ids are independent across modules, so the correspondence
+    /// between a deleted field's base cone and the left cone it left
+    /// behind is structural, never by id or by value alone: a candidate
+    /// is a node the left root no longer reaches whose whole cone is
+    /// canonically structurally equal to the base cone (secrets by
+    /// presence only -- the same matcher `unchanged_from_base` uses, so a
+    /// secret-bearing deleted field matches without ever reading secret
+    /// bytes). A cone that merely holds the same value does not match:
+    /// the match is on the whole cone, root to leaves.
+    ///
+    /// Candidates are accountable to deleted fields: a shape shared by
+    /// `d` deleted fields accounts for at most `d` orphaned cones, so
+    /// two identical deleted fields legitimately match two orphaned
+    /// cones, while one deleted field and two identical orphaned cones
+    /// is an excess no deleted field explains. An excess fails closed:
+    /// when left metadata names a node in any excess cone, the merge
+    /// reports `<annotations>` / `<bindings>` (the audit's alternative)
+    /// instead of guessing which cone was deleted; when no metadata
+    /// names them, nothing is collected -- the encoder drops those nodes
+    /// anyway. A deleted cone with no orphaned counterpart (the left
+    /// side rebuilt the module without it) collects nothing, and its
+    /// metadata -- now naming a node no field reaches, like the
+    /// binding-only node in the no-op guard -- is kept.
+    ///
+    /// Every fragment built and every comparison is charged to the merge
+    /// work budget, so a hostile wide cone fails closed with `Limit`.
+    fn scan_deleted_left_cones(&self, conflicts: &mut ConflictSet) -> Result<Vec<NodeId>> {
+        let deleted = self.deleted_base_cones()?;
+        if deleted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let live = self.field_reachable(self.left)?;
+        let orphaned: Vec<NodeId> = (0..self.left.node_count())
+            .map(|index| NodeId(index as u32))
+            .filter(|id| !live.contains(id))
+            .collect();
+        let mut groups: Vec<DeletedGroup> = Vec::new();
+        for base_root in deleted {
+            let fragment = subtree_fragment(self.base, base_root)?;
+            self.charge(fragment.node_count())?;
+            match self.matching_group(&mut groups, &fragment)? {
+                Some(index) => groups[index].count += 1,
+                None => groups.push(DeletedGroup {
+                    fragment,
+                    base_root,
+                    count: 1,
+                }),
+            }
+        }
+        let mut roots: Vec<NodeId> = Vec::new();
+        for group in &groups {
+            roots.extend(self.resolve_deleted_group(group, &orphaned, conflicts)?);
+        }
+        roots.sort();
+        roots.dedup();
+        Ok(roots)
+    }
+
+    /// Resolve one group of structurally identical deleted base cones
+    /// (R2-INF-MRG-01): find the orphaned left cones that match it, drop
+    /// the ones a left binding proves are other nodes, and apply the
+    /// accounting rule -- collect when the survivors are accountable to
+    /// deleted fields, conflict (via `conflicts`) when an excess has
+    /// metadata at stake, collect nothing otherwise.
+    fn resolve_deleted_group(
+        &self,
+        group: &DeletedGroup,
+        orphaned: &[NodeId],
+        conflicts: &mut ConflictSet,
+    ) -> Result<Vec<NodeId>> {
+        let base_node = self
+            .base
+            .get(group.base_root)
+            .ok_or(Error::NodeRef(group.base_root.0))?;
+        let mut candidates: Vec<NodeId> = Vec::new();
+        for id in orphaned {
+            let node = self.left.get(*id).ok_or(Error::NodeRef(id.0))?;
+            if !same_shape_head(base_node, node) {
+                continue;
+            }
+            let fragment = subtree_fragment(self.left, *id)?;
+            if self.same_cone(&fragment, &group.fragment)? {
+                candidates.push(*id);
+            }
+        }
+        let candidates = self.exclude_bound_elsewhere(group, candidates)?;
+        if candidates.len() <= group.count {
+            return Ok(candidates);
+        }
+        let (annotations_at_stake, bindings_at_stake) = self.metadata_names_cones(&candidates)?;
+        if annotations_at_stake {
+            conflicts.push("<annotations>".to_string(), ConflictKind::KindMismatch)?;
+        }
+        if bindings_at_stake {
+            conflicts.push("<bindings>".to_string(), ConflictKind::KindMismatch)?;
+        }
+        Ok(Vec::new())
+    }
+
+    /// Drop every candidate a left binding proves is not the deleted cone
+    /// (R2-INF-MRG-01).
+    ///
+    /// Bindings are matched by name, as `metadata_plan` matches them: a
+    /// candidate cone holding the target of a left binding whose name
+    /// also exists in base, with base's target for that name lying
+    /// OUTSIDE the deleted base cone, is base's binding-only node, not
+    /// the deleted field -- the binding names the same component in both
+    /// modules, so the candidate cannot be the deleted cone. A binding
+    /// whose base target lies INSIDE the deleted cone excludes nothing:
+    /// it is consistent with the candidate being the deleted cone, and
+    /// consistency is not proof the other way. A binding with no base
+    /// counterpart (added on the left) excludes nothing either.
+    fn exclude_bound_elsewhere(
+        &self,
+        group: &DeletedGroup,
+        candidates: Vec<NodeId>,
+    ) -> Result<Vec<NodeId>> {
+        let left_bindings = binding_map(self.left)?;
+        if candidates.is_empty() || left_bindings.is_empty() {
+            return Ok(candidates);
+        }
+        let base_cone = self.cone_nodes(self.base, group.base_root)?;
+        let base_bindings = binding_map(self.base)?;
+        let mut kept: Vec<NodeId> = Vec::new();
+        for id in candidates {
+            let cone = self.cone_nodes(self.left, id)?;
+            let excluded = left_bindings.iter().any(|(name, target)| {
+                cone.contains(target)
+                    && match base_bindings.get(*name) {
+                        Some(base_target) => !base_cone.contains(base_target),
+                        None => false,
+                    }
+            });
+            if !excluded {
+                kept.push(id);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Whether left metadata names any node in any of `cones`
+    /// (R2-INF-MRG-01): an annotation subject or constraint expression,
+    /// or a binding target, inside one of the cones puts that kind of
+    /// metadata at stake for the ambiguity conflict.
+    fn metadata_names_cones(&self, cones: &[NodeId]) -> Result<(bool, bool)> {
+        let mut union: BTreeSet<NodeId> = BTreeSet::new();
+        for id in cones {
+            union.extend(self.cone_nodes(self.left, *id)?);
+        }
+        let mut annotations = false;
+        let mut bindings = false;
+        for annotation in self.left.annotations() {
+            if union.contains(&annotation.node) {
+                annotations = true;
+            }
+            if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                if union.contains(expr) {
+                    annotations = true;
+                }
+            }
+        }
+        for (_, target) in self.left.bindings() {
+            if union.contains(target) {
+                bindings = true;
+            }
+        }
+        Ok((annotations, bindings))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,6 +2093,49 @@ pub(crate) fn escape_field(name: &str) -> String {
         }
     }
     out
+}
+
+/// Whether two nodes could head structurally equal cones (R2-INF-MRG-01):
+/// the same variant, and for tables the same field-name set -- field order
+/// may differ, as `remap_cone` already assumes. This is only a cheap
+/// prefilter before the fragment comparison; it never decides a match on
+/// its own.
+fn same_shape_head(base_node: &Inode, left_node: &Inode) -> bool {
+    if std::mem::discriminant(base_node) != std::mem::discriminant(left_node) {
+        return false;
+    }
+    match (base_node, left_node) {
+        (
+            Inode::Table {
+                fields: base_fields,
+            },
+            Inode::Table {
+                fields: left_fields,
+            },
+        )
+        | (
+            Inode::SchemaTable {
+                fields: base_fields,
+                ..
+            },
+            Inode::SchemaTable {
+                fields: left_fields,
+                ..
+            },
+        ) => {
+            if base_fields.len() != left_fields.len() {
+                return false;
+            }
+            let mut base_names: Vec<&str> =
+                base_fields.iter().map(|(name, _)| name.as_str()).collect();
+            let mut left_names: Vec<&str> =
+                left_fields.iter().map(|(name, _)| name.as_str()).collect();
+            base_names.sort_unstable();
+            left_names.sort_unstable();
+            base_names == left_names
+        }
+        _ => true,
+    }
 }
 
 fn field_map(fields: &[(String, NodeId)]) -> Result<BTreeMap<&str, NodeId>> {

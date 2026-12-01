@@ -58,6 +58,8 @@ replaced by the marker first), so a metadata comparison cannot be used to guess
 a secret. An extension payload that is not UTF-8 cannot be redacted; a set that
 holds one next to a secret is a conflict rather than a comparison.
 
+**Per-module redaction is deliberate (R2-INF-MRG-05, 2026-11-30).** Metadata text is redacted with each module's own secret list, not the union of all three inputs' secrets — even though that means byte-identical metadata can spuriously conflict when a secret lives in exactly one input. The union was considered and rejected: under union redaction, a merge of a guessed value against a secret-bearing one turns clean exactly when the guess equals the secret, so the merge outcome becomes a 1-bit secret-equality oracle (brute-forceable one guess per merge; see `redact_text` in `canonical.rs` and the marathon pin `provenance_text_is_compared_redacted`, introduced by `d02994c` for marathon I-11 #5). The spurious extra conflict is the known, fail-closed price of that design.
+
 ## Consequences
 
 - `Merge`, `Conflict`, `ConflictKind` join the public API; `merge` is a free

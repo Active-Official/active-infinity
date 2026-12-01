@@ -730,9 +730,12 @@ enum PathSeg {
 ///
 /// The root is the empty string; a table field appends `.` plus the
 /// escaped name; a positional child appends `[index]`. The escaping
-/// (`\`, `.`, `[`, `]` inside a name) keeps the rendering injective:
+/// (`\`, `.`, `[`, `]`, `|` inside a name) keeps the rendering injective:
 /// a field literally named `a.b` renders `.a\.b`, never `.a.b`, so two
-/// different positions never share a key.
+/// different positions never share a key. The `|` escape is load-bearing
+/// for the flat annotation key (R2-INF-MRG-09 round 2): `|` is the
+/// component delimiter there, so an unescaped `|` in a field name would
+/// be reinterpreted as a boundary and two different keys could collide.
 fn format_path(path: &[PathSeg]) -> String {
     let mut out = String::new();
     for seg in path {
@@ -745,6 +748,7 @@ fn format_path(path: &[PathSeg]) -> String {
                         '.' => out.push_str("\\."),
                         '[' => out.push_str("\\["),
                         ']' => out.push_str("\\]"),
+                        '|' => out.push_str("\\|"),
                         _ => out.push(character),
                     }
                 }
@@ -754,6 +758,28 @@ fn format_path(path: &[PathSeg]) -> String {
                 out.push_str(&index.to_string());
                 out.push(']');
             }
+        }
+    }
+    out
+}
+
+/// Escape free text for the flat annotation key (R2-INF-MRG-09 round 2).
+///
+/// The key is `code|subject|expr|text` with `|` as the component
+/// delimiter, so a `|` inside the text would be reinterpreted as a
+/// boundary and two different keys could collide. Escaping `\` first
+/// and then `|` keeps the rendering injective, exactly like
+/// `format_path`'s escaping; the text is the terminal component, so
+/// this is defense-in-depth against any future component append or
+/// reorder — it costs three lines and every component must be audited.
+/// Applied after redaction, so the escaping never sees secret material.
+fn escape_key_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(character),
         }
     }
     out
@@ -1380,7 +1406,11 @@ impl Ctx<'_> {
                 }
                 AnnotationKind::AiImmutable(flag) => (2, flag.to_string(), String::new()),
             };
-            let text = crate::interop::redact_within(&text, &secrets, &mut budget)?;
+            let text = escape_key_text(&crate::interop::redact_within(
+                &text,
+                &secrets,
+                &mut budget,
+            )?);
             keys.push(format!("{code}|{subject}|{expr}|{text}"));
         }
         self.redaction.set(budget);
@@ -1543,10 +1573,13 @@ impl Ctx<'_> {
     /// (R2-INF-MRG-09): each subject and constraint expression is
     /// located by its field path from the right root and resolved in
     /// the merged module, whose field structure is final by the time
-    /// `apply_metadata` runs. `None` when any subject or expression
-    /// has no home in the merged module — its field was deleted, or
-    /// reshaped by the field decisions — so the caller conflicts
-    /// fail-closed instead of installing a partial set.
+    /// `apply_metadata` runs — or, for a node with no field path, by
+    /// an unambiguous non-secret image match (`translate_by_image`,
+    /// round 2). `None` when any subject or expression has no home
+    /// in the merged module — its field was deleted, or reshaped by
+    /// the field decisions, or its image match is absent or ambiguous
+    /// — so the caller conflicts fail-closed instead of installing a
+    /// partial set.
     fn translate_annotations(
         &self,
         from: &InfinityModule,
@@ -1579,19 +1612,76 @@ impl Ctx<'_> {
     }
 
     /// One node's merged counterpart, by field path (R2-INF-MRG-09).
-    /// `None` when the node has no path in `from` (unreachable from
-    /// its root, or below an `Interpolate` or `SchemaField`) or the
-    /// path does not resolve in `into`.
+    /// A node with no path in `from` (unreachable from its root, or
+    /// below an `Interpolate` or `SchemaField`) falls back to an
+    /// unambiguous non-secret image match (`translate_by_image`,
+    /// round 2). `None` when the path does not resolve in `into`, or
+    /// the pathless fallback finds no match or an ambiguous one.
     fn translate_node(
         &self,
         from: &InfinityModule,
         into: &InfinityModule,
         id: NodeId,
     ) -> Result<Option<NodeId>> {
-        let Some(path) = self.node_path(from, id)? else {
+        if let Some(path) = self.node_path(from, id)? {
+            return self.resolve_path(into, &path);
+        }
+        // No field path: fall back to the image match below. A path
+        // that exists in `from` but does not resolve in `into` never
+        // reaches this arm — its field was deleted or reshaped, so the
+        // annotation has no home and the merge conflicts (09k pins
+        // this: falling back to an image there could adopt an
+        // annotation onto an unrelated node).
+        self.translate_by_image(from, into, id)
+    }
+
+    /// One pathless node's merged counterpart, by canonical image
+    /// (R2-INF-MRG-09 round 2): the image of the node in `from`,
+    /// matched against every node of `into`.
+    ///
+    /// The subject must be non-secret-bearing, and every candidate is
+    /// skipped while secret-bearing BEFORE its image is computed — an
+    /// image comparison that could hold secret bytes would make a
+    /// Clean-vs-conflict outcome depend on secret equality (the I-11
+    /// oracle class), so secret-bearing nodes are never image-matched
+    /// on either side. Exactly one match translates; zero or two or
+    /// more return `None` so the caller conflicts fail-closed. The
+    /// image is annotation-text-independent (`subtree_fragment`
+    /// copies no annotations), so the right-hand image (new text)
+    /// equals the merged image (old text). In the take-right case the
+    /// live counterpart always exists in merged (merged starts as
+    /// `left.clone()` and pathless nodes sit under no field, so no
+    /// field decision orphans or remaps them) and always matches, so
+    /// exactly-one-match implies the match IS the live counterpart.
+    /// Every `has_secret` walk and `image()` charges the merge work
+    /// budget through the existing `charge` calls, plus one explicit
+    /// charge per scanned candidate, so a hostile wide module fails
+    /// closed with `Limit` instead of scanning unbounded.
+    fn translate_by_image(
+        &self,
+        from: &InfinityModule,
+        into: &InfinityModule,
+        id: NodeId,
+    ) -> Result<Option<NodeId>> {
+        if self.has_secret(from, id)? {
             return Ok(None);
-        };
-        self.resolve_path(into, &path)
+        }
+        let image = self.image(from, id)?;
+        let mut found: Option<NodeId> = None;
+        for (index, _) in into.nodes().iter().enumerate() {
+            let candidate = NodeId(index as u32);
+            if self.has_secret(into, candidate)? {
+                continue;
+            }
+            self.charge(1)?;
+            if self.image(into, candidate)? == image {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(candidate);
+            }
+        }
+        Ok(found)
     }
 
     /// Remap annotations and bindings off a left subtree that a `TakeRight`

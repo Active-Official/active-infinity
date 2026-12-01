@@ -89,7 +89,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::{Annotation, AnnotationKind, InfinityModule, Inode, NodeId, Provenance};
 use crate::layout::EncodeOpts;
-use crate::stream::merge_fragment;
 use crate::{decode, encode, encode_with, Error, Result};
 
 /// Largest module this merge accepts, in nodes, and the most right-hand nodes
@@ -377,17 +376,28 @@ pub fn merge(
     }
 
     let mut merged = left.clone();
+    // Counts only nodes a take actually appends (R2-INF-MRG-06): a
+    // second take of an already-imported shared cone appends 0, so
+    // the budget charges new nodes, not takes.
     let mut imported = 0usize;
     // Filled by the apply steps below and consumed by
     // `reconcile_metadata` before the final encode.
-    let mut state = RemapState::default();
+    let mut state = RemapState {
+        // One right-NodeId -> merged-NodeId map for the whole merge
+        // (R2-INF-MRG-06): sized here, shared by every
+        // `import_subtree` call below, so a shared cone is
+        // imported once.
+        shared_imports: vec![NodeId::NONE; right.node_count()],
+        ..Default::default()
+    };
     let mut additions: Vec<(String, NodeId)> = Vec::new();
     if let Some(root) = merged.root() {
         // Copy right-hand subtrees before mutating the root table, so the
         // fragment import never sees a borrowed root.
         for (name, decision) in &decisions {
             if let Decision::TakeRight(id) = decision {
-                let (copied, nodes) = import_subtree(&mut merged, right, *id)?;
+                let (copied, nodes) =
+                    import_subtree(&mut merged, right, *id, &mut state.shared_imports)?;
                 imported = imported.saturating_add(nodes);
                 if imported > MAX_MERGE_NODES {
                     return Err(Error::Limit {
@@ -606,10 +616,19 @@ enum Decision {
 /// every node a `TakeRight` replaced; `orphaned` holds every node a
 /// decision orphaned, whether or not it mapped. Grouping the two keeps
 /// the apply functions under clippy's argument limit.
+///
+/// `shared_imports` maps a right node to the merged node an earlier
+/// `TakeRight` already imported it as (R2-INF-MRG-06): one map for
+/// the whole merge, so a cone shared by two fields — or by a field
+/// and a binding — is imported once and the two aliases stay the
+/// same node. `NodeId::NONE` means "not imported yet". Sized by
+/// `right.node_count()` in `merge()`; `import_subtree` indexes it
+/// by right-node index.
 #[derive(Default)]
 struct RemapState {
     remap: BTreeMap<NodeId, NodeId>,
     orphaned: BTreeSet<NodeId>,
+    shared_imports: Vec<NodeId>,
 }
 
 /// One metadata triple offered as survivor evidence (R2-INF-MRG-01
@@ -2050,7 +2069,8 @@ fn apply_metadata(
                 }
                 BindingAction::TakeRight(id) => {
                     let old = bindings.get(&name).copied();
-                    let (copied, nodes) = import_subtree(merged, right, id)?;
+                    let (copied, nodes) =
+                        import_subtree(merged, right, id, &mut state.shared_imports)?;
                     *imported = imported.saturating_add(nodes);
                     if *imported > MAX_MERGE_NODES {
                         return Err(Error::Limit {
@@ -2123,7 +2143,7 @@ fn apply_nested(
         match decision {
             Decision::KeepLeft => {}
             Decision::TakeRight(id) => {
-                let (copied, nodes) = import_subtree(into, from, *id)?;
+                let (copied, nodes) = import_subtree(into, from, *id, &mut state.shared_imports)?;
                 *imported = imported.saturating_add(nodes);
                 if *imported > MAX_MERGE_NODES {
                     return Err(Error::Limit {
@@ -2275,17 +2295,91 @@ fn reconcile_metadata(
     }
 }
 
-/// Copy the reachable cone of `id` into `into`, returning the new root and the
-/// number of nodes appended.
+/// Copy the reachable cone of `id` into `into`, returning the new root and
+/// the number of nodes appended.
+///
+/// The cone is walked in post-order exactly as `subtree_fragment` walks
+/// it (same `seen` set, same `MAX_MERGE_EDGES` check, same `NodeRef`
+/// failures), but each node is materialised straight into `into`
+/// instead of into a throwaway fragment: `shared` is the one
+/// right-NodeId -> merged-NodeId map for the whole merge (R2-INF-MRG-06),
+/// so a node an earlier `TakeRight` already imported is reused instead
+/// of re-copied and a shared cone is imported once. `shared` is indexed
+/// by right-node index and sized by `right.node_count()` in `merge()`;
+/// `NodeId::NONE` means "not imported yet".
+///
+/// The returned count is the number of nodes this call APPENDED, not the
+/// cone size: a second take of a shared cone appends 0, so the `imported`
+/// budget charges only new nodes (D2). The remapped nodes are staged
+/// before any of them is pushed, so a remap failure leaves the caller's
+/// arena untouched — the fail-atomicity `merge_fragment` used to
+/// provide. `subtree_fragment` is unchanged: it still builds the
+/// comparison paths' fragments. The `merge_fragment` arena check
+/// (`base + import <= 1 << 22`) the old path carried is vacuous for
+/// merges — inputs are at most `MAX_MERGE_NODES` each and `imported`
+/// is capped at the same, so the arena stays far below 4,194,304 —
+/// and the output-ceiling check remains the exact backstop.
 fn import_subtree(
     into: &mut InfinityModule,
     from: &InfinityModule,
     id: NodeId,
+    shared: &mut [NodeId],
 ) -> Result<(NodeId, usize)> {
-    let fragment = subtree_fragment(from, id)?;
-    let nodes = fragment.node_count();
-    let root = merge_fragment(into, &fragment)?;
-    Ok((root, nodes))
+    debug_assert_eq!(shared.len(), from.node_count());
+    let mut order: Vec<NodeId> = Vec::new();
+    let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+    let mut stack = vec![(id, false)];
+    let mut edges = 0usize;
+    while let Some((node, expanded)) = stack.pop() {
+        if expanded {
+            order.push(node);
+            continue;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        if from.get(node).is_none() {
+            return Err(Error::NodeRef(node.0));
+        }
+        stack.push((node, true));
+        let children = from.get(node).map(Inode::children).unwrap_or_default();
+        edges = edges
+            .checked_add(children.len())
+            .filter(|total| *total <= MAX_MERGE_EDGES)
+            .ok_or(Error::Limit {
+                kind: "merge subtree edges",
+                limit: MAX_MERGE_EDGES as u64,
+            })?;
+        for child in children {
+            stack.push((child, false));
+        }
+    }
+    // Stage the remapped nodes first: a child already has its merged id
+    // in `mapped` — either an earlier take imported it, or it was staged
+    // earlier in this walk (post-order puts every child before its
+    // parent) — so a remap failure here fails before `into` is touched.
+    // A cycle (already refused by `validate_structure` before any
+    // import) still fails closed here: the back-edge child has no
+    // mapped id yet.
+    let mut mapped: Vec<NodeId> = shared.to_owned();
+    let mut staged: Vec<(NodeId, Inode)> = Vec::new();
+    let mut appended = 0usize;
+    for old in order {
+        if mapped[old.index()] != NodeId::NONE {
+            continue;
+        }
+        let node = from.get(old).ok_or(Error::NodeRef(old.0))?;
+        let remapped = crate::canonical::remap_node(node, &mapped)?;
+        mapped[old.index()] = NodeId((into.node_count() + appended) as u32);
+        staged.push((old, remapped));
+        appended += 1;
+    }
+    for (old, node) in staged {
+        let pushed = into.push(node);
+        debug_assert_eq!(pushed, mapped[old.index()]);
+        shared[old.index()] = pushed;
+    }
+    Ok((shared[id.index()], appended))
 }
 
 /// A module holding only the reachable cone of `id`.

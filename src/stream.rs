@@ -934,13 +934,6 @@ fn apply_ops(
     Ok(())
 }
 
-pub(crate) fn merge_fragment(
-    base: &mut InfinityModule,
-    fragment: &InfinityModule,
-) -> Result<NodeId> {
-    merge_fragment_with_limits(base, fragment, crate::layout::Limits::default())
-}
-
 pub(crate) fn merge_fragment_with_limits(
     base: &mut InfinityModule,
     fragment: &InfinityModule,

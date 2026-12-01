@@ -17,7 +17,14 @@
 //!   different annotations, the merge reports `<annotations>` rather than
 //!   guessing which intent, constraint or immutability flag survives. (An
 //!   annotation has no name to merge by, and two sides that each replaced the
-//!   same annotation would otherwise end up with both.)
+//!   same annotation would otherwise end up with both.) The comparison is
+//!   base-aware like bindings, provenance and extensions: a component
+//!   changed on one side only is taken, and only a component changed
+//!   differently on both sides conflicts (R2-INF-MRG-09). A container
+//!   subject is identified by its field path from the root, not by the
+//!   canonical image of its subtree, so an edit inside an annotated
+//!   container no longer renames its subject; a leaf subject still keys
+//!   by its image, and a secret-bearing subject still keys `"SECRET"`.
 //! - **Secret material** is never compared. A field whose subtree reaches a
 //!   secret conflicts even when both sides are byte-identical, so the outcome
 //!   says nothing about whether two secrets match (`SECURITY.md` I-2). The
@@ -27,8 +34,9 @@
 //!   it, and "unchanged" is judged by structure with secrets by presence
 //!   only, never by secret bytes.
 //!
-//! Bindings, provenance and extensions are base-aware: a component changed on
-//! one side only is taken, and a component changed differently on both sides is
+//! Bindings, provenance, extensions and annotations are base-aware: a
+//! component changed on one side only is taken, and a component changed
+//! differently on both sides is
 //! a conflict. When a `TakeRight` decision replaces a subtree, annotations
 //! and bindings naming nodes inside the replaced subtree follow the import:
 //! each replaced node is repointed at the node in the same structural
@@ -506,7 +514,15 @@ pub fn merge(
         )?;
     }
 
-    apply_metadata(&mut merged, right, plan, &mut imported, &ctx, &mut state)?;
+    apply_metadata(
+        &mut merged,
+        right,
+        plan,
+        &mut imported,
+        &ctx,
+        &mut state,
+        &mut conflicts,
+    )?;
 
     // Annotations and bindings whose subject was replaced by an import
     // follow the imported node; ones whose subject the decisions orphaned
@@ -515,6 +531,16 @@ pub fn merge(
     // with the rest of the unselected fragments.
     let live = ctx.field_reachable(&merged)?;
     reconcile_metadata(&mut merged, &state.remap, &state.orphaned, &live);
+
+    // The annotation take-right translation in `apply_metadata` can
+    // fail after the field decisions (R2-INF-MRG-09): a right-hand
+    // annotation whose subject has no home in the merged module cannot
+    // be installed, so the merge conflicts instead of silently dropping
+    // it. That is the only conflict source after the early return
+    // above, so this check fires only for that case.
+    if !conflicts.is_empty() {
+        return Ok(Merge::Conflicts(conflicts.into_vec()));
+    }
 
     // The output ceiling, checked BEFORE the canonical encode (INF-MERGE-04):
     // a clean merge imports at most one right-hand cone on top of the left
@@ -681,6 +707,56 @@ struct MetaPlan {
     provenance: Option<Option<Provenance>>,
     /// `Some(new set)` applies the right-hand extensions.
     extensions: Option<Vec<(u64, Vec<u8>)>>,
+    /// `Some(new set)` applies the right-hand annotations. The entries
+    /// name right-hand nodes; `apply_metadata` translates them to merged
+    /// node ids by field path before installing them (R2-INF-MRG-09).
+    annotations: Option<Vec<Annotation>>,
+}
+
+/// One step of a field path from a module root (R2-INF-MRG-09).
+///
+/// `Field` names a table field; `Index` names a positional child — an
+/// array element, or the child at that index of any other fixed-shape
+/// variant. The two forms never mix at one parent: tables pair children
+/// by field name, everything else positionally, exactly like the
+/// `remap_cone` pairing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathSeg {
+    Field(String),
+    Index(usize),
+}
+
+/// Render a field path as a key string (R2-INF-MRG-09).
+///
+/// The root is the empty string; a table field appends `.` plus the
+/// escaped name; a positional child appends `[index]`. The escaping
+/// (`\`, `.`, `[`, `]` inside a name) keeps the rendering injective:
+/// a field literally named `a.b` renders `.a\.b`, never `.a.b`, so two
+/// different positions never share a key.
+fn format_path(path: &[PathSeg]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            PathSeg::Field(name) => {
+                out.push('.');
+                for character in name.chars() {
+                    match character {
+                        '\\' => out.push_str("\\\\"),
+                        '.' => out.push_str("\\."),
+                        '[' => out.push_str("\\["),
+                        ']' => out.push_str("\\]"),
+                        _ => out.push(character),
+                    }
+                }
+            }
+            PathSeg::Index(index) => {
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+        }
+    }
+    out
 }
 
 /// Memoized `has_secret` answers per (module, node) within one
@@ -1271,10 +1347,22 @@ impl Ctx<'_> {
         // provenance and extensions sections already spent.
         self.redaction.set(extensions_budget);
 
-        // Annotations: no name to merge by, so any difference is a conflict.
-        // The comparison is order-insensitive and redacted.
-        if self.annotation_keys(self.left)? != self.annotation_keys(self.right)? {
-            conflicts.push("<annotations>".to_string(), ConflictKind::KindMismatch)?;
+        // Annotations: base-aware like provenance and extensions
+        // (R2-INF-MRG-09). The comparison is order-insensitive and
+        // redacted, and a container subject keys by its field path from
+        // the root (see `subject_key`), so an edit inside an annotated
+        // container no longer counts as a different annotation. When
+        // base agrees with one side, the other side's set is taken; only
+        // a two-sided difference conflicts.
+        let left_key = self.annotation_keys(self.left)?;
+        let right_key = self.annotation_keys(self.right)?;
+        if left_key != right_key {
+            let base_key = self.annotation_keys(self.base)?;
+            if base_key == left_key {
+                plan.annotations = Some(self.right.annotations().to_vec());
+            } else if base_key != right_key {
+                conflicts.push("<annotations>".to_string(), ConflictKind::KindMismatch)?;
+            }
         }
         Ok(plan)
     }
@@ -1284,22 +1372,12 @@ impl Ctx<'_> {
         let mut budget = self.redaction.get();
         let mut keys = Vec::with_capacity(module.annotations().len());
         for annotation in module.annotations() {
-            let subject = if self.has_secret(module, annotation.node)? {
-                "SECRET".to_string()
-            } else {
-                hex(&self.image(module, annotation.node)?)
-            };
+            let subject = self.subject_key(module, annotation.node)?;
             let (code, text, expr) = match &annotation.kind {
                 AnnotationKind::Intent(text) => (0u8, text.clone(), String::new()),
-                AnnotationKind::Constraint { source, expr } => (
-                    1,
-                    source.clone(),
-                    if self.has_secret(module, *expr)? {
-                        "SECRET".to_string()
-                    } else {
-                        hex(&self.image(module, *expr)?)
-                    },
-                ),
+                AnnotationKind::Constraint { source, expr } => {
+                    (1, source.clone(), self.subject_key(module, *expr)?)
+                }
                 AnnotationKind::AiImmutable(flag) => (2, flag.to_string(), String::new()),
             };
             let text = crate::interop::redact_within(&text, &secrets, &mut budget)?;
@@ -1308,6 +1386,212 @@ impl Ctx<'_> {
         self.redaction.set(budget);
         keys.sort();
         Ok(keys)
+    }
+
+    /// The comparison key for one annotation subject or constraint
+    /// expression (R2-INF-MRG-09).
+    ///
+    /// A secret-bearing cone still keys `"SECRET"`: the key must never
+    /// hold secret material and the outcome must never depend on secret
+    /// equality. A leaf keys by the canonical image of its subtree, as
+    /// before — a leaf has no contents below it, so its image IS the
+    /// node (this also preserves the rename case in
+    /// `inf_merge03_annotation_ghost_tests` test 7, where left annotates
+    /// `f.x` and right annotates the renamed `f.z`, both `Int(10)`).
+    /// A container keys by its field path from the root (`"P"` plus the
+    /// path; the root itself is `"P"`), so an edit inside the container
+    /// — a content change the field decisions already own — no longer
+    /// renames its subject. A container with no path (unreachable from
+    /// the root, or below an `Interpolate` or `SchemaField`, whose
+    /// children are projections rather than positions) falls back to
+    /// the image key, exactly as before: fail-closed, never guessed.
+    fn subject_key(&self, module: &InfinityModule, id: NodeId) -> Result<String> {
+        if self.has_secret(module, id)? {
+            return Ok("SECRET".to_string());
+        }
+        let node = module.get(id).ok_or(Error::NodeRef(id.0))?;
+        if node.children().is_empty() {
+            return Ok(format!("I{}", hex(&self.image(module, id)?)));
+        }
+        match self.node_path(module, id)? {
+            Some(path) => Ok(format!("P{}", format_path(&path))),
+            None => Ok(format!("I{}", hex(&self.image(module, id)?))),
+        }
+    }
+
+    /// The field path of `target` from `module`'s root, if the node
+    /// occupies a stable position (R2-INF-MRG-09).
+    ///
+    /// The walk is depth-first from the root, in a deterministic order
+    /// — table fields sorted by name (arena order may differ across
+    /// modules), array and fixed-shape children by index — with a
+    /// visited set, so a node shared by two fields takes the first path
+    /// in that order on every side. Children of `Interpolate` and
+    /// `SchemaField` are never descended into: their child lists are
+    /// filtered or optional projections, so a positional pairing there
+    /// could match unrelated nodes (the same rule `remap_cone` uses).
+    /// A node the walk never reaches has no position to key by.
+    /// Every visited node and edge is charged to the merge work budget,
+    /// like `has_secret` charges its walk, so a hostile wide module
+    /// fails closed with `Limit` instead of walking unbounded.
+    fn node_path(&self, module: &InfinityModule, target: NodeId) -> Result<Option<Vec<PathSeg>>> {
+        let Some(root) = module.root() else {
+            return Ok(None);
+        };
+        let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+        // (node, path from the root). The stack pops in reverse push
+        // order, so children are pushed in reverse deterministic order
+        // to visit them in order.
+        let mut stack: Vec<(NodeId, Vec<PathSeg>)> = vec![(root, Vec::new())];
+        while let Some((id, path)) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            self.charge(1)?;
+            if id == target {
+                return Ok(Some(path));
+            }
+            let Some(node) = module.get(id) else {
+                return Err(Error::NodeRef(id.0));
+            };
+            let children = node.children();
+            self.charge(children.len())?;
+            match node {
+                Inode::Table { fields } | Inode::SchemaTable { fields, .. } => {
+                    let mut named: Vec<(&str, NodeId)> = fields
+                        .iter()
+                        .map(|(name, child)| (name.as_str(), *child))
+                        .collect();
+                    named.sort_by(|a, b| a.0.cmp(b.0));
+                    for (name, child) in named.into_iter().rev() {
+                        let mut child_path = path.clone();
+                        child_path.push(PathSeg::Field(name.to_string()));
+                        stack.push((child, child_path));
+                    }
+                }
+                Inode::Interpolate { .. } | Inode::SchemaField(_) => {
+                    // Projections, not positions: never descend.
+                }
+                _ => {
+                    for (index, child) in children.into_iter().enumerate().rev() {
+                        let mut child_path = path.clone();
+                        child_path.push(PathSeg::Index(index));
+                        stack.push((child, child_path));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The node a field path names in `module`, if the module holds
+    /// that shape along the whole path (R2-INF-MRG-09).
+    ///
+    /// This mirrors `node_path`'s pairing rule exactly — field names
+    /// for tables, indices for arrays and other fixed-shape variants,
+    /// never through `Interpolate` or `SchemaField` — so a path read
+    /// off one module resolves in another exactly when the second
+    /// holds the same positions. Every step is charged to the merge
+    /// work budget.
+    fn resolve_path(&self, module: &InfinityModule, path: &[PathSeg]) -> Result<Option<NodeId>> {
+        let Some(mut current) = module.root() else {
+            return Ok(None);
+        };
+        for seg in path {
+            self.charge(1)?;
+            let Some(node) = module.get(current) else {
+                return Err(Error::NodeRef(current.0));
+            };
+            match (node, seg) {
+                (
+                    Inode::Table { fields } | Inode::SchemaTable { fields, .. },
+                    PathSeg::Field(name),
+                ) => {
+                    let Some(next) = fields
+                        .iter()
+                        .find(|(field, _)| field == name)
+                        .map(|(_, id)| *id)
+                    else {
+                        return Ok(None);
+                    };
+                    current = next;
+                }
+                (Inode::Table { .. } | Inode::SchemaTable { .. }, PathSeg::Index(_)) => {
+                    return Ok(None);
+                }
+                (Inode::Array { elements }, PathSeg::Index(index)) => {
+                    let Some(next) = elements.get(*index).copied() else {
+                        return Ok(None);
+                    };
+                    current = next;
+                }
+                (Inode::Interpolate { .. } | Inode::SchemaField(_), _) => return Ok(None),
+                (_, PathSeg::Field(_)) => return Ok(None),
+                (other, PathSeg::Index(index)) => {
+                    let children = other.children();
+                    let Some(next) = children.get(*index).copied() else {
+                        return Ok(None);
+                    };
+                    current = next;
+                }
+            }
+        }
+        Ok(Some(current))
+    }
+
+    /// Translate a right-hand annotation set into merged node ids
+    /// (R2-INF-MRG-09): each subject and constraint expression is
+    /// located by its field path from the right root and resolved in
+    /// the merged module, whose field structure is final by the time
+    /// `apply_metadata` runs. `None` when any subject or expression
+    /// has no home in the merged module — its field was deleted, or
+    /// reshaped by the field decisions — so the caller conflicts
+    /// fail-closed instead of installing a partial set.
+    fn translate_annotations(
+        &self,
+        from: &InfinityModule,
+        into: &InfinityModule,
+        annotations: &[Annotation],
+    ) -> Result<Option<Vec<Annotation>>> {
+        let mut out = Vec::with_capacity(annotations.len());
+        for annotation in annotations {
+            let Some(subject) = self.translate_node(from, into, annotation.node)? else {
+                return Ok(None);
+            };
+            let kind = match &annotation.kind {
+                AnnotationKind::Constraint { source, expr } => {
+                    let Some(expr) = self.translate_node(from, into, *expr)? else {
+                        return Ok(None);
+                    };
+                    AnnotationKind::Constraint {
+                        source: source.clone(),
+                        expr,
+                    }
+                }
+                other => other.clone(),
+            };
+            out.push(Annotation {
+                node: subject,
+                kind,
+            });
+        }
+        Ok(Some(out))
+    }
+
+    /// One node's merged counterpart, by field path (R2-INF-MRG-09).
+    /// `None` when the node has no path in `from` (unreachable from
+    /// its root, or below an `Interpolate` or `SchemaField`) or the
+    /// path does not resolve in `into`.
+    fn translate_node(
+        &self,
+        from: &InfinityModule,
+        into: &InfinityModule,
+        id: NodeId,
+    ) -> Result<Option<NodeId>> {
+        let Some(path) = self.node_path(from, id)? else {
+            return Ok(None);
+        };
+        self.resolve_path(into, &path)
     }
 
     /// Remap annotations and bindings off a left subtree that a `TakeRight`
@@ -2069,6 +2353,7 @@ fn apply_metadata(
     imported: &mut usize,
     ctx: &Ctx,
     state: &mut RemapState,
+    conflicts: &mut ConflictSet,
 ) -> Result<()> {
     if !plan.bindings.is_empty() {
         let mut bindings: BTreeMap<String, NodeId> = merged.bindings().iter().cloned().collect();
@@ -2109,6 +2394,26 @@ fn apply_metadata(
     }
     if let Some(extensions) = plan.extensions {
         merged.set_extensions(extensions);
+    }
+    if let Some(annotations) = plan.annotations {
+        // The right-hand set is taken: translate its subjects (and
+        // constraint expressions) from right node ids to merged node
+        // ids by field path, then install the set whole. A subject or
+        // expression with no home in the merged module — its field was
+        // deleted, or reshaped by the field decisions — cannot be
+        // installed, so the merge conflicts instead of silently
+        // installing a partial set (R2-INF-MRG-09).
+        match ctx.translate_annotations(right, merged, &annotations)? {
+            Some(translated) => {
+                merged.clear_annotations();
+                for annotation in translated {
+                    merged.annotate(annotation.node, annotation.kind);
+                }
+            }
+            None => {
+                conflicts.push("<annotations>".to_string(), ConflictKind::KindMismatch)?;
+            }
+        }
     }
     Ok(())
 }

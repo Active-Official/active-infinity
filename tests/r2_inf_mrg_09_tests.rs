@@ -49,10 +49,26 @@
 //! fail with exactly `Conflicts([<annotations> KindMismatch])`;
 //! 09s, 09t, 09u, 09v, 09w already pass (control pins proving the
 //! constructions are valid).
+//!
+//! Round 3 (R2 verdict NOT CLEAN: 1 Medium, tests `r2_09y`–`r2_09z`):
+//! cached secret candidates bypass the merge-work budget in
+//! `translate_by_image` — `charge(1)?` sits AFTER the `has_secret`
+//! skip, and a memo hit charges nothing, so after the first scan
+//! populates the memo every subsequent pathless annotation translation
+//! rescans every cached secret-bearing candidate for free. The
+//! corrected exploit shape is 100 pathless annotations x 45,000
+//! orphaned secret leaves: (100 - 1) x 45,000 = 4,455,000 uncharged
+//! candidate iterations, above `MAX_MERGE_WORK` 4,194,304 (09y must
+//! fail closed with `Limit { kind: "merge work" }`; the just-under
+//! control 100 x 40,000 = 3,960,000 stays Clean, 09z).
+//!
+//! Fail-before (unmodified `33afaef`): 09y returns Clean with 100
+//! annotations; 09z already passes (control pin proving the
+//! construction is valid).
 
 use active_infinity::{
-    content_hash, decode, encode, merge, AnnotationKind, Conflict, ConflictKind, InfinityModule,
-    Inode, InterpPart, Merge, NodeId, SchemaFieldSpec, SecretBytes, TypeSpec,
+    content_hash, decode, encode, merge, AnnotationKind, Conflict, ConflictKind, Error,
+    InfinityModule, Inode, InterpPart, Merge, NodeId, SchemaFieldSpec, SecretBytes, TypeSpec,
 };
 
 fn int_fields(fields: &[(&str, i64)]) -> InfinityModule {
@@ -1122,4 +1138,107 @@ fn r2_09x_one_sided_right_change_on_pathless_constraint_expr_is_adopted() {
         other => panic!("unexpected annotation kind: {other:?}"),
     }
     assert_canonical(&merged);
+}
+
+/// R3: the corrected exploit shape — `subjects` pathless tables
+/// `Table { v: Int(i) }` (distinct images, each annotated
+/// `Intent(text)`) plus `secrets` orphaned secret leaves with identical
+/// bytes, pushed with no field. The subjects are unreachable from the
+/// root, so every one-sided annotation change goes through
+/// `translate_by_image`, which scans every candidate of the merged
+/// module once per annotation. No `assert_canonical`: the subjects are
+/// unreachable from the root (09p precedent).
+fn wide_secret_module(text: &str, subjects: usize, secrets: usize) -> InfinityModule {
+    let mut m = int_fields(&[("a", 1)]);
+    for i in 0..subjects {
+        let v = m.push(Inode::Int(i as i64));
+        let subject = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        m.annotate(subject, AnnotationKind::Intent(text.into()));
+    }
+    for _ in 0..secrets {
+        m.push(Inode::Secret(SecretBytes::new(b"s".to_vec())));
+    }
+    m
+}
+
+#[test]
+fn r2_09y_cached_secret_candidates_over_budget_fail_closed_with_limit() {
+    // R3 (R2 verdict NOT CLEAN, 1 Medium): cached secret candidates
+    // bypass the merge-work budget in `translate_by_image` — the
+    // `charge(1)?` sits AFTER the `has_secret` skip, and a memo hit
+    // charges nothing, so after the first scan populates the memo every
+    // subsequent pathless annotation translation rescans every cached
+    // secret-bearing candidate for free. 100 annotations x 45,000
+    // orphaned secret leaves = (100 - 1) x 45,000 = 4,455,000
+    // uncharged candidate iterations, above MAX_MERGE_WORK 4,194,304 —
+    // so the merge must fail closed with `Limit { kind: "merge work" }`.
+    // Pre-fix it returns Clean with 100 annotations (fail-before).
+    // The reviewer's literal 5,000 x 1,000 numbers are NOT used: with
+    // 5,000 subjects the non-secret candidate charges alone would trip
+    // the budget before the bypass matters; the bypass bites when
+    // secret candidates dominate the arena (S >> A).
+    use active_infinity::merge::MAX_MERGE_WORK;
+
+    let base = wide_secret_module("note", 100, 45_000);
+    let left = wide_secret_module("note", 100, 45_000);
+    let right = wide_secret_module("other", 100, 45_000);
+    match merge(&base, &left, &right) {
+        Err(Error::Limit { kind, limit }) => {
+            assert_eq!(kind, "merge work");
+            assert_eq!(limit, MAX_MERGE_WORK as u64);
+            println!(
+                "R2-INF-MRG-09y: over-budget cached-secret scan fails closed: Limit {{ kind: {kind}, limit: {limit} }}"
+            );
+        }
+        Ok(Merge::Clean(merged)) => panic!(
+            "expected Error::Limit {{ kind: \"merge work\", .. }}, got Clean with {} annotations",
+            merged.annotations().len()
+        ),
+        Ok(Merge::Conflicts(found)) => panic!(
+            "expected Error::Limit {{ kind: \"merge work\", .. }}, got {} conflicts",
+            found.len()
+        ),
+        Err(other) => {
+            panic!("expected Error::Limit {{ kind: \"merge work\", .. }}, got Err({other:?})")
+        }
+    }
+}
+
+#[test]
+fn r2_09z_just_under_boundary_cached_secret_scan_stays_clean() {
+    // R3 control: the same construction with 40,000 secret leaves —
+    // uncharged iterations (100 - 1) x 40,000 = 3,960,000 <
+    // MAX_MERGE_WORK 4,194,304 — stays Clean post-fix, with all 100
+    // right annotations adopted. This proves the fix is a budget fix,
+    // not a shape ban.
+    let base = wide_secret_module("note", 100, 40_000);
+    let left = wide_secret_module("note", 100, 40_000);
+    let right = wide_secret_module("other", 100, 40_000);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09z: just-under-boundary cached-secret scan stays Clean: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 100);
+    let mut seen = std::collections::BTreeSet::new();
+    for annotation in merged.annotations() {
+        assert_eq!(
+            annotation.kind,
+            AnnotationKind::Intent("other".to_string()),
+            "every adopted annotation is the right-hand text"
+        );
+        let Inode::Table { fields } = merged.get(annotation.node).expect("subject") else {
+            panic!("the adopted subject is not a table");
+        };
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, "v");
+        let Some(Inode::Int(i)) = merged.get(fields[0].1) else {
+            panic!("the adopted subject's field is not an int");
+        };
+        assert!(seen.insert(*i), "each subject image adopted once");
+    }
+    assert_eq!(seen.len(), 100);
+    assert_eq!(intent_on(&merged, "note"), None);
 }

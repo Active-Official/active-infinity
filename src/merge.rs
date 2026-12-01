@@ -1654,9 +1654,13 @@ impl Ctx<'_> {
     /// field decision orphans or remaps them) and always matches, so
     /// exactly-one-match implies the match IS the live counterpart.
     /// Every `has_secret` walk and `image()` charges the merge work
-    /// budget through the existing `charge` calls, plus one explicit
-    /// charge per scanned candidate, so a hostile wide module fails
-    /// closed with `Limit` instead of scanning unbounded.
+    /// budget through the existing `charge` calls, and every scanned
+    /// candidate is charged one unit BEFORE the secret check — a
+    /// memoised `has_secret` hit charges nothing, so charging after
+    /// the skip would let a hostile wide module rescan cached
+    /// secret-bearing candidates for free. Charging first keeps the
+    /// scan bounded: a hostile wide module fails closed with `Limit`
+    /// instead of scanning unbounded.
     fn translate_by_image(
         &self,
         from: &InfinityModule,
@@ -1670,10 +1674,10 @@ impl Ctx<'_> {
         let mut found: Option<NodeId> = None;
         for (index, _) in into.nodes().iter().enumerate() {
             let candidate = NodeId(index as u32);
+            self.charge(1)?;
             if self.has_secret(into, candidate)? {
                 continue;
             }
-            self.charge(1)?;
             if self.image(into, candidate)? == image {
                 if found.is_some() {
                     return Ok(None);

@@ -114,11 +114,15 @@ pub const MAX_MERGE_WORK: usize = 16 * MAX_MERGE_NODES;
 /// traversal is built.
 pub const MAX_MERGE_EDGES: usize = 4 * MAX_MERGE_NODES;
 
-/// Canonical subtree bytes a merge encodes while comparing.
+/// Canonical subtree bytes a merge encodes while comparing, plus the
+/// extension payload bytes it hashes while comparing (R2-INF-MRG-07).
 ///
 /// Equality compares re-encoded fragments, and a small node set can share one
 /// large value across thousands of fields, so a node budget alone would let
-/// the work amplify to gigabytes. This budget bounds the encoding itself.
+/// the work amplify to gigabytes. This budget bounds the encoding itself —
+/// and the extension hashing, which `extensions_key` charges here per
+/// payload byte, so comparison work stays visible to the budget that
+/// bounds it.
 pub const MAX_MERGE_BYTES: usize = 256 << 20;
 
 /// Total bytes of conflict paths one merge may report.
@@ -1241,14 +1245,20 @@ impl Ctx<'_> {
         // payloads. A payload that is not text is redacted at the byte level
         // and hashed (INF-MERGE-02), so a set holding one next to a secret
         // compares like any other; only a redaction-budget exhaustion still
-        // refuses the comparison and conflicts.
+        // refuses the comparison and conflicts. A payload with no secret
+        // beside it is hashed the same way (R2-INF-MRG-07) instead of
+        // hex-encoded, and every hashed byte is charged to the merge-bytes
+        // budget through `Ctx::charge_bytes`, so the comparison work is
+        // visible there: a `Limit { kind: "merge bytes" }` from any of the
+        // three keyings propagates as the merge's error, exactly like the
+        // canonical-encoding charge in `Ctx::image`.
         let mut extensions_budget = self.redaction.get();
-        let left_key = extensions_key(self.left, &mut extensions_budget);
-        let right_key = extensions_key(self.right, &mut extensions_budget);
+        let left_key = extensions_key(self.left, &mut extensions_budget, self)?;
+        let right_key = extensions_key(self.right, &mut extensions_budget, self)?;
         if left_key.is_none() || right_key.is_none() {
             conflicts.push("<extensions>".to_string(), ConflictKind::KindMismatch)?;
         } else if left_key != right_key {
-            let base_key = extensions_key(self.base, &mut extensions_budget);
+            let base_key = extensions_key(self.base, &mut extensions_budget, self)?;
             if left_key == base_key {
                 plan.extensions = Some(self.right.extensions().to_vec());
             } else if right_key != base_key {
@@ -2661,10 +2671,25 @@ fn provenance_key(
 /// (INF-MERGE-02 used to return `None` here for every non-UTF-8 payload next
 /// to a secret, which made any such module unmergeable even for a no-op
 /// merge; the binary arm below is what replaced that refusal.)
-fn extensions_key(module: &InfinityModule, budget: &mut usize) -> Option<String> {
+///
+/// `Err` means the merge-bytes budget is exhausted: the no-secret arm
+/// charges every payload byte it hashes to `MAX_MERGE_BYTES` through
+/// `Ctx::charge_bytes` (R2-INF-MRG-07), and the charge propagates so the
+/// merge refuses with `Limit { kind: "merge bytes" }` instead of paying
+/// unbounded comparison work. The secret arms keep their existing
+/// redaction-budget charge and their `None`-on-exhaustion shape.
+fn extensions_key(
+    module: &InfinityModule,
+    budget: &mut usize,
+    ctx: &Ctx,
+) -> Result<Option<String>> {
     let secrets = crate::interop::secret_texts(module);
-    let mut extensions = module.extensions().to_vec();
-    extensions.sort_by_key(|(tag, _)| *tag);
+    // Borrowed entries, sorted by tag (R2-INF-MRG-07): `extensions()`
+    // returns `&[(u64, Vec<u8>)]`, so the old `.to_vec()` deep-cloned
+    // every payload before comparing a byte. Sorting references compares
+    // the same set without copying a payload.
+    let mut extensions: Vec<&(u64, Vec<u8>)> = module.extensions().iter().collect();
+    extensions.sort_by_key(|entry| entry.0);
     let mut out = String::new();
     // Raw secret bytes, computed once and only when a payload is not UTF-8:
     // the text path works on the lossy `secret_texts`, which would never
@@ -2673,11 +2698,31 @@ fn extensions_key(module: &InfinityModule, budget: &mut usize) -> Option<String>
     for (tag, payload) in extensions {
         out.push_str(&format!("{tag}:{}:", payload.len()));
         if secrets.is_empty() {
-            out.push_str(&hex(&payload));
+            // R2-INF-MRG-07: hash the payload instead of hex-encoding it.
+            // The old arm rendered 2 bytes per payload byte purely to
+            // compare it, charging nothing, so a 32 MiB extension cost
+            // ~222 MiB of peak RSS. A `blake3::Hasher` fed the payload
+            // streams it without materialising anything (the payload is
+            // already held by the caller), and the key holds only the
+            // 32-byte digest: `H:<hex(digest)>`, the byte-secret arm's
+            // convention below, so key equality means `(tag, len, digest)`
+            // equality and no arm can be mistaken for the `len:text` arm.
+            // The no-secret arm holds no secrets by definition
+            // (`secrets.is_empty()`), so hashing the raw payload is fine.
+            // The hashed bytes are charged to the merge-bytes budget
+            // before the hash runs, so an exhausted budget refuses
+            // without doing the work.
+            ctx.charge_bytes(payload.len())?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(payload);
+            out.push_str(&format!("H:{}", hex(hasher.finalize().as_bytes())));
         } else {
-            match std::str::from_utf8(&payload) {
+            match std::str::from_utf8(payload) {
                 Ok(text) => {
-                    let text = crate::interop::redact_within(text, &secrets, budget).ok()?;
+                    let Some(text) = crate::interop::redact_within(text, &secrets, budget).ok()
+                    else {
+                        return Ok(None);
+                    };
                     out.push_str(&format!("{}:{}", text.len(), text));
                 }
                 Err(_) => {
@@ -2689,15 +2734,18 @@ fn extensions_key(module: &InfinityModule, budget: &mut usize) -> Option<String>
                     // unambiguous against the `len:text` arm above.
                     let raw_secrets =
                         byte_secrets.get_or_insert_with(|| crate::interop::secret_bytes(module));
-                    let redacted =
-                        crate::interop::redact_bytes_within(&payload, raw_secrets, budget).ok()?;
+                    let Some(redacted) =
+                        crate::interop::redact_bytes_within(payload, raw_secrets, budget).ok()
+                    else {
+                        return Ok(None);
+                    };
                     out.push_str(&format!("H:{}", hex(blake3::hash(&redacted).as_bytes())));
                 }
             }
         }
         out.push(';');
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn hex(bytes: &[u8]) -> String {

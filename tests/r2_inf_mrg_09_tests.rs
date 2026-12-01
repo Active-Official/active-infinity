@@ -32,10 +32,27 @@
 //! 09m fail with `Conflicts([<annotations> KindMismatch])` for identical
 //! annotations; 09c, 09e, 09h, 09j, 09k already behave as specified.
 //! Run with `--test-threads=1` like the other merge suites.
+//!
+//! Round 2 (R1 verdict NOT CLEAN: 2 Mediums, tests `r2_09n`–`r2_09x`):
+//! Finding 1 — the flat `code|subject|expr|text` key lets a `|` inside
+//! any component collide across a boundary, so a one-sided right change
+//! is silently lost (09n: `|` in a field name and in the text;
+//! 09o: `|` in a constraint expression and in the source). Finding 2 —
+//! a right-hand one-sided change on a pathless annotation subject
+//! (unreachable from the root, or below `Interpolate` / `SchemaField`)
+//! cannot be translated, so the merge conflicts instead of adopting
+//! it (09p, 09q, 09r, 09x, with left-side mirrors 09s–09u and
+//! fail-closed ambiguity pins 09v, 09w).
+//!
+//! Fail-before (unmodified `235ac13`): 09n, 09o fail Clean with ZERO
+//! annotations (the right change is never adopted); 09p, 09q, 09r, 09x
+//! fail with exactly `Conflicts([<annotations> KindMismatch])`;
+//! 09s, 09t, 09u, 09v, 09w already pass (control pins proving the
+//! constructions are valid).
 
 use active_infinity::{
     content_hash, decode, encode, merge, AnnotationKind, Conflict, ConflictKind, InfinityModule,
-    Inode, Merge, NodeId, SecretBytes,
+    Inode, InterpPart, Merge, NodeId, SchemaFieldSpec, SecretBytes, TypeSpec,
 };
 
 fn int_fields(fields: &[(&str, i64)]) -> InfinityModule {
@@ -617,5 +634,492 @@ fn r2_09m_one_sided_annotation_change_on_dotted_field_is_adopted() {
         "the merged node at field `a.b` must carry the right side's annotation"
     );
     assert_eq!(intent_on(&merged, "note"), None);
+    assert_canonical(&merged);
+}
+
+// ---------------------------------------------------------------------------
+// R2-INF-MRG-09 round 2: Finding 1 — `|` collisions in the flat key.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_09n_pipe_in_field_name_and_text_collision_is_disambiguated() {
+    // Finding 1: left `Intent("x||y")` on container field `a` and right
+    // `Intent("y")` on container field `a||x` serialize to the SAME flat
+    // key `0|P.a||x||y` on the unmodified tree, so the comparison sees
+    // the two sets as agreeing, keeps the left set, and the field
+    // decision then orphans it — Clean with ZERO annotations. After
+    // the fix the keys differ and the right change is adopted.
+    let mk_left = || {
+        let mut m = InfinityModule::new();
+        let v = m.push(Inode::Int(1));
+        let table = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        let b = m.push(Inode::Int(2));
+        let root = m.push(Inode::Table {
+            fields: vec![("a".to_string(), table), ("b".to_string(), b)],
+        });
+        m.set_root(Some(root));
+        m.annotate(table, AnnotationKind::Intent("x||y".into()));
+        m
+    };
+    let mk_right = || {
+        let mut m = InfinityModule::new();
+        let v = m.push(Inode::Int(1));
+        let table = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        let b = m.push(Inode::Int(2));
+        let root = m.push(Inode::Table {
+            fields: vec![("a||x".to_string(), table), ("b".to_string(), b)],
+        });
+        m.set_root(Some(root));
+        m.annotate(table, AnnotationKind::Intent("y".into()));
+        m
+    };
+    let base = mk_left();
+    let left = mk_left();
+    let right = mk_right();
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09n: pipe collision: clean, annotations={}, y at a||x: {:?}",
+        merged.annotations().len(),
+        intent_on(&merged, "y"),
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    assert_eq!(
+        intent_on(&merged, "y"),
+        Some(node_at(&merged, &["a||x"])),
+        "the merged node at field `a||x` must carry the right side's annotation"
+    );
+    assert_eq!(intent_on(&merged, "x||y"), None);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn r2_09o_pipe_in_constraint_expr_and_source_collision_is_disambiguated() {
+    // Finding 1 through the `expr` component: left
+    // `Constraint { source: "x|y", expr: table at field "a" }` and right
+    // `Constraint { source: "y", expr: table at field "a|x" }` both
+    // serialize to `1|P|P.a|x|y` on the unmodified tree (a single pipe
+    // in each — the double-pipe variant does NOT collide, checked char
+    // by char), so the comparison sees the sets as agreeing, keeps the
+    // left set, and the field decision orphans its expression — Clean
+    // with ZERO annotations. After the fix the keys differ and the
+    // right change is adopted.
+    let mk_left = || {
+        let mut m = InfinityModule::new();
+        let v = m.push(Inode::Int(1));
+        let table = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        let b = m.push(Inode::Int(2));
+        let root = m.push(Inode::Table {
+            fields: vec![("a".to_string(), table), ("b".to_string(), b)],
+        });
+        m.set_root(Some(root));
+        m.annotate(
+            root,
+            AnnotationKind::Constraint {
+                source: "x|y".into(),
+                expr: table,
+            },
+        );
+        m
+    };
+    let mk_right = || {
+        let mut m = InfinityModule::new();
+        let v = m.push(Inode::Int(1));
+        let table = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        let b = m.push(Inode::Int(2));
+        let root = m.push(Inode::Table {
+            fields: vec![("a|x".to_string(), table), ("b".to_string(), b)],
+        });
+        m.set_root(Some(root));
+        m.annotate(
+            root,
+            AnnotationKind::Constraint {
+                source: "y".into(),
+                expr: table,
+            },
+        );
+        m
+    };
+    let base = mk_left();
+    let left = mk_left();
+    let right = mk_right();
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09o: pipe collision in constraint expr/source: clean, annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let annotation = &merged.annotations()[0];
+    assert_eq!(annotation.node, merged.root().unwrap());
+    match &annotation.kind {
+        AnnotationKind::Constraint { source, expr } => {
+            assert_eq!(source, "y");
+            assert_eq!(
+                *expr,
+                node_at(&merged, &["a|x"]),
+                "the constraint expression must be the node at field `a|x`"
+            );
+        }
+        other => panic!("unexpected annotation kind: {other:?}"),
+    }
+    assert_canonical(&merged);
+}
+
+// ---------------------------------------------------------------------------
+// R2-INF-MRG-09 round 2: Finding 2 — pathless subjects, take-right.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_09p_one_sided_right_change_on_pathless_container_is_adopted() {
+    // Finding 2: the subject table is unreachable from the root (the
+    // 09h shape minus the secret), so `node_path` returns `None` and
+    // the take-right translation fails — the merge conflicts on
+    // `<annotations>` on the unmodified tree instead of adopting the
+    // one-sided right change. No `assert_canonical`: the subject is
+    // unreachable from the root (09h omits it for the same reason).
+    let mk = |text: &str| {
+        let mut m = int_fields(&[("a", 1)]);
+        let v = m.push(Inode::Int(1));
+        let subject = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        m.annotate(subject, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("note");
+    let right = mk("other");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09p: one-sided right change on a pathless container adopted: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the right annotation is adopted");
+    let Inode::Table { fields } = merged.get(node).expect("subject") else {
+        panic!("the adopted subject is not a table");
+    };
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].0, "v");
+    assert_eq!(merged.get(fields[0].1), Some(&Inode::Int(1)));
+    assert_eq!(intent_on(&merged, "note"), None);
+}
+
+#[test]
+fn r2_09q_one_sided_right_change_on_interpolate_child_is_adopted() {
+    // Finding 2 below an `Interpolate`: the subject is the `Str("bob")`
+    // expression child of the `greeting` interpolation, so it has no
+    // field path and the take-right translation fails on the
+    // unmodified tree.
+    let mk = |text: &str| {
+        let mut m = InfinityModule::new();
+        let name = m.push(Inode::Str("bob".into()));
+        let greeting = m.push(Inode::Interpolate {
+            parts: vec![InterpPart::Literal("hi ".into()), InterpPart::Expr(name)],
+        });
+        let root = m.push(Inode::Table {
+            fields: vec![("greeting".to_string(), greeting)],
+        });
+        m.set_root(Some(root));
+        m.annotate(name, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("note");
+    let right = mk("other");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09q: one-sided right change on an Interpolate child adopted: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the right annotation is adopted");
+    assert!(
+        matches!(merged.get(node), Some(Inode::Str(text)) if text == "bob"),
+        "the adopted subject is the Str(\"bob\") node"
+    );
+    let greeting = node_at(&merged, &["greeting"]);
+    let Inode::Interpolate { parts } = merged.get(greeting).expect("greeting") else {
+        panic!("greeting is not an Interpolate");
+    };
+    assert!(
+        parts
+            .iter()
+            .any(|part| matches!(part, InterpPart::Expr(id) if *id == node)),
+        "the Interpolate at `greeting` must contain Expr(the adopted node)"
+    );
+    assert_eq!(intent_on(&merged, "note"), None);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn r2_09r_one_sided_right_change_on_schema_field_child_is_adopted() {
+    // Finding 2 below a `SchemaField`: the subject is the `Int(0)`
+    // `min` child of the `score` schema field, so it has no field path
+    // and the take-right translation fails on the unmodified tree.
+    let mk = |text: &str| {
+        let mut m = InfinityModule::new();
+        let min = m.push(Inode::Int(0));
+        let mut spec = SchemaFieldSpec::bare(TypeSpec::Int);
+        spec.min = Some(min);
+        let score = m.push(Inode::SchemaField(spec));
+        let root = m.push(Inode::Table {
+            fields: vec![("score".to_string(), score)],
+        });
+        m.set_root(Some(root));
+        m.annotate(min, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("note");
+    let right = mk("other");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09r: one-sided right change on a SchemaField child adopted: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the right annotation is adopted");
+    assert_eq!(merged.get(node), Some(&Inode::Int(0)));
+    let score = node_at(&merged, &["score"]);
+    let Inode::SchemaField(spec) = merged.get(score).expect("score") else {
+        panic!("score is not a SchemaField");
+    };
+    assert_eq!(
+        spec.min,
+        Some(node),
+        "the SchemaField at `score` must keep min = the adopted node"
+    );
+    assert_eq!(intent_on(&merged, "note"), None);
+    assert_canonical(&merged);
+}
+
+// ---------------------------------------------------------------------------
+// R2-INF-MRG-09 round 2: Finding 2 — left-side mirrors (asymmetry pins).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_09s_one_sided_left_change_on_pathless_container_is_kept() {
+    // Mirror of 09p: the same one-sided change on the left is kept
+    // through `left.clone()` on the unmodified tree already — this pins
+    // that the asymmetry closes in both directions. No
+    // `assert_canonical`, as in 09p.
+    let mk = |text: &str| {
+        let mut m = int_fields(&[("a", 1)]);
+        let v = m.push(Inode::Int(1));
+        let subject = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        m.annotate(subject, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("other");
+    let right = mk("note");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09s: one-sided left change on a pathless container kept: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the left annotation is kept");
+    let Inode::Table { fields } = merged.get(node).expect("subject") else {
+        panic!("the kept subject is not a table");
+    };
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].0, "v");
+    assert_eq!(merged.get(fields[0].1), Some(&Inode::Int(1)));
+    assert_eq!(intent_on(&merged, "note"), None);
+}
+
+#[test]
+fn r2_09t_one_sided_left_change_on_interpolate_child_is_kept() {
+    // Mirror of 09q.
+    let mk = |text: &str| {
+        let mut m = InfinityModule::new();
+        let name = m.push(Inode::Str("bob".into()));
+        let greeting = m.push(Inode::Interpolate {
+            parts: vec![InterpPart::Literal("hi ".into()), InterpPart::Expr(name)],
+        });
+        let root = m.push(Inode::Table {
+            fields: vec![("greeting".to_string(), greeting)],
+        });
+        m.set_root(Some(root));
+        m.annotate(name, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("other");
+    let right = mk("note");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09t: one-sided left change on an Interpolate child kept: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the left annotation is kept");
+    assert!(
+        matches!(merged.get(node), Some(Inode::Str(text)) if text == "bob"),
+        "the kept subject is the Str(\"bob\") node"
+    );
+    let greeting = node_at(&merged, &["greeting"]);
+    let Inode::Interpolate { parts } = merged.get(greeting).expect("greeting") else {
+        panic!("greeting is not an Interpolate");
+    };
+    assert!(
+        parts
+            .iter()
+            .any(|part| matches!(part, InterpPart::Expr(id) if *id == node)),
+        "the Interpolate at `greeting` must contain Expr(the kept node)"
+    );
+    assert_eq!(intent_on(&merged, "note"), None);
+    assert_canonical(&merged);
+}
+
+#[test]
+fn r2_09u_one_sided_left_change_on_schema_field_child_is_kept() {
+    // Mirror of 09r.
+    let mk = |text: &str| {
+        let mut m = InfinityModule::new();
+        let min = m.push(Inode::Int(0));
+        let mut spec = SchemaFieldSpec::bare(TypeSpec::Int);
+        spec.min = Some(min);
+        let score = m.push(Inode::SchemaField(spec));
+        let root = m.push(Inode::Table {
+            fields: vec![("score".to_string(), score)],
+        });
+        m.set_root(Some(root));
+        m.annotate(min, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("other");
+    let right = mk("note");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09u: one-sided left change on a SchemaField child kept: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let node = intent_on(&merged, "other").expect("the left annotation is kept");
+    assert_eq!(merged.get(node), Some(&Inode::Int(0)));
+    let score = node_at(&merged, &["score"]);
+    let Inode::SchemaField(spec) = merged.get(score).expect("score") else {
+        panic!("score is not a SchemaField");
+    };
+    assert_eq!(
+        spec.min,
+        Some(node),
+        "the SchemaField at `score` must keep min = the kept node"
+    );
+    assert_eq!(intent_on(&merged, "note"), None);
+    assert_canonical(&merged);
+}
+
+// ---------------------------------------------------------------------------
+// R2-INF-MRG-09 round 2: Finding 2 — fail-closed ambiguity pins.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r2_09v_ambiguous_image_match_still_conflicts() {
+    // Two identical unreachable tables share one image, so the fallback
+    // finds two candidates and must conflict fail-closed — on the
+    // unmodified tree (no translation at all) and after the fix alike.
+    let mk = |text: &str| {
+        let mut m = int_fields(&[("a", 1)]);
+        let v1 = m.push(Inode::Int(1));
+        let first = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v1)],
+        });
+        let v2 = m.push(Inode::Int(1));
+        let _second = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v2)],
+        });
+        m.annotate(first, AnnotationKind::Intent(text.into()));
+        m
+    };
+    let base = mk("note");
+    let left = mk("note");
+    let right = mk("other");
+    let found = conflicts(merge(&base, &left, &right).expect("merge"));
+    println!("R2-INF-MRG-09v: ambiguous image match: {found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].field, "<annotations>", "{found:?}");
+    assert_eq!(found[0].kind, ConflictKind::KindMismatch, "{found:?}");
+}
+
+#[test]
+fn r2_09w_no_image_match_still_conflicts() {
+    // The right-only annotation names a pathless table that exists in
+    // no other module, so the image match finds nothing and the merge
+    // conflicts fail-closed — on the unmodified tree and after the fix
+    // alike.
+    let base = int_fields(&[("a", 1)]);
+    let left = int_fields(&[("a", 1)]);
+    let mut right = int_fields(&[("a", 1)]);
+    let v = right.push(Inode::Int(1));
+    let subject = right.push(Inode::Table {
+        fields: vec![("v".to_string(), v)],
+    });
+    right.annotate(subject, AnnotationKind::Intent("note".into()));
+    let found = conflicts(merge(&base, &left, &right).expect("merge"));
+    println!("R2-INF-MRG-09w: no image match: {found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].field, "<annotations>", "{found:?}");
+    assert_eq!(found[0].kind, ConflictKind::KindMismatch, "{found:?}");
+}
+
+#[test]
+fn r2_09x_one_sided_right_change_on_pathless_constraint_expr_is_adopted() {
+    // Finding 2 through the constraint expression: the expr is a
+    // pathless table, so the take-right translation fails on the
+    // unmodified tree; the image fallback translates it (the subject
+    // itself is the root, translated by path as before).
+    let mk = |source: &str| {
+        let mut m = int_fields(&[("a", 1)]);
+        let v = m.push(Inode::Int(1));
+        let expr = m.push(Inode::Table {
+            fields: vec![("v".to_string(), v)],
+        });
+        let root = m.root().unwrap();
+        m.annotate(
+            root,
+            AnnotationKind::Constraint {
+                source: source.into(),
+                expr,
+            },
+        );
+        m
+    };
+    let base = mk("note");
+    let left = mk("note");
+    let right = mk("other");
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    println!(
+        "R2-INF-MRG-09x: one-sided right change on a pathless constraint expr adopted: annotations={}",
+        merged.annotations().len()
+    );
+    assert_eq!(merged.annotations().len(), 1);
+    let annotation = &merged.annotations()[0];
+    assert_eq!(annotation.node, merged.root().unwrap());
+    match &annotation.kind {
+        AnnotationKind::Constraint { source, expr } => {
+            assert_eq!(source, "other");
+            let Inode::Table { fields } = merged.get(*expr).expect("expr") else {
+                panic!("the constraint expr is not a table");
+            };
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].0, "v");
+            assert_eq!(merged.get(fields[0].1), Some(&Inode::Int(1)));
+        }
+        other => panic!("unexpected annotation kind: {other:?}"),
+    }
     assert_canonical(&merged);
 }

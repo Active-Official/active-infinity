@@ -60,6 +60,7 @@
 //! the refusal itself (code + message), so a child failure fails the
 //! parent with the child's full output attached.
 
+use active_infinity::ir::{InterpPart, SecretBytes};
 use active_infinity::{encode, to_protobuf, InfinityModule, Inode};
 
 /// Peak delta a refused projection may transiently allocate, in KiB.
@@ -542,4 +543,454 @@ fn pb01_binding_over_ceiling_refuses_with_work_bytes() {
         }
         other => panic!("expected Error::Limit, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// R2 rework (round 2 of 3): the four Mediums from the official R1 verdict
+// (3 official + 1 coordinator-confirmed).
+//
+// M1 (official Alert 1): the pre-charge estimated final body size, not the
+// cumulative nested-`message()` copy work. New peak test: a single-field
+// `Table { "k": Str(40 MB) }` (final body ~40 MB, cumulative work ~160 MB).
+// Guards: a single 40 MB string root (cumulative == 40 MB) and a 1500-deep
+// single-field chain (~27 MB cumulative) must still encode — the cumulative
+// model is exact, not allowance slack multiplied by depth.
+//
+// M2 (official Alert 2): the early walk built the secret table before any
+// refusal. New peak tests, both shapes: (a) shared-string root x3 plus a
+// 40 MB reachable secret, (b) extension-only (tiny root + two 40 MB
+// extensions + a large reachable secret). The secret is a `SecretRef`
+// whose locator is a second 40 MB string; no up-front `encode()` in either
+// probe (the two 40 MB strings total 80 MB of string heap, past
+// `encode()`'s 64 MiB cap).
+//
+// M3 (official Alert 3): the interpolation estimate ignored expression
+// taint and whole-value redaction. Tests: a 30 MB secret-tainted
+// interpolation shared by 3 fields still encodes as 3 markers (see the
+// DEVIATION note on the 40 MB literal below); a secret split across
+// adjacent literal parts encodes as the marker; a tiny tainted
+// interpolation encodes as the marker. The estimate-vs-`projected_size`
+// comparison itself is pinned by unit tests in `src/protobuf.rs`
+// (white-box: the 12-byte gap is not observable behaviourally at any
+// feasible sharing count).
+//
+// M4 (coordinator-confirmed, not in the official verdict): a non-tainted
+// Blob whose 30 MB media type contains a reachable secret was refused
+// (~90 MB estimate) though canonical redaction shrinks it to the marker.
+// Test: the §339 shape encodes with a small output whose media type is
+// the marker.
+//
+// DEVIATION (M3 test 2, 40 MB literal — documented, not silent): the
+// verdict's test 2 specifies a 40 MB literal, but a 40 MB literal with
+// any secret in scope cannot reach the projection at all: the
+// `canonical_redacted` preamble redacts each interpolation literal with
+// `redacted_value_within`, whose scan cost is
+// `secrets x text x 8` = 320 MB for one secret, past the 256 MiB
+// `PROJECTION_REDACTION_BUDGET` — verified live on the round-1 code with
+// a single (unshared) 40 MB tainted interpolation as root:
+// `infinity/limit` "projection redaction scan bytes limit 268435456
+// exceeded", while the same shape at 30 MB encodes (57 bytes). The bound
+// is in `interop.rs` (out of scope for this rework: only `src/protobuf.rs`
+// + this file). The test below therefore uses the largest round size that
+// can encode, 30 MB (fail-before on round-1 code: refused with
+// `protobuf work bytes`, estimate 90 MB), and the 40 MB boundary is pinned
+// by `pb01_tainted_interpolation_40mb_literal_hits_preamble_redaction_budget`,
+// which asserts the preamble refusal kind on the fixed code. The estimate
+// fix itself is unchanged and is exercised at 30 MB.
+// ---------------------------------------------------------------------------
+
+/// The secret marker, `***SECRET***` (`crate::canonical::SECRET_MARKER`).
+const PB01_MARKER: &[u8] = b"***SECRET***";
+
+/// Whether `bytes` contains the secret marker.
+fn pb01_contains_marker(bytes: &[u8]) -> bool {
+    bytes.windows(PB01_MARKER.len()).any(|w| w == PB01_MARKER)
+}
+
+// ---------------------------------------------------------------------------
+// M1 probe: single-field record `Table { "k": Str(40 MB) }`
+// (official R1 Alert 1 sketch). Final body ~40 MB, cumulative work ~160 MB.
+// ---------------------------------------------------------------------------
+
+fn probe_root_single_field_peak() -> u64 {
+    let payload = "x".repeat(40_000_000);
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(payload));
+    let root = module.push(Inode::Table {
+        fields: vec![("k".into(), text)],
+    });
+    module.set_root(Some(root));
+    // No up-front `encode()`: the delta below is the refused call's full
+    // transient (coordinator section 342: 313,816 KiB). An up-front encode
+    // would raise the baseline HWM to ~239 MB and hide most of it
+    // (measured 117,604 KiB with it).
+    let before = peak_kib();
+    let error =
+        to_protobuf(&module).expect_err("160 MB cumulative work exceeds the 64 MiB work ceiling");
+    let after = peak_kib();
+    assert_eq!(error.code(), "infinity/limit");
+    assert!(
+        error.to_string().contains("protobuf work bytes"),
+        "the refusal must come from the work ceiling, got {error}"
+    );
+    let delta = after.saturating_sub(before);
+    eprintln!(
+        "single-field refused: code={} message={error} peak before={before} KiB after={after} KiB delta={delta} KiB",
+        error.code(),
+    );
+    delta
+}
+
+// ---------------------------------------------------------------------------
+// M2 probe (a): shared 40 MB string root x3 plus a 40 MB reachable secret
+// (a `SecretRef` whose locator is a second 40 MB string, as a fourth
+// table field). No up-front `encode()`: the two 40 MB strings total
+// 80 MB of string heap, past `encode()`'s 64 MiB cap.
+// ---------------------------------------------------------------------------
+
+fn probe_secret_root_peak() -> u64 {
+    let payload = "x".repeat(40_000_000);
+    let secret_text = "s".repeat(40_000_000);
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(payload));
+    let locator = module.push(Inode::Str(secret_text));
+    let secret = module.push(Inode::SecretRef { locator });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("a".into(), text),
+            ("b".into(), text),
+            ("c".into(), text),
+            ("d".into(), secret),
+        ],
+    });
+    module.set_root(Some(root));
+    let before = peak_kib();
+    let error =
+        to_protobuf(&module).expect_err("120 MB root + 40 MB secret exceeds the work ceiling");
+    let after = peak_kib();
+    assert_eq!(error.code(), "infinity/limit");
+    assert!(
+        error.to_string().contains("protobuf work bytes"),
+        "the refusal must come from the work ceiling, got {error}"
+    );
+    let delta = after.saturating_sub(before);
+    eprintln!(
+        "secret-root refused: code={} message={error} peak before={before} KiB after={after} KiB delta={delta} KiB",
+        error.code(),
+    );
+    delta
+}
+
+// ---------------------------------------------------------------------------
+// M2 probe (b): extension-only — tiny root plus two 40 MB extensions plus
+// a large reachable secret. No up-front `encode()`: the 80 MB aggregate
+// would refuse with "extension bytes" there.
+// ---------------------------------------------------------------------------
+
+fn probe_secret_ext_peak() -> u64 {
+    let secret_text = "s".repeat(40_000_000);
+    let mut module = InfinityModule::new();
+    let locator = module.push(Inode::Str(secret_text));
+    let secret = module.push(Inode::SecretRef { locator });
+    let root = module.push(Inode::Table {
+        fields: vec![("s".into(), secret)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(7, vec![b'y'; 40_000_000]);
+    module.add_extension(8, vec![b'z'; 40_000_000]);
+    let before = peak_kib();
+    let error =
+        to_protobuf(&module).expect_err("80 MB of extensions exceeds the 64 MiB work ceiling");
+    let after = peak_kib();
+    assert_eq!(error.code(), "infinity/limit");
+    assert!(
+        error.to_string().contains("protobuf work bytes"),
+        "the refusal must come from the work ceiling, got {error}"
+    );
+    let delta = after.saturating_sub(before);
+    eprintln!(
+        "secret-ext refused: code={} message={error} peak before={before} KiB after={after} KiB delta={delta} KiB",
+        error.code(),
+    );
+    delta
+}
+
+// ---------------------------------------------------------------------------
+// M1: the single-field refusal must fire without the ~306 MiB transient
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_root_single_field_peak_is_bounded() {
+    if std::env::var("R2_PB01_CHILD_SHAPE").as_deref() == Ok("root-single") {
+        run_probe_as_child("root-single", probe_root_single_field_peak);
+        return;
+    }
+    if !PEAK_SUPPORTED {
+        eprintln!("PB01 peak measurement unsupported on this platform; skipped");
+        return;
+    }
+    let delta = run_peak_in_child("pb01_root_single_field_peak_is_bounded", "root-single");
+    assert!(
+        delta < PB01_PEAK_CEILING_KIB,
+        "refused single-field projection transiently allocated {delta} KiB, over the tightened 16 MiB ceiling ({PB01_PEAK_CEILING_KIB} KiB; work ceiling is 65_536 KiB); fail-before delta was above {PB01_FAIL_BEFORE_THRESHOLD_KIB} KiB (coordinator: 313_816 KiB)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M2: the early refusal must not build the secret table first — both shapes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_early_refusal_shared_root_with_big_secret_peak_is_bounded() {
+    if std::env::var("R2_PB01_CHILD_SHAPE").as_deref() == Ok("secret-root") {
+        run_probe_as_child("secret-root", probe_secret_root_peak);
+        return;
+    }
+    if !PEAK_SUPPORTED {
+        eprintln!("PB01 peak measurement unsupported on this platform; skipped");
+        return;
+    }
+    let delta = run_peak_in_child(
+        "pb01_early_refusal_shared_root_with_big_secret_peak_is_bounded",
+        "secret-root",
+    );
+    assert!(
+        delta < PB01_PEAK_CEILING_KIB,
+        "refused secret-root projection transiently allocated {delta} KiB, over the tightened 16 MiB ceiling ({PB01_PEAK_CEILING_KIB} KiB; work ceiling is 65_536 KiB); fail-before delta was above {PB01_FAIL_BEFORE_THRESHOLD_KIB} KiB (coordinator: 78_284 KiB)"
+    );
+}
+
+#[test]
+fn pb01_early_refusal_extension_only_with_big_secret_peak_is_bounded() {
+    if std::env::var("R2_PB01_CHILD_SHAPE").as_deref() == Ok("secret-ext") {
+        run_probe_as_child("secret-ext", probe_secret_ext_peak);
+        return;
+    }
+    if !PEAK_SUPPORTED {
+        eprintln!("PB01 peak measurement unsupported on this platform; skipped");
+        return;
+    }
+    let delta = run_peak_in_child(
+        "pb01_early_refusal_extension_only_with_big_secret_peak_is_bounded",
+        "secret-ext",
+    );
+    assert!(
+        delta < PB01_PEAK_CEILING_KIB,
+        "refused secret-ext projection transiently allocated {delta} KiB, over the tightened 16 MiB ceiling ({PB01_PEAK_CEILING_KIB} KiB; work ceiling is 65_536 KiB); fail-before delta was above {PB01_FAIL_BEFORE_THRESHOLD_KIB} KiB (the ~78 MiB secret-table transient)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M1 guards: legal projections whose cumulative work is under the ceiling
+// must still encode (the cumulative model is exact, not allowance slack
+// multiplied by depth)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_single_string_root_still_encodes() {
+    // A single 40 MB string root has cumulative work == its 40 MB encoding
+    // (one copy, no nesting multiplier), under the 64 MiB ceiling.
+    let payload = "x".repeat(40_000_000);
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Str(payload));
+    module.set_root(Some(root));
+    let bytes = to_protobuf(&module)
+        .expect("a single 40 MB string root is 40 MB of cumulative work, under the ceiling");
+    assert!(!bytes.is_empty(), "a projection must produce bytes");
+}
+
+#[test]
+fn pb01_deep_chain_still_encodes() {
+    // A 1500-deep single-field chain has cumulative work ~27 MB (each level
+    // copies only its child's ~8-bytes-larger encoding): under the ceiling,
+    // and a guard against allowance slack multiplying by depth — an
+    // allowance-based cumulative model would estimate ~81 MB here and
+    // falsely refuse it.
+    let mut module = InfinityModule::new();
+    let mut current = module.push(Inode::Int(1));
+    for _ in 0..1500 {
+        current = module.push(Inode::Table {
+            fields: vec![("f".into(), current)],
+        });
+    }
+    module.set_root(Some(current));
+    let bytes = to_protobuf(&module)
+        .expect("a 1500-deep single-field chain is ~27 MB of cumulative work, under the ceiling");
+    assert!(!bytes.is_empty(), "a projection must produce bytes");
+}
+
+// ---------------------------------------------------------------------------
+// M3: tainted interpolations project to markers, not to their literal text
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_tainted_interpolation_30mb_literal_encodes_as_markers() {
+    // 30 MB is the largest round size that can encode: see the DEVIATION
+    // note at the top of this section (a 40 MB literal is refused by the
+    // preamble's redaction scan budget before the projection runs). Three
+    // references to the interpolation: the round-1 estimate was ~90 MB
+    // (refused); the fixed estimate is 3 markers.
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter2-secret".to_vec())));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("x".repeat(30_000_000)),
+            InterpPart::Expr(secret),
+        ],
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("a".into(), interp),
+            ("b".into(), interp),
+            ("c".into(), interp),
+        ],
+    });
+    module.set_root(Some(root));
+    let bytes = to_protobuf(&module)
+        .expect("three references to a secret-tainted interpolation must encode as markers");
+    assert!(
+        bytes.len() < 10_000,
+        "a 3-marker projection must be small, got {} bytes",
+        bytes.len()
+    );
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the secret marker"
+    );
+}
+
+#[test]
+fn pb01_tainted_interpolation_40mb_literal_hits_preamble_redaction_budget() {
+    // Boundary pin, not a fix test: a 40 MB tainted-interpolation literal
+    // never reaches the projection — `canonical_redacted` refuses it first
+    // with "projection redaction scan bytes" (scan cost 1 secret x 40 MB x
+    // 8 passes = 320 MB > the 256 MiB `PROJECTION_REDACTION_BUDGET` in
+    // `interop.rs`, out of scope for this rework). On the round-1 code this
+    // test FAILS: the early walk refuses first with "protobuf work bytes".
+    // If the preamble budget is ever revisited, this test names the exact
+    // kind that must change.
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter2-secret".to_vec())));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("x".repeat(40_000_000)),
+            InterpPart::Expr(secret),
+        ],
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("a".into(), interp),
+            ("b".into(), interp),
+            ("c".into(), interp),
+        ],
+    });
+    module.set_root(Some(root));
+    let error = to_protobuf(&module).expect_err(
+        "a 40 MB tainted-interpolation literal is refused by the preamble redaction budget",
+    );
+    assert_eq!(error.code(), "infinity/limit");
+    match error {
+        active_infinity::Error::Limit { kind, limit } => {
+            assert_eq!(
+                kind, "projection redaction scan bytes",
+                "the refusal must come from the preamble redaction budget, got {kind}"
+            );
+            assert_eq!(limit, 256 << 20, "redaction budget limit must stay 256 MiB");
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn pb01_split_secret_interpolation_encodes_as_marker() {
+    // Secret "hunter" split across adjacent literal parts "hun" + "ter":
+    // the whole concatenation contains the secret, so the projection is
+    // the marker, not the 6 raw bytes.
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter".to_vec())));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("hun".to_string()),
+            InterpPart::Literal("ter".to_string()),
+        ],
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![("i".into(), interp), ("s".into(), secret)],
+    });
+    module.set_root(Some(root));
+    let bytes =
+        to_protobuf(&module).expect("a split-secret interpolation must encode as the marker");
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the secret marker, got {} bytes",
+        bytes.len()
+    );
+    assert!(
+        !bytes.windows(b"hunter".len()).any(|w| w == b"hunter"),
+        "the projection must not leak the split secret"
+    );
+}
+
+#[test]
+fn pb01_tiny_tainted_interpolation_encodes_as_marker() {
+    // A tainted interpolation with no literals projects to the 12-byte
+    // marker (the round-1 estimate said 8 bytes; the estimate-vs-size
+    // comparison is pinned by the unit test in `src/protobuf.rs`).
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter2-secret".to_vec())));
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Expr(secret)],
+    });
+    module.set_root(Some(interp));
+    let bytes =
+        to_protobuf(&module).expect("a tiny tainted interpolation must encode as the marker");
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the secret marker"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M4: a secret-bearing media type redacts to the marker (coordinator §339)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_secret_media_type_blob_encodes_small() {
+    // One non-tainted Blob whose 30 MB media type contains the reachable
+    // secret "hunter2-secret", aliased by 3 table fields, plus the secret
+    // node. Canonical redaction replaces the whole media type with the
+    // marker, so the projection is tiny; the round-1 estimate was ~90 MB
+    // and refused it with "protobuf work bytes".
+    let mut media_type = "m".repeat(15_000_000);
+    media_type.push_str("hunter2-secret");
+    media_type.push_str(&"m".repeat(15_000_000));
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter2-secret".to_vec())));
+    let blob = module.push(Inode::Blob {
+        hash: [0u8; 32],
+        size: 0,
+        tainted: false,
+        media_type,
+        payload: None,
+    });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("a".into(), blob),
+            ("b".into(), blob),
+            ("c".into(), blob),
+            ("s".into(), secret),
+        ],
+    });
+    module.set_root(Some(root));
+    let bytes = to_protobuf(&module)
+        .expect("a secret-bearing media type redacts to the marker and must encode");
+    assert!(
+        bytes.len() < 1_000,
+        "a 3-blob projection with marker media types must be small, got {} bytes",
+        bytes.len()
+    );
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the media type in the output must be the secret marker"
+    );
 }

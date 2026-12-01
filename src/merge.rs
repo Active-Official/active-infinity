@@ -2704,9 +2704,15 @@ fn extensions_key(
             // ~222 MiB of peak RSS. A `blake3::Hasher` fed the payload
             // streams it without materialising anything (the payload is
             // already held by the caller), and the key holds only the
-            // 32-byte digest: `H:<hex(digest)>`, the byte-secret arm's
-            // convention below, so key equality means `(tag, len, digest)`
-            // equality and no arm can be mistaken for the `len:text` arm.
+            // 32-byte digest: `N:<hex(digest)>`. The `N:` domain is the
+            // no-secret arm's own: the byte-secret arm below keeps `H:`
+            // exclusively for secret-redacted digests, so a no-secret key
+            // can never equal a redacted key (round 2: sharing `H:` let a
+            // cross-arm equality depend on whether a guessed byte string
+            // got redacted -- a one-bit secret-equality oracle per merge,
+            // I-11 #5 class; see MRG-05). Key equality still means
+            // `(tag, len, digest)` equality, and neither hash arm can be
+            // mistaken for the `len:text` arm.
             // The no-secret arm holds no secrets by definition
             // (`secrets.is_empty()`), so hashing the raw payload is fine.
             // The hashed bytes are charged to the merge-bytes budget
@@ -2715,7 +2721,7 @@ fn extensions_key(
             ctx.charge_bytes(payload.len())?;
             let mut hasher = blake3::Hasher::new();
             hasher.update(payload);
-            out.push_str(&format!("H:{}", hex(hasher.finalize().as_bytes())));
+            out.push_str(&format!("N:{}", hex(hasher.finalize().as_bytes())));
         } else {
             match std::str::from_utf8(payload) {
                 Ok(text) => {
@@ -2731,7 +2737,9 @@ fn extensions_key(
                     // so the key never holds secret material, and two payloads
                     // that differ only in secret bytes redact alike -- the
                     // same rule the text arm applies. `H:` keeps the hash arm
-                    // unambiguous against the `len:text` arm above.
+                    // unambiguous against the `len:text` arm above, and it is
+                    // exclusive to this redacted arm: the no-secret arm uses
+                    // `N:`, so a redacted key can never equal a raw one.
                     let raw_secrets =
                         byte_secrets.get_or_insert_with(|| crate::interop::secret_bytes(module));
                     let Some(redacted) =

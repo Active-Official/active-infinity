@@ -5,7 +5,9 @@
 //! The fix (`src/merge.rs`, `extensions_key`): the no-secret arm hashes each
 //! payload incrementally with `blake3::Hasher` instead of materialising a
 //! 2-bytes-per-payload-byte hex string, compares by `(tag, len, digest)`
-//! (`H:<hex(digest)>`, the byte-secret arm's convention), sorts borrowed
+//! (`N:<hex(digest)>` for the no-secret arm, `H:` kept exclusively for the
+//! secret redacted-bytes arm, so the two arms can never compare equal),
+//! sorts borrowed
 //! extension entries instead of cloning the whole set, and charges each
 //! hashed payload byte to `MAX_MERGE_BYTES` (256 MiB) through the shared
 //! `bytes` cell — so a merge whose hashed extension bytes exceed the budget
@@ -449,4 +451,55 @@ fn binary_extensions_differing_only_in_secret_bytes_merge_clean() {
 
     let merged = clean_module(merge(&base, &left, &right).expect("merge"));
     assert_eq!(merged.extensions(), &[(7, left_payload)]);
+}
+
+/// R2-INF-MRG-07 round 2 (official R1 review, High): the no-secret hash arm
+/// and the secret redacted-hash arm shared the `H:` digest domain, so a
+/// cross-arm key equality depended on whether a guessed byte string got
+/// redacted -- a one-bit secret-equality oracle per merge (I-11 #5 class).
+/// Base has no extensions; left has no secrets and extension `0xff || guess`;
+/// right has the same extension and an unreachable `Secret(actual)`. When
+/// `actual != guess` redaction changed nothing and the keys matched (Clean);
+/// when `actual == guess` redaction changed the right key (conflict). The
+/// `N:`/`H:` domain split makes the two arms unequal by construction, so
+/// both constructions must now conflict identically on `<extensions>`.
+#[test]
+fn cross_arm_secret_equality_oracle_is_closed() {
+    const GUESS: &[u8] = b"guess-bytes";
+    const OTHER: &[u8] = b"other-secret";
+    let payload = |guess: &[u8]| {
+        let mut p = vec![0xff];
+        p.extend_from_slice(guess);
+        p
+    };
+    let run = |actual: &[u8]| {
+        let base = int_fields(&[("a", 1)]);
+        let mut left = int_fields(&[("a", 1)]);
+        left.set_extensions(vec![(7, payload(GUESS))]);
+        let mut right = int_fields(&[("a", 1)]);
+        with_secret(&mut right, actual);
+        right.set_extensions(vec![(7, payload(GUESS))]);
+        merge(&base, &left, &right).expect("merge")
+    };
+    let describe = |result: &Merge| match result {
+        Merge::Clean(_) => "Clean".to_string(),
+        Merge::Conflicts(found) => format!("{} conflict(s): {found:?}", found.len()),
+    };
+    let nonmatching = run(OTHER);
+    let matching = run(GUESS);
+    println!(
+        "R2-INF-MRG-07 R2 oracle: nonmatching actual={OTHER:?} -> {}; matching actual={GUESS:?} -> {}",
+        describe(&nonmatching),
+        describe(&matching),
+    );
+    for (label, result) in [("nonmatching", nonmatching), ("matching", matching)] {
+        let found = conflicts(result);
+        assert_eq!(found.len(), 1, "{label}: {found:?}");
+        assert_eq!(found[0].field, "<extensions>", "{label}: {found:?}");
+        assert_eq!(
+            found[0].kind,
+            ConflictKind::KindMismatch,
+            "{label}: {found:?}"
+        );
+    }
 }

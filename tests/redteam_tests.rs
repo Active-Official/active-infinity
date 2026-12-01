@@ -892,6 +892,21 @@ fn projection_budget_is_shared_across_every_binding() {
     // budget reset per binding. It must be one budget for the whole projection.
     let error = active_infinity::to_protobuf(&diamond(10, 200)).expect_err("per-binding bypass");
     assert_eq!(error.code(), "infinity/limit");
+    // Round 3 PB-01 M1 bounds cross-site cumulative work in the early walk, so
+    // 200 aliases are refused on the work budget first; both budgets are
+    // genuinely exceeded, and the refusal property is unchanged.
+    assert!(
+        error.to_string().contains("protobuf work bytes"),
+        "the diagnostic must name the budget: {error}"
+    );
+
+    // The node budget stays pinned by a smaller shape: diamond(10, 60) visits
+    // 61 x 2,047 = 124,867 nodes, past the 100,000 node budget, while its work
+    // stays under the 64 MiB ceiling (probe-proven: B=60 refuses with the
+    // node-budget diagnostic, B=200 with the work diagnostic).
+    let error =
+        active_infinity::to_protobuf(&diamond(10, 60)).expect_err("node budget must still fire");
+    assert_eq!(error.code(), "infinity/limit");
     assert!(
         error.to_string().contains("node budget"),
         "the diagnostic must name the budget: {error}"

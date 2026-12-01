@@ -214,6 +214,31 @@ fn message(out: &mut Vec<u8>, field: u32, body: &[u8], work: &mut usize) -> Resu
     Ok(())
 }
 
+/// Refuse before materialising a body whose estimated size already exceeds
+/// the remaining copy-work budget (R2-INF-PB-01).
+///
+/// `message()` charges every body after it is built, so a body bigger than
+/// the remaining budget would be allocated in full before the refusal
+/// fired. This check runs first, with the identical error
+/// (`Error::Limit { kind: "protobuf work bytes" }`), so the refusal fires
+/// without the allocation. It is a check only, never an advance charge:
+/// the exact per-copy charges in `message()` still enforce the ceiling, so
+/// a body that fits the remaining budget is charged exactly as before.
+/// The estimate is a safe over-estimate of the encoded size (see
+/// `projected_size` and the per-site estimates below), so the refusal can
+/// only trigger for a body within the over-estimate slack (a few bytes per
+/// tree node) of the remaining budget — the same conservatism the existing
+/// half-cap bytes pre-check already applies.
+fn precharge_work(estimated: usize, work: usize) -> Result<()> {
+    if estimated > MAX_PROTOBUF_WORK.saturating_sub(work) {
+        return Err(Error::Limit {
+            kind: "protobuf work bytes",
+            limit: MAX_PROTOBUF_WORK as u64,
+        });
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // value tree
 // ---------------------------------------------------------------------------
@@ -496,6 +521,57 @@ pub const MAX_PROTOBUF_WORK: usize = 64 << 20;
 /// AINF image, and the image carries no version field of its own in this
 /// projection. Projection bytes grow by exactly two bytes per module.
 pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
+    // R2-INF-PB-01, layer 1 (early): refuse before the canonicalisation
+    // preamble when the projected tree already exceeds the whole work
+    // budget. This function redacts, encodes and decodes the module first
+    // (CANON-02 Option A, below), and that preamble alone transiently
+    // holds ~3x the input — a refused projection would pay it before the
+    // projection-phase pre-charges below ever ran (measured: the preamble
+    // contributes ~117,444 KiB of peak for the 40 MB shared-string shape,
+    // while the projection phase adds ~52 KiB once the walk refuses).
+    // The walk estimates the tree from the caller's module: the canonical
+    // tree has the same reachable shape, and the layer-1 call below
+    // re-checks on the canonical module while layer 2 re-checks on the
+    // built tree, so any mismatch falls back to those. Extensions are
+    // estimated alongside the tree (payload length + 24 each, accumulated):
+    // the preamble copies the whole module, extensions included, and the
+    // tree walk has nothing to bound for them. The
+    // redact-in-memory-first step itself is untouched — it still runs,
+    // unchanged, for every projection the walk passes. The work budget is
+    // whole here (no charge has happened yet), hence the explicit 0.
+    {
+        let caller_secrets = secret_table(module);
+        let caller_placeholder = crate::interop::hiding_placeholder(&caller_secrets);
+        if let Some(root) = module.root() {
+            if let Some(estimate) =
+                projected_tree_estimate(module, root, &caller_secrets, caller_placeholder)
+            {
+                precharge_work(estimate, 0)?;
+            }
+        }
+        for (_, id) in module.bindings() {
+            if let Some(estimate) =
+                projected_tree_estimate(module, *id, &caller_secrets, caller_placeholder)
+            {
+                precharge_work(estimate, 0)?;
+            }
+        }
+        // R2-INF-PB-01, follow-up: accumulate the extension payloads and
+        // refuse against the whole budget when the total exceeds it. The
+        // accumulation matters: no single extension need exceed the ceiling
+        // for the total to do so (two 40 MB extensions are 80 MB against
+        // a 64 MiB budget). The +24 per extension is the same tag/length
+        // overhead as the layer-2 extension pre-charge below. Per-site,
+        // like the root/binding walks above: the layer-2 pre-charge stays
+        // the backstop for cross-site totals and estimate gaps.
+        let mut extension_estimate = 0usize;
+        for (_, payload) in module.extensions() {
+            extension_estimate = extension_estimate
+                .saturating_add(payload.len())
+                .saturating_add(24);
+        }
+        precharge_work(extension_estimate, 0)?;
+    }
     // Redact in memory first (R2-INF-CANON-02, Option A): the canonical
     // encode refuses a whole secret used as a structural label, so the
     // projection must redact before it encodes, not after. The envelope
@@ -533,6 +609,17 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     let placeholder = crate::interop::hiding_placeholder(&secrets);
     let mut binding_names: BTreeSet<String> = BTreeSet::new();
     if let Some(root) = module.root() {
+        // R2-INF-PB-01, layer 1: refuse before the projected tree is built
+        // when the tree itself already exceeds the remaining work budget.
+        // `project_node_with` expands the DAG into a tree with one copy per
+        // reference, so the tree of a refused projection can itself be
+        // ~120 MB; the layer-2 pre-charge below only bounds the body built
+        // from the tree. When the walk cannot complete within the projection
+        // budgets it returns None and the pre-charge is skipped — the
+        // existing machinery then refuses with its own kind.
+        if let Some(estimate) = projected_tree_estimate(module, root, &secrets, placeholder) {
+            precharge_work(estimate, work)?;
+        }
         let value = project_node_with(
             module,
             root,
@@ -546,12 +633,18 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         // The body is built before its length prefix, so the peak is the body
         // plus the finished buffer. A value that could not fit half the cap is
         // refused before either allocation.
-        if projected_size(&value) > MAX_PROTOBUF_BYTES / 2 {
+        let size = projected_size(&value);
+        if size > MAX_PROTOBUF_BYTES / 2 {
             return Err(Error::Limit {
                 kind: "protobuf projection bytes",
                 limit: MAX_PROTOBUF_BYTES as u64,
             });
         }
+        // R2-INF-PB-01: pre-charge the work ceiling before the body is
+        // built. Without this, `encode_value` materialised the whole body
+        // (and the per-copy charges inside it only tripped mid-build), so a
+        // refused projection transiently allocated ~its full body first.
+        precharge_work(size, work)?;
         let mut body = Vec::new();
         encode_value(&value, &mut body, &mut work)?;
         check_size(&body)?;
@@ -560,6 +653,10 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     }
 
     for (name, id) in module.bindings() {
+        // R2-INF-PB-01, layer 1: same pre-charge as the root, per binding.
+        if let Some(estimate) = projected_tree_estimate(module, *id, &secrets, placeholder) {
+            precharge_work(estimate, work)?;
+        }
         let value = project_node_with(
             module,
             *id,
@@ -570,7 +667,8 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
             &mut redaction,
             &mut projection_bytes,
         )?;
-        if projected_size(&value) > MAX_PROTOBUF_BYTES / 2 {
+        let size = projected_size(&value);
+        if size > MAX_PROTOBUF_BYTES / 2 {
             return Err(Error::Limit {
                 kind: "protobuf projection bytes",
                 limit: MAX_PROTOBUF_BYTES as u64,
@@ -583,6 +681,10 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
             // the projection; refuse rather than silently merge them.
             return Err(Error::Encode("two binding names redact to the same key"));
         }
+        // R2-INF-PB-01: same pre-charge as the root, for the binding body:
+        // the encoded value plus the name field and the tag/length
+        // overhead of both fields, before either is built.
+        precharge_work(size.saturating_add(name.len()).saturating_add(16), work)?;
         string(&mut binding, 1, &name);
         let mut encoded = Vec::new();
         encode_value(&value, &mut encoded, &mut work)?;
@@ -593,6 +695,8 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     }
 
     if let Some(prov) = module.provenance() {
+        // R2-INF-PB-01: pre-charge the provenance body before it is built.
+        precharge_work(provenance_estimate(prov), work)?;
         message(
             &mut out,
             5,
@@ -603,6 +707,8 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     }
 
     for annotation in module.annotations() {
+        // R2-INF-PB-01: pre-charge the annotation body before it is built.
+        precharge_work(annotation_estimate(annotation, &paths), work)?;
         message(
             &mut out,
             6,
@@ -620,6 +726,10 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
                 "extension payload carries secret material; a projection must not copy it",
             ));
         }
+        // R2-INF-PB-01: pre-charge the extension body before it is built:
+        // the payload is copied verbatim, so its length plus the tag/length
+        // overhead of both fields is the body size.
+        precharge_work(payload.len().saturating_add(24), work)?;
         let mut extension = Vec::new();
         uint(&mut extension, 1, *tag);
         bytes(&mut extension, 2, payload);
@@ -704,6 +814,253 @@ fn check_size(out: &[u8]) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Upper bound on the projected size of the value rooted at `id`, estimated
+/// by walking the canonical module DAG without building the projected tree
+/// (R2-INF-PB-01, layer 1).
+///
+/// Layer 2 (`precharge_work` on `projected_size`, in `to_protobuf`) bounds
+/// the body built *from* the tree, but the tree itself is the first big
+/// allocation: `project_node_with` expands the DAG into a tree with one copy
+/// per reference, so a refused projection's tree can itself be ~120 MB (one
+/// 40 MB string shared by 3 fields). This walk estimates that tree's size
+/// before it is built, so the refusal can fire before either allocation.
+///
+/// The walk mirrors `build_projected` (interop.rs) arm for arm — the same
+/// edges followed, the same per-arm allowances as `projected_size` — but it
+/// allocates nothing: an explicit stack of `(NodeId, depth)` and integer
+/// sums. The estimate is compared against the remaining work budget by the
+/// caller; it is a check only, never an advance charge.
+///
+/// The walk also mirrors the three budgets `build_projected` enforces, and
+/// aborts (returns `None`) when any of them trips, so the caller skips the
+/// pre-charge and the existing machinery refuses with its own kind instead
+/// of this walk pre-empting it with the work ceiling: depth past the
+/// projection depth limit (the projection refuses with `projection depth`),
+/// more node visits than the node budget (`projection node budget`), or more
+/// projected text than the bytes budget (`projection bytes`). The depth and
+/// bytes caps are private in interop.rs, so their values are repeated here
+/// with their source named — if interop.rs ever changes them, update these
+/// to match.
+///
+/// Redaction: the estimate counts what the tree will actually hold, so
+/// value-position text uses its redacted length (the hiding marker when it
+/// contains a secret literal, its raw length otherwise). That check scans
+/// the text against the secrets, charged against a scan budget of the same
+/// order as the redaction budget; when the scan budget is spent the raw
+/// length is used, which for value text is an over-estimate (redaction only
+/// shrinks it), so the fallback stays fail-closed. Labels (field names,
+/// binding names, unit names, keys, media types) use their raw length plus
+/// one marker of slack each — labels are short, and the slack covers the
+/// growth of one secret replacement; a label heavy with secrets can still
+/// under-count, and the layer-2 pre-charge and the per-copy charges in
+/// `message()` remain the backstop for that case. An interpolation's
+/// literals are checked one by one (a secret split across two literals is
+/// missed and falls back to the raw over-estimate); whether an interpolation
+/// is tainted through an expression part is not modelled — that also falls
+/// back to the raw over-estimate. A non-secret expression part is one more
+/// known gap: each renders as `"${}"` (3 bytes) in the projected text
+/// (`build_projected`, interop.rs), which the estimate does not count —
+/// bounded (3 bytes per part), and backstopped by the exact per-copy
+/// charges in `message()`. All arithmetic saturates, so no
+/// multiplicity can overflow the estimate.
+fn projected_tree_estimate(
+    module: &InfinityModule,
+    root: NodeId,
+    secrets: &[String],
+    placeholder: &'static str,
+) -> Option<usize> {
+    // Budgets mirrored from `build_projected` (interop.rs). The node budget
+    // is public there; the depth and bytes caps are private, hence repeated.
+    const ESTIMATE_DEPTH: usize = 4096; // interop::PROJECTION_DEPTH
+    const ESTIMATE_BYTES: usize = 256 << 20; // interop::PROJECTION_BYTES
+                                             // Scan budget for the redaction refinement below, in units of
+                                             // (text bytes x secret count).
+    const ESTIMATE_SCAN: usize = 256 << 20;
+
+    /// The length a value-position string projects to: the marker when it
+    /// contains a secret literal, its raw length otherwise. The scan is
+    /// charged against `scan`; when the scan budget is spent the raw length
+    /// is used (an over-estimate — value text only shrinks under redaction).
+    fn refined_value_len(
+        text: &str,
+        secrets: &[String],
+        placeholder: &'static str,
+        scan: &mut usize,
+    ) -> usize {
+        if secrets.is_empty() {
+            return text.len();
+        }
+        let cost = text.len().saturating_mul(secrets.len());
+        if cost > *scan {
+            return text.len();
+        }
+        *scan -= cost;
+        if secrets
+            .iter()
+            .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
+        {
+            placeholder.len()
+        } else {
+            text.len()
+        }
+    }
+
+    let mut total = 0usize;
+    let mut visits = 0usize;
+    let mut text_bytes = 0usize;
+    let mut scan = ESTIMATE_SCAN;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((id, depth)) = stack.pop() {
+        if depth > ESTIMATE_DEPTH {
+            return None;
+        }
+        visits += 1;
+        if visits > crate::interop::PROJECTION_NODE_BUDGET {
+            return None;
+        }
+        let Some(node) = module.get(id) else {
+            // A dangling reference projects as Null.
+            total = total.saturating_add(16);
+            continue;
+        };
+        match node {
+            Inode::Null | Inode::Bool(_) | Inode::Int(_) | Inode::Float(_) => {
+                total = total.saturating_add(16);
+            }
+            Inode::Str(text) => {
+                let len = refined_value_len(text, secrets, placeholder, &mut scan);
+                total = total.saturating_add(8).saturating_add(len);
+                text_bytes = text_bytes.saturating_add(len);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+            }
+            Inode::Ident(text) => {
+                let len = text.len().saturating_add(16);
+                total = total.saturating_add(8).saturating_add(len);
+                text_bytes = text_bytes.saturating_add(len);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+            }
+            Inode::DurationMs(_) => {
+                total = total.saturating_add(16);
+            }
+            Inode::Quantity { value, unit } => {
+                let unit_len = if unit.is_builtin() {
+                    unit.name().len()
+                } else {
+                    unit.name().len().saturating_add(16)
+                };
+                total = total.saturating_add(16).saturating_add(unit_len);
+                text_bytes = text_bytes.saturating_add(unit_len);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+                stack.push((*value, depth + 1));
+            }
+            Inode::Array { elements } => {
+                total = total.saturating_add(8);
+                for element in elements {
+                    total = total.saturating_add(8);
+                    stack.push((*element, depth + 1));
+                }
+            }
+            Inode::Table { fields } => {
+                total = total.saturating_add(8);
+                for (name, child) in fields {
+                    total = total
+                        .saturating_add(8)
+                        .saturating_add(name.len())
+                        .saturating_add(16);
+                    text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
+                    if text_bytes > ESTIMATE_BYTES {
+                        return None;
+                    }
+                    stack.push((*child, depth + 1));
+                }
+            }
+            Inode::Secret(_) | Inode::SecretRef { .. } => {
+                total = total.saturating_add(8).saturating_add(placeholder.len());
+            }
+            Inode::Ref(id) => {
+                stack.push((*id, depth + 1));
+            }
+            Inode::Env { name, default } => {
+                total = total
+                    .saturating_add(8)
+                    .saturating_add(name.len())
+                    .saturating_add(16);
+                text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+                if let Some(default) = default {
+                    total = total.saturating_add(8);
+                    stack.push((*default, depth + 1));
+                }
+            }
+            Inode::Interpolate { parts } => {
+                // The parts' literals are concatenated and then redacted as
+                // one value: the projection is the marker when any literal
+                // contains a secret, else the concatenated length.
+                let mut len = 0usize;
+                let mut redacted = false;
+                for part in parts {
+                    if let crate::ir::InterpPart::Literal(literal) = part {
+                        len = len.saturating_add(literal.len());
+                        if !redacted && !secrets.is_empty() {
+                            let cost = literal.len().saturating_mul(secrets.len());
+                            if cost <= scan {
+                                scan -= cost;
+                                if secrets.iter().any(|secret| {
+                                    !secret.is_empty() && literal.contains(secret.as_str())
+                                }) {
+                                    redacted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                let len = if redacted { placeholder.len() } else { len };
+                total = total.saturating_add(8).saturating_add(len);
+                text_bytes = text_bytes.saturating_add(len);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+            }
+            Inode::Blob {
+                tainted,
+                media_type,
+                ..
+            } => {
+                // A tainted blob projects the marker as its media type.
+                let media_len = if *tainted {
+                    placeholder.len()
+                } else {
+                    media_type.len().saturating_add(16)
+                };
+                total = total.saturating_add(80).saturating_add(media_len);
+                text_bytes = text_bytes.saturating_add(media_len);
+                if text_bytes > ESTIMATE_BYTES {
+                    return None;
+                }
+            }
+            Inode::Semantic { inner, .. } => {
+                stack.push((*inner, depth + 1));
+            }
+            // Everything else projects as its kind name (Expr): a fixed
+            // allowance covers the longest kind name ("ContentAddressed",
+            // 16 bytes). No children are followed, exactly as
+            // `build_projected` renders these arms without visiting them.
+            _ => {
+                total = total.saturating_add(8).saturating_add(16);
+            }
+        }
+    }
+    Some(total)
 }
 
 /// Whether an opaque payload contains a secret literal, comparing raw bytes.
@@ -882,6 +1239,82 @@ pub(crate) fn node_path(paths: &NodePaths, id: NodeId) -> Option<String> {
     } else {
         Some(format!("{base}.{}", segments.join(".")))
     }
+}
+
+/// Estimated encoded size of a provenance body, from the raw lengths
+/// (R2-INF-PB-01 pre-charge estimate for `encode_provenance`).
+///
+/// One tag byte plus a length varint per field (8 bytes covers both, with
+/// margin for the varints), the raw string/bytes lengths, and 16 bytes for
+/// the timestamp varint and the per-entry message overhead. The estimate
+/// uses pre-redaction lengths: value-position text can only shrink under
+/// redaction (a secret whole value becomes the 12-byte marker), so the
+/// estimate never under-counts those; a key redacted with `redact_within`
+/// can grow when a short secret is replaced by the 12-byte marker, so a
+/// key heavy with secrets can under-count — the exact per-copy charges in
+/// `message()` remain the backstop for that case. It iterates the same
+/// first-entry-per-key set `encode_provenance` emits, so duplicate keys
+/// are not double-counted.
+fn provenance_estimate(prov: &crate::ir::Provenance) -> usize {
+    let mut size = 16usize;
+    if let Some(text) = &prov.producer {
+        size = size.saturating_add(text.len()).saturating_add(8);
+    }
+    if let Some(text) = &prov.model {
+        size = size.saturating_add(text.len()).saturating_add(8);
+    }
+    if let Some(text) = &prov.tool {
+        size = size.saturating_add(text.len()).saturating_add(8);
+    }
+    if let Some(parent) = &prov.parent {
+        size = size.saturating_add(parent.len()).saturating_add(8);
+    }
+    for entry in first_entry_per_key(&prov.entries) {
+        size = size.saturating_add(entry.key.len()).saturating_add(8);
+        size = size
+            .saturating_add(match &entry.value {
+                ProvValue::Text(text) => text.len().saturating_add(8),
+                ProvValue::Int(_) => 16,
+                ProvValue::Flag(_) => 8,
+                ProvValue::Hash(hash) => hash.len().saturating_add(8),
+            })
+            .saturating_add(8);
+    }
+    size
+}
+
+/// Estimated encoded size of an annotation body, from the raw lengths
+/// (R2-INF-PB-01 pre-charge estimate for `encode_annotation`).
+///
+/// The node-id varint, the kind text (or the constraint source plus the
+/// expr id), and the dotted paths, each with tag/length overhead. The
+/// paths are the already-redacted dotted paths `encode_annotation` emits,
+/// read through `node_path` (a short transient string, not the body), so
+/// the estimate counts exactly what the body carries for them. Kind text
+/// uses its raw length: like the provenance estimate, value-position text
+/// can only shrink under redaction, and the exact per-copy charges in
+/// `message()` remain the backstop.
+fn annotation_estimate(annotation: &crate::ir::Annotation, paths: &NodePaths) -> usize {
+    let mut size = 16usize;
+    match &annotation.kind {
+        AnnotationKind::Intent(text) => {
+            size = size.saturating_add(text.len()).saturating_add(8);
+        }
+        AnnotationKind::Constraint { source, expr } => {
+            size = size.saturating_add(source.len()).saturating_add(8);
+            size = size.saturating_add(16);
+            if let Some(path) = node_path(paths, *expr) {
+                size = size.saturating_add(path.len()).saturating_add(8);
+            }
+        }
+        AnnotationKind::AiImmutable(_) => {
+            size = size.saturating_add(8);
+        }
+    }
+    if let Some(path) = node_path(paths, annotation.node) {
+        size = size.saturating_add(path.len()).saturating_add(8);
+    }
+    size
 }
 
 fn encode_annotation(

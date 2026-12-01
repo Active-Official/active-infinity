@@ -552,8 +552,10 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         // single extension need exceed the ceiling for the total to do so
         // (two 40 MB extensions are 80 MB against a 64 MiB budget). The
         // wire length is exact (the tag varint field plus the payload
-        // bytes field); the layer-2 pre-charge stays the backstop for
-        // cross-site totals and estimate gaps.
+        // bytes field). The extension total is also the starting work of
+        // the shared early-walk accumulator below (round 3, M1), so the
+        // root and binding pre-charges see it; the layer-2 pre-charge
+        // stays the backstop for estimate gaps.
         let mut extension_estimate = 0usize;
         for (tag, payload) in module.extensions() {
             extension_estimate =
@@ -565,15 +567,29 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         // materialised table — a 40 MB reachable secret cost ~80 MB of
         // transient (raw clone + lossy strings) before the walk could
         // refuse anything. The view keeps the exact matching semantics
-        // (lossy forms, including for non-UTF-8 literals, which get one
-        // owned lossy copy each and no raw table).
+        // (lossy forms, including for non-UTF-8 literals, which keep their
+        // raw bytes borrowed and are matched incrementally, round 3 M2 —
+        // no owned lossy copy, no raw table).
         let caller_view = borrowed_secrets(module);
         let caller_placeholder = caller_view.placeholder();
+        // R2-INF-PB-01 round 3, M1: the pre-charges share one budget, so
+        // they share one accumulator. The extension total is the starting
+        // work: a 40 MB root plus a 40 MB extension is ~80 MB against a
+        // 64 MiB budget, though neither site alone exceeds it. The root
+        // and each binding pre-charge against the work already spoken for
+        // and advance the accumulator by the work they pre-charge,
+        // exactly as the single shared `work` counter in the loop below
+        // accumulates the real charges. The round-2 walk passed a fresh 0
+        // at every site, so a root and an extension that each fit alone
+        // passed together and the canonicalisation preamble paid their
+        // combined transient before the layer-2 loop refused.
+        let mut early_work = extension_estimate;
         if let Some(root) = module.root() {
             if let Some(estimate) =
                 projected_tree_estimate(module, root, &caller_view, caller_placeholder)
             {
-                precharge_work(estimate.cumulative, 0)?;
+                precharge_work(estimate.cumulative, early_work)?;
+                early_work = early_work.saturating_add(estimate.cumulative);
             }
         }
         for (name, id) in module.bindings() {
@@ -582,17 +598,22 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
             {
                 // A binding costs its cumulative work, plus the charge of
                 // the encoded value into the binding message, plus the
-                // binding message into the output: the encoded length, the
-                // name length, and the tag/length overhead of both fields
-                // (16, the round-1 convention).
-                precharge_work(
-                    estimate
-                        .cumulative
-                        .saturating_add(estimate.exact)
-                        .saturating_add(name.len())
-                        .saturating_add(16),
-                    0,
-                )?;
+                // binding message into the output. Round 3, M4: that
+                // charge is exact — the name field and the encoded-value
+                // field as they sit inside the binding message
+                // (`field_len(name.len()) + field_len(estimate.exact)`),
+                // not the round-1 `exact + name.len() + 16` allowance,
+                // which overcharged the name field by 14 for a 1-byte name
+                // (1 + 16 vs `field_len(1)` = 3) while undercharging the
+                // value field by 5 (`exact` vs `field_len(exact)`) — a net
+                // overcharge of 9, enough to falsely refuse a binding at
+                // 64 MiB − 1 of true work.
+                let binding_work = estimate
+                    .cumulative
+                    .saturating_add(field_len(name.len()))
+                    .saturating_add(field_len(estimate.exact));
+                precharge_work(binding_work, early_work)?;
+                early_work = early_work.saturating_add(binding_work);
             }
         }
     }
@@ -695,14 +716,15 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     }
 
     for (name, id) in module.bindings() {
-        // R2-INF-PB-01, layer 1: same pre-charge as the root, per binding.
+        // R2-INF-PB-01, layer 1: same pre-charge as the root, per binding
+        // (round 3, M4: the exact binding charge — see the early walk
+        // above — not the round-1 `exact + name.len() + 16` allowance).
         if let Some(estimate) = projected_tree_estimate(module, *id, &view, placeholder) {
             precharge_work(
                 estimate
                     .cumulative
-                    .saturating_add(estimate.exact)
-                    .saturating_add(name.len())
-                    .saturating_add(16),
+                    .saturating_add(field_len(name.len()))
+                    .saturating_add(field_len(estimate.exact)),
                 work,
             )?;
             // Early half-cap refusal, as for the root above: `enc` is the
@@ -917,7 +939,7 @@ const ESTIMATE_BYTES: usize = 256 << 20; // interop::PROJECTION_BYTES
 const ESTIMATE_SCAN: usize = 256 << 20;
 
 /// A secret table that borrows instead of cloning (R2-INF-PB-01 round 2,
-/// M2).
+/// M2; round 3, M2 removes the last owned copy).
 ///
 /// `secret_table` materialises two owned tables at once — the raw bytes
 /// (`secret_literals`) and their lossy UTF-8 forms (`secret_texts`) — so a
@@ -926,49 +948,98 @@ const ESTIMATE_SCAN: usize = 256 << 20;
 /// directly, `SecretRef` locator subtrees) but keeps only borrowed slices:
 /// a `Str`/`Ident`/interpolation-literal text is already valid UTF-8, so
 /// its lossy form IS the borrowed text; a `Secret` node's bytes borrow as
-/// `&str` when they are valid UTF-8 and get one owned lossy copy only when
-/// they are not. No raw table is ever built, so the peak is a few pointers
-/// plus, in the non-UTF-8 case only, one lossy copy per such secret.
+/// `&str` when they are valid UTF-8. A non-UTF-8 literal keeps its raw
+/// bytes borrowed — round 2 built one owned lossy copy for it, so a 16 MiB
+/// secret of `0xff` cost a 48 MiB owned string (every invalid byte becomes
+/// the 3-byte replacement character) before the early walk could refuse
+/// anything; round 3 matches against the lossy form incrementally instead
+/// (see `lossy_len`, `lossy_match_at`, `lossy_contains`,
+/// `concat_contains_lossy`), so no complete lossy string is ever
+/// constructed and the peak is a few pointers. No raw table is ever built.
 ///
 /// Set semantics are what every consumer uses (containment and marker
 /// checks), so the view is sorted and deduplicated exactly like
-/// `secret_literals`. The matching semantics are unchanged: a secret that
-/// is not valid UTF-8 still matches through its lossy form (the same form
-/// `secret_texts` produces), and the byte-level `secret_bytes` surface is
-/// untouched — the canonical walk still builds its own tables for
-/// `project_node_with`.
+/// `secret_literals` — by raw bytes for the non-UTF-8 literals, which
+/// keeps two raw secrets that share one lossy form as two entries (the
+/// scan-cost unit then over-counts by one, fail-closed). The matching
+/// semantics are unchanged: a secret that is not valid UTF-8 still matches
+/// through its lossy form (the same form `secret_texts` produces), and the
+/// byte-level `secret_bytes` surface is untouched — the canonical walk
+/// still builds its own tables for `project_node_with`.
 struct SecretView<'m> {
     /// Lossy text of every secret literal, borrowed where possible.
     texts: Vec<&'m str>,
-    /// Lossy forms of the non-UTF-8 secret literals only (empty in the
-    /// common case).
-    lossy_owned: Vec<String>,
+    /// Raw bytes of the non-UTF-8 secret literals only (empty in the
+    /// common case), borrowed, never copied.
+    lossy_raw: Vec<&'m [u8]>,
+}
+
+/// One secret literal as the estimate walk matches it: valid UTF-8 text
+/// borrowed as-is, or the raw bytes of a non-UTF-8 literal, matched
+/// through its lossy form without ever materialising that form
+/// (round 3, M2).
+enum SecretPattern<'m> {
+    Text(&'m str),
+    LossyRaw(&'m [u8]),
+}
+
+impl<'m> SecretPattern<'m> {
+    fn is_empty(&self) -> bool {
+        match self {
+            SecretPattern::Text(text) => text.is_empty(),
+            SecretPattern::LossyRaw(bytes) => bytes.is_empty(),
+        }
+    }
+
+    /// The length of the secret as it appears in redacted text: the text
+    /// itself, or the length of its lossy form (computed incrementally by
+    /// `lossy_len`).
+    fn redacted_len(&self) -> usize {
+        match self {
+            SecretPattern::Text(text) => text.len(),
+            SecretPattern::LossyRaw(bytes) => lossy_len(bytes),
+        }
+    }
 }
 
 impl<'m> SecretView<'m> {
     /// Whether the module names any secret at all.
     fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.lossy_owned.is_empty()
+        self.texts.is_empty() && self.lossy_raw.is_empty()
     }
 
     /// Number of distinct secret literals (the scan-cost unit).
     fn len(&self) -> usize {
-        self.texts.len() + self.lossy_owned.len()
+        self.texts.len() + self.lossy_raw.len()
     }
 
-    /// Every secret literal, as lossy text.
-    fn all(&self) -> impl Iterator<Item = &str> {
+    /// Every secret literal, as a matchable pattern.
+    fn patterns(&self) -> impl Iterator<Item = SecretPattern<'_>> {
         self.texts
             .iter()
             .copied()
-            .chain(self.lossy_owned.iter().map(String::as_str))
+            .map(SecretPattern::Text)
+            .chain(self.lossy_raw.iter().copied().map(SecretPattern::LossyRaw))
     }
 
     /// Whether any secret literal occurs in `text` (whole-text
-    /// containment, the `redacted_value` rule).
-    fn contains_in(&self, text: &str) -> bool {
-        self.all()
-            .any(|secret| !secret.is_empty() && text.contains(secret))
+    /// containment, the `redacted_value` rule). Charged against `scan`
+    /// (see `lossy_contains`); `None` means the scan budget ran out — the
+    /// caller falls back to the raw length (fail-closed).
+    fn contains_in(&self, text: &str, scan: &mut usize) -> Option<bool> {
+        for secret in &self.texts {
+            if !secret.is_empty() && text.contains(secret) {
+                return Some(true);
+            }
+        }
+        for raw in &self.lossy_raw {
+            match lossy_contains(text, raw, scan) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        Some(false)
     }
 
     /// The placeholder for this secret set, mirroring
@@ -977,8 +1048,13 @@ impl<'m> SecretView<'m> {
     /// would publish that secret and the replacement is the empty string.
     fn placeholder(&self) -> &'static str {
         if self
-            .all()
+            .texts
+            .iter()
             .any(|secret| !secret.is_empty() && SECRET_MARKER.contains(secret))
+            || self
+                .lossy_raw
+                .iter()
+                .any(|raw| lossy_occurs_in(SECRET_MARKER, raw))
         {
             ""
         } else {
@@ -1023,20 +1099,22 @@ fn borrowed_secrets(module: &InfinityModule) -> SecretView<'_> {
         stack.extend(node.children());
     }
     // Raw secret bytes borrow as text when they are valid UTF-8; only a
-    // non-UTF-8 literal gets one owned lossy copy (its lossy form, the
-    // same string `secret_texts` would produce for it).
-    let mut lossy_owned = Vec::new();
+    // non-UTF-8 literal keeps its raw bytes (borrowed, never copied) for
+    // incremental lossy matching (round 3, M2) — its lossy form is the
+    // same string `secret_texts` would produce for it, matched without
+    // ever being constructed.
+    let mut lossy_raw = Vec::new();
     for bytes in raw {
         match std::str::from_utf8(bytes) {
             Ok(text) => texts.push(text),
-            Err(_) => lossy_owned.push(String::from_utf8_lossy(bytes).into_owned()),
+            Err(_) => lossy_raw.push(bytes),
         }
     }
     texts.sort();
     texts.dedup();
-    lossy_owned.sort();
-    lossy_owned.dedup();
-    SecretView { texts, lossy_owned }
+    lossy_raw.sort();
+    lossy_raw.dedup();
+    SecretView { texts, lossy_raw }
 }
 
 /// A borrowed view over an already-owned secret table (the canonical
@@ -1048,8 +1126,175 @@ fn view_of_owned(secrets: &[String]) -> SecretView<'_> {
     texts.dedup();
     SecretView {
         texts,
-        lossy_owned: Vec::new(),
+        lossy_raw: Vec::new(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental lossy matching (round 3, M2): the lossy UTF-8 form of a
+// non-UTF-8 secret, matched without ever constructing the form itself.
+// ---------------------------------------------------------------------------
+
+/// The length of the lossy UTF-8 form of `bytes`, without constructing it:
+/// every valid run keeps its length, and every invalid run becomes one
+/// U+FFFD (3 bytes) — exactly `String::from_utf8_lossy`, chunk for chunk
+/// (`<[u8]>::utf8_chunks` yields the same valid/invalid splits).
+fn lossy_len(bytes: &[u8]) -> usize {
+    let mut len = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        len = len.saturating_add(chunk.valid().len());
+        if !chunk.invalid().is_empty() {
+            len = len.saturating_add(3);
+        }
+    }
+    len
+}
+
+/// Whether `text` (from its first byte) begins with the lossy form of
+/// `raw`, compared byte by byte and charged against `scan` per compared
+/// byte (`None` when the scan budget runs out mid-comparison). The lossy
+/// form is streamed chunk by chunk — never materialised.
+fn lossy_match_at(text: &[u8], raw: &[u8], scan: &mut usize) -> Option<bool> {
+    let mut at = 0usize;
+    for chunk in raw.utf8_chunks() {
+        for &byte in chunk.valid().as_bytes() {
+            if *scan == 0 {
+                return None;
+            }
+            *scan -= 1;
+            if at >= text.len() || text[at] != byte {
+                return Some(false);
+            }
+            at += 1;
+        }
+        if !chunk.invalid().is_empty() {
+            for &byte in "\u{FFFD}".as_bytes() {
+                if *scan == 0 {
+                    return None;
+                }
+                *scan -= 1;
+                if at >= text.len() || text[at] != byte {
+                    return Some(false);
+                }
+                at += 1;
+            }
+        }
+    }
+    Some(true)
+}
+
+/// Whether `text` contains `wanted` consecutive U+FFFD characters, in one
+/// pass over its bytes. Charged against `scan` per byte consumed; `None`
+/// when the scan budget runs out.
+fn fffd_run_in(text: &str, wanted: usize, scan: &mut usize) -> Option<bool> {
+    if wanted == 0 {
+        // An empty lossy form occurs everywhere; unreachable for a
+        // non-UTF-8 secret (its lossy form holds at least one U+FFFD).
+        return Some(true);
+    }
+    let bytes = text.as_bytes();
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        let step = if bytes[i] == 0xEF && bytes[i + 1] == 0xBF && bytes[i + 2] == 0xBD {
+            3
+        } else {
+            1
+        };
+        if *scan < step {
+            return None;
+        }
+        *scan -= step;
+        if step == 3 {
+            run += 1;
+            if run >= wanted {
+                return Some(true);
+            }
+        } else {
+            run = 0;
+        }
+        i += step;
+    }
+    Some(false)
+}
+
+/// Whether the lossy form of `raw` occurs in `text`, without constructing
+/// it. The longest valid run of the lossy form anchors the search
+/// (`str::find`, so the scan is linear in the text); each anchor hit is
+/// verified with `lossy_match_at`, and the search advances one char
+/// boundary past each hit, so an overlapping anchor occurrence is not
+/// skipped. A pattern with no valid run at all is a run of U+FFFD: the
+/// text is scanned once for that many consecutive replacement characters
+/// (`fffd_run_in`). `None` means the scan budget ran out — the caller
+/// treats it as unknown and falls back to the raw length (fail-closed).
+fn lossy_contains(text: &str, raw: &[u8], scan: &mut usize) -> Option<bool> {
+    // Longest valid run + its byte offset in the lossy form, in one
+    // streaming pass over the raw bytes.
+    let mut anchor: &[u8] = &[];
+    let mut anchor_offset = 0usize;
+    let mut offset = 0usize;
+    for chunk in raw.utf8_chunks() {
+        let valid = chunk.valid();
+        if valid.len() > anchor.len() {
+            anchor = valid.as_bytes();
+            anchor_offset = offset;
+        }
+        offset = offset.saturating_add(valid.len());
+        if !chunk.invalid().is_empty() {
+            offset = offset.saturating_add(3);
+        }
+    }
+    if anchor.is_empty() {
+        return fffd_run_in(text, lossy_len(raw) / 3, scan);
+    }
+    let anchor_str = std::str::from_utf8(anchor).expect("a valid run is valid UTF-8");
+    let text_bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while search_from <= text.len() {
+        let Some(slice) = text.get(search_from..) else {
+            break;
+        };
+        let Some(rel) = slice.find(anchor_str) else {
+            break;
+        };
+        let anchor_pos = search_from + rel;
+        if anchor_pos >= anchor_offset {
+            let pattern_start = anchor_pos - anchor_offset;
+            match lossy_match_at(&text_bytes[pattern_start..], raw, scan) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => return None,
+            }
+        }
+        // Advance one char boundary past this anchor occurrence, so an
+        // overlapping occurrence is not skipped.
+        let mut next = anchor_pos + 1;
+        while next <= text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        search_from = next;
+    }
+    Some(false)
+}
+
+/// Whether the lossy form of `raw` occurs in the short fixed `text` (the
+/// secret marker): every start position is tried with `lossy_match_at`,
+/// so there is no anchor shortcut to miss an overlapping occurrence. The
+/// scan here is unbounded — the text is the 12-byte marker, so the
+/// comparison is at most a few hundred bytes.
+fn lossy_occurs_in(text: &str, raw: &[u8]) -> bool {
+    let mut scan = usize::MAX;
+    let text_bytes = text.as_bytes();
+    let len = lossy_len(raw);
+    if len == 0 || len > text_bytes.len() {
+        return false;
+    }
+    for start in 0..=(text_bytes.len() - len) {
+        if lossy_match_at(&text_bytes[start..], raw, &mut scan) == Some(true) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The length a value-position string projects to: the marker when it
@@ -1070,10 +1315,12 @@ fn refined_value_len(
         return text.len();
     }
     *scan -= cost;
-    if view.contains_in(text) {
-        placeholder.len()
-    } else {
-        text.len()
+    // An exhausted scan inside the check is also the raw length: the
+    // containment is unknown, and the raw length over-estimates either
+    // way (value text only shrinks under redaction).
+    match view.contains_in(text, scan) {
+        Some(true) => placeholder.len(),
+        Some(false) | None => text.len(),
     }
 }
 
@@ -1090,7 +1337,7 @@ fn media_contains_secret(text: &str, view: &SecretView<'_>, scan: &mut usize) ->
         return false;
     }
     *scan -= cost;
-    view.contains_in(text)
+    view.contains_in(text, scan).unwrap_or(false)
 }
 
 /// The length of `text` after a single-pass, longest-first secret
@@ -1129,17 +1376,28 @@ fn redacted_replace_len(
         }
         Some(true)
     }
+    // Whether the secret pattern matches `rest` at its first byte: the
+    // text itself, or the lossy form of a non-UTF-8 literal, matched
+    // incrementally by `lossy_match_at` (round 3, M2).
+    fn match_pattern_at(rest: &[u8], secret: &SecretPattern<'_>, scan: &mut usize) -> Option<bool> {
+        match secret {
+            SecretPattern::Text(text) => match_at(rest, text.as_bytes(), scan),
+            SecretPattern::LossyRaw(raw) => lossy_match_at(rest, raw, scan),
+        }
+    }
     let bytes = text.as_bytes();
     let mut len = 0usize;
     let mut pos = 0usize;
     while pos < bytes.len() {
         let mut best = 0usize;
-        for secret in view.all() {
+        for secret in view.patterns() {
             if secret.is_empty() {
                 continue;
             }
-            match match_at(&bytes[pos..], secret.as_bytes(), scan) {
-                Some(true) => best = best.max(secret.len()),
+            match match_pattern_at(&bytes[pos..], &secret, scan) {
+                // The match consumes the secret's length as it appears in
+                // the text: the text itself, or the lossy form's length.
+                Some(true) => best = best.max(secret.redacted_len()),
                 Some(false) => {}
                 None => {
                     // Scan spent: maximum growth — every remaining byte
@@ -1176,13 +1434,20 @@ fn concat_byte(segments: &[&str], starts: &[usize], index: usize) -> u8 {
 /// whole-concatenation rule `build_projected` applies to an interpolation's
 /// rendered text). `starts[i]` is the offset of segment `i` and `total` is
 /// the concatenation's length. `None` means the scan budget ran out before
-/// the check completed — the caller then uses the fail-closed length
-/// `max(concatenated, placeholder)`, which covers both outcomes.
+/// the check completed — the caller then aborts the estimate (round 3,
+/// M3), instead of treating the raw length as exact.
 ///
-/// The check is allocation-free: a secret inside one segment is found by
-/// `str::contains`; a secret spanning a segment boundary is found by
-/// comparing the boundary's neighbourhood byte by byte (charged against
-/// `scan`), using the segments' cumulative offsets for indexed access.
+/// The check is allocation-free and linear (round 3, M3): a secret inside
+/// one segment is found by `str::contains`; a secret spanning a boundary
+/// is found by one streaming pass over the whole concatenation with a
+/// rolling hash (`concat_spanning_contains`), verified byte by byte on
+/// every hit, so the result is exact — a hash collision only costs a
+/// failed verification, never a wrong answer. The round-2 boundary search
+/// tried every split at every boundary and compared up to the whole secret
+/// per split — quadratic in the secret length per boundary, which spent
+/// the scan budget on long repeated runs (the reviewer sketch: 269,001,000
+/// units for a 20.25 MB concatenation) and fell back to the raw length,
+/// falsely refusing a legal projection.
 fn concat_contains_secret(
     segments: &[&str],
     starts: &[usize],
@@ -1190,62 +1455,205 @@ fn concat_contains_secret(
     secret: &str,
     scan: &mut usize,
 ) -> Option<bool> {
-    if secret.is_empty() || secret.len() > total {
+    let secret_bytes = secret.as_bytes();
+    let m = secret_bytes.len();
+    if secret.is_empty() || m > total {
         return Some(false);
     }
-    // One pass over the concatenation per secret, charged up front; the
-    // boundary comparisons below charge per compared byte.
-    if total > *scan {
+    // One pass over the concatenation per secret, charged up front, plus
+    // the secret itself (its hash); the verifications below charge per
+    // compared byte.
+    let cost = total.saturating_add(m);
+    if cost > *scan {
         return None;
     }
-    *scan -= total;
+    *scan -= cost;
     for segment in segments {
         if segment.contains(secret) {
             return Some(true);
         }
     }
-    // A secret spanning a boundary: for some split k, the last k bytes
-    // before the boundary are `secret[..k]` and the first `m - k` bytes
-    // after it are `secret[k..]`. Compared from the boundary outward, so a
-    // mismatch surfaces at the first differing byte.
-    let secret_bytes = secret.as_bytes();
-    let m = secret_bytes.len();
+    // A secret spanning a boundary is found by the streaming pass below.
+    concat_spanning_contains(segments, starts, total, secret_bytes, scan)
+}
+
+/// Whether the concatenation of `segments` starting at `start` begins
+/// with `secret`, compared byte by byte through `concat_byte` (charged
+/// against `scan` per compared byte; `None` when the scan budget runs
+/// out). The caller guarantees the secret fits (`start + secret.len() <=
+/// total`).
+fn verify_concat_at(
+    segments: &[&str],
+    starts: &[usize],
+    start: usize,
+    secret: &[u8],
+    scan: &mut usize,
+) -> Option<bool> {
+    for (offset, &byte) in secret.iter().enumerate() {
+        if *scan == 0 {
+            return None;
+        }
+        *scan -= 1;
+        if concat_byte(segments, starts, start + offset) != byte {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether `secret` occurs in the concatenation of `segments` at a
+/// position spanning a segment boundary, by one streaming pass with a
+/// rolling hash. `starts[i]` is the offset of segment `i`, `total` the
+/// concatenation's length. The caller has already charged the pass and
+/// ruled out a within-segment occurrence; every hash hit is verified byte
+/// by byte (`verify_concat_at`), so the result is exact. `None` means the
+/// scan budget ran out during a verification.
+///
+/// The hash is a 64-bit polynomial hash, base 257, mod 2^64 (wrapping
+/// arithmetic): H(window) = sum b[i] * 257^(m-1-i). Sliding drops the
+/// outgoing byte (times 257^(m-1)) and shifts the rest by one power. The
+/// outgoing byte is tracked by a second cursor lagging the stream by m
+/// bytes — O(1) per slide, no binary search per byte — skipping empty
+/// segments, which carry no bytes.
+fn concat_spanning_contains(
+    segments: &[&str],
+    starts: &[usize],
+    total: usize,
+    secret: &[u8],
+    scan: &mut usize,
+) -> Option<bool> {
+    let m = secret.len();
+    const BASE: u64 = 257;
+    let mut pow = 1u64; // 257^(m-1)
+    for _ in 1..m {
+        pow = pow.wrapping_mul(BASE);
+    }
+    let mut target = 0u64;
+    for &byte in secret {
+        target = target.wrapping_mul(BASE).wrapping_add(u64::from(byte));
+    }
+    // Lagging cursor: the byte at the window's start, m bytes behind the
+    // stream. Empty segments are skipped on entry and after each advance.
+    let mut out_seg = 0usize;
+    let mut out_idx = 0usize;
+    while out_seg < segments.len() && segments[out_seg].is_empty() {
+        out_seg += 1;
+    }
+    let mut hash = 0u64;
+    let mut seen = 0usize; // bytes streamed so far
+    for segment in segments {
+        for &byte in segment.as_bytes() {
+            if seen < m {
+                hash = hash.wrapping_mul(BASE).wrapping_add(u64::from(byte));
+            } else {
+                let out = segments[out_seg].as_bytes()[out_idx];
+                hash = hash
+                    .wrapping_sub(u64::from(out).wrapping_mul(pow))
+                    .wrapping_mul(BASE)
+                    .wrapping_add(u64::from(byte));
+                out_idx += 1;
+                while out_seg < segments.len() && out_idx >= segments[out_seg].len() {
+                    out_seg += 1;
+                    out_idx = 0;
+                }
+            }
+            seen += 1;
+            if seen >= m && hash == target {
+                let window_start = seen - m;
+                // The window fits by construction (`seen <= total`, so
+                // `window_start + m <= total`).
+                match verify_concat_at(segments, starts, window_start, secret, scan) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => return None,
+                }
+            }
+        }
+    }
+    debug_assert_eq!(seen, total, "the stream must cover the concatenation");
+    Some(false)
+}
+
+/// Whether the lossy form of `raw` occurs in the concatenation of
+/// `segments` (the whole-concatenation rule, round 3 M2). `None` means the
+/// scan budget ran out — the caller aborts the estimate (round 3, M3).
+/// Within one segment the check is `lossy_contains`; a secret spanning a
+/// boundary is found by trying every start that straddles a boundary with
+/// `lossy_match_at_concat` (the lossy form is streamed, never built).
+fn concat_contains_lossy(
+    segments: &[&str],
+    starts: &[usize],
+    total: usize,
+    raw: &[u8],
+    scan: &mut usize,
+) -> Option<bool> {
+    let len = lossy_len(raw);
+    if len == 0 || len > total {
+        return Some(false);
+    }
+    for segment in segments {
+        match lossy_contains(segment, raw, scan) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => return None,
+        }
+    }
     for boundary in 1..segments.len() {
         let at = starts[boundary];
-        for k in 1..m {
-            if k > at || m - k > total - at {
-                continue;
-            }
-            let mut matches = true;
-            for j in 0..k {
-                if *scan == 0 {
-                    return None;
-                }
-                *scan -= 1;
-                if concat_byte(segments, starts, at - 1 - j) != secret_bytes[k - 1 - j] {
-                    matches = false;
-                    break;
-                }
-            }
-            if !matches {
-                continue;
-            }
-            for j in 0..(m - k) {
-                if *scan == 0 {
-                    return None;
-                }
-                *scan -= 1;
-                if concat_byte(segments, starts, at + j) != secret_bytes[k + j] {
-                    matches = false;
-                    break;
-                }
-            }
-            if matches {
-                return Some(true);
+        // A spanning occurrence starts after `at - len` and at or before
+        // `at`, and must fit inside the concatenation.
+        let first = at.saturating_sub(len - 1);
+        let last = at.saturating_sub(1).min(total.saturating_sub(len));
+        for start in first..=last {
+            match lossy_match_at_concat(segments, starts, start, raw, scan) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => return None,
             }
         }
     }
     Some(false)
+}
+
+/// Whether the concatenation of `segments` starting at `start` begins
+/// with the lossy form of `raw`, compared byte by byte through
+/// `concat_byte` (charged against `scan` per compared byte; `None` when
+/// the scan budget runs out). The lossy form is streamed chunk by chunk,
+/// never built. The caller guarantees the lossy form fits
+/// (`start + lossy_len(raw) <= total`).
+fn lossy_match_at_concat(
+    segments: &[&str],
+    starts: &[usize],
+    start: usize,
+    raw: &[u8],
+    scan: &mut usize,
+) -> Option<bool> {
+    let mut at = start;
+    for chunk in raw.utf8_chunks() {
+        for &byte in chunk.valid().as_bytes() {
+            if *scan == 0 {
+                return None;
+            }
+            *scan -= 1;
+            if concat_byte(segments, starts, at) != byte {
+                return Some(false);
+            }
+            at += 1;
+        }
+        if !chunk.invalid().is_empty() {
+            for &byte in "\u{FFFD}".as_bytes() {
+                if *scan == 0 {
+                    return None;
+                }
+                *scan -= 1;
+                if concat_byte(segments, starts, at) != byte {
+                    return Some(false);
+                }
+                at += 1;
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Mirror of `crate::interop::resolves_to_secret` for the estimate walk
@@ -1410,14 +1818,19 @@ struct EstVal {
 /// encoding slack is the filed LOW (registry row 1582), not fixed here;
 /// only the SIZE accounting uses exact post-redaction lengths.
 ///
-/// Interpolations (round 2, M3): every expression part is resolved for
-/// secret taint the way `build_projected` does — a tainted interpolation
-/// projects to the placeholder alone, and the estimate counts exactly the
-/// placeholder, skipping the literal text; an untainted interpolation is
-/// matched as one concatenated value, so a secret split across adjacent
-/// literal parts still collapses the whole interpolation to the marker.
-/// A non-secret expression part renders as `"${}"` (3 bytes) and is
-/// counted exactly, closing the round-1 gap rather than documenting it.
+/// Interpolations (round 2, M3; round 3, M3): every expression part is
+/// resolved for secret taint the way `build_projected` does — a tainted
+/// interpolation projects to the placeholder alone, and the estimate counts
+/// exactly the placeholder, skipping the literal text; an untainted
+/// interpolation is matched as one concatenated value, so a secret split
+/// across adjacent literal parts still collapses the whole interpolation
+/// to the marker. A non-secret expression part renders as `"${}"` (3 bytes)
+/// and is counted exactly, closing the round-1 gap rather than documenting
+/// it. The concatenation match is linear (one streaming pass with a
+/// rolling hash, round 3); if the scan budget is nevertheless spent, the
+/// estimate aborts (returns `None`) instead of treating the raw length as
+/// exact — the raw-length fallback falsely refused legal projections
+/// whose interpolation redacts to the marker.
 ///
 /// Blobs (round 2, M4): a tainted blob projects the marker as its media
 /// type, and so does an untainted blob whose media type contains a secret
@@ -1630,32 +2043,44 @@ fn projected_tree_estimate(
                                 total = total.saturating_add(segment.len());
                             }
                             let mut contained = false;
-                            let mut unknown = false;
-                            for secret in view.all() {
+                            for secret in view.patterns() {
                                 if secret.is_empty() {
                                     continue;
                                 }
-                                match concat_contains_secret(
-                                    &segments, &starts, total, secret, &mut scan,
-                                ) {
+                                // A non-UTF-8 secret is matched through its
+                                // lossy form, incrementally (round 3, M2).
+                                let found = match secret {
+                                    SecretPattern::Text(text) => concat_contains_secret(
+                                        &segments, &starts, total, text, &mut scan,
+                                    ),
+                                    SecretPattern::LossyRaw(raw) => concat_contains_lossy(
+                                        &segments, &starts, total, raw, &mut scan,
+                                    ),
+                                };
+                                match found {
                                     Some(true) => {
                                         contained = true;
                                         break;
                                     }
                                     Some(false) => {}
-                                    None => {
-                                        unknown = true;
-                                        break;
-                                    }
+                                    // Round 3, M3: scan exhaustion aborts
+                                    // the estimate instead of falling back
+                                    // to the raw length as though exact —
+                                    // the fallback falsely refused legal
+                                    // projections whose interpolation
+                                    // redacts to the marker (the reviewer
+                                    // sketch: 269,001,000 scan units spent
+                                    // on a 20.25 MB concatenation, so the
+                                    // estimate said 20.25 MB instead of the
+                                    // 12-byte marker). The caller skips the
+                                    // pre-charge and the real machinery
+                                    // decides, as for the depth/node-budget
+                                    // aborts above.
+                                    None => return None,
                                 }
                             }
                             if contained {
                                 placeholder.len()
-                            } else if unknown {
-                                // Scan spent: the fail-closed length covers
-                                // both outcomes (contained -> marker,
-                                // uncontained -> the concatenation).
-                                total.max(placeholder.len())
                             } else {
                                 total
                             }
@@ -2241,7 +2666,8 @@ mod pb01_r2_estimate_probes {
     // markers). Fail-before on the round-1 code: tainted 8 vs 20,
     // split-secret 14 vs 20, single-field 10,000,041 vs actual 40,000,059.
     use super::{
-        borrowed_secrets, encode_value, projected_size, projected_tree_estimate, TreeEstimate,
+        borrowed_secrets, concat_contains_secret, encode_value, projected_size,
+        projected_tree_estimate, SecretPattern, TreeEstimate,
     };
     use crate::interop::{
         hiding_placeholder, project_node_with, secret_bytes, secret_table,
@@ -2360,6 +2786,9 @@ mod pb01_r2_estimate_probes {
     fn borrowed_secret_view_matches_secret_table() {
         // The borrowed view must name exactly the secrets `secret_table`
         // names, including a non-UTF-8 literal through its lossy form.
+        // (Round 3, M2: the lossy form is materialised here, in the test
+        // only, to compare against the table — the production path never
+        // builds it.)
         let mut module = InfinityModule::new();
         module.push(Inode::Secret(SecretBytes::new(b"abc".to_vec())));
         let locator = module.push(Inode::Str("def".into()));
@@ -2367,7 +2796,13 @@ mod pb01_r2_estimate_probes {
         module.push(Inode::Secret(SecretBytes::new(vec![0xff, 0xfe])));
         let table = secret_table(&module);
         let view = borrowed_secrets(&module);
-        let mut viewed: Vec<&str> = view.all().collect();
+        let mut viewed: Vec<String> = view
+            .patterns()
+            .map(|pattern| match pattern {
+                SecretPattern::Text(text) => text.to_string(),
+                SecretPattern::LossyRaw(raw) => String::from_utf8_lossy(raw).into_owned(),
+            })
+            .collect();
         viewed.sort();
         let mut table_refs: Vec<&str> = table.iter().map(String::as_str).collect();
         table_refs.sort();
@@ -2376,9 +2811,182 @@ mod pb01_r2_estimate_probes {
             "borrowed view must name exactly the secrets secret_table names"
         );
         // The non-UTF-8 literal matches through its lossy form only.
-        assert!(
-            view.contains_in("\u{FFFD}\u{FFFD}"),
+        let mut scan = usize::MAX;
+        assert_eq!(
+            view.contains_in("\u{FFFD}\u{FFFD}", &mut scan),
+            Some(true),
             "a non-UTF-8 secret must match through its lossy form"
+        );
+    }
+
+    #[test]
+    fn sketch_interpolation_estimate_matches_projected_size() {
+        // Round 3, M3 (reviewer sketch): secret a^999b; 250 literal parts
+        // of a^1000, then a 20 MB part beginning with b; secret in a
+        // sibling field. The secret spans the junction between the last
+        // a^1000 part and the 20 MB part, so the whole interpolation
+        // redacts to the 12-byte marker. The round-2 estimator spent
+        // 269,001,000 scan units on the quadratic boundary search and fell
+        // back to the 20.25 MB raw length (enc 20,250,008 for one field);
+        // the linear matcher completes the check, so the estimate is the
+        // marker and agrees with the projected tree exactly.
+        let mut module = InfinityModule::new();
+        let secret_text = format!("{}b", "a".repeat(999));
+        let secret = module.push(Inode::Secret(SecretBytes::new(secret_text.into_bytes())));
+        let mut parts: Vec<InterpPart> = Vec::new();
+        for _ in 0..250 {
+            parts.push(InterpPart::Literal("a".repeat(1000)));
+        }
+        let mut big = String::from("b");
+        big.push_str(&"c".repeat(20_000_000 - 1));
+        parts.push(InterpPart::Literal(big));
+        let interp = module.push(Inode::Interpolate { parts });
+        let root = module.push(Inode::Table {
+            fields: vec![("i".into(), interp), ("s".into(), secret)],
+        });
+        module.set_root(Some(root));
+        let projected = projected_of(&module, root);
+        let size = projected_size(&projected);
+        let estimate = estimate_of(&module, root).expect("the estimate must complete");
+        assert_eq!(
+            estimate.enc, size,
+            "sketch interpolation: enc must equal projected size (round-2 said 20,250,008 for the interpolation alone)"
+        );
+        let mut body = Vec::new();
+        let mut work = 0usize;
+        encode_value(&projected, &mut body, &mut work).expect("encode the projected value");
+        let actual = work + body.len();
+        assert_eq!(
+            estimate.cumulative, actual,
+            "sketch interpolation: cumulative must equal actual work"
+        );
+    }
+
+    #[test]
+    fn non_utf8_secret_label_estimate_matches_projected_size() {
+        // Round 3, M2: a label holding the lossy form of a non-UTF-8
+        // secret redacts to the marker through the incremental lossy
+        // matcher (`redacted_replace_len`), and the estimate agrees with
+        // the projected tree exactly — the label path never builds the
+        // lossy string either.
+        let mut module = InfinityModule::new();
+        let _secret = module.push(Inode::Secret(SecretBytes::new(vec![0xff, 0xfe])));
+        let ident = module.push(Inode::Ident("a\u{FFFD}\u{FFFD}b".to_string()));
+        module.set_root(Some(ident));
+        let projected = projected_of(&module, ident);
+        let size = projected_size(&projected);
+        let estimate = estimate_of(&module, ident).expect("the estimate must complete");
+        assert_eq!(
+            estimate.enc, size,
+            "non-UTF-8 secret label: enc must equal projected size"
+        );
+        assert_eq!(
+            estimate.cumulative, estimate.exact,
+            "non-UTF-8 secret label: cumulative must equal exact for a leaf"
+        );
+    }
+
+    #[test]
+    fn concat_contains_secret_matches_naive_concatenation() {
+        // Round 3, M3: the linear rolling-hash matcher must agree with a
+        // naive whole-concatenation `contains` on every small case,
+        // including secrets spanning boundaries, overlapping occurrences,
+        // empty segments and single-byte secrets. Deterministic xorshift
+        // cases over a 3-letter alphabet (to force many near-matches),
+        // plus hand-picked boundary cases. The scan is unbounded here so
+        // the comparison is about the matcher, not the budget; the
+        // budget-exhaustion path is pinned by the test below it.
+        fn naive(segments: &[&str], secret: &str) -> bool {
+            let joined: String = segments.concat();
+            joined.contains(secret)
+        }
+        fn check(segments: &[&str], secret: &str) {
+            let mut starts = Vec::with_capacity(segments.len());
+            let mut total = 0usize;
+            for segment in segments {
+                starts.push(total);
+                total += segment.len();
+            }
+            let mut scan = usize::MAX;
+            let got = concat_contains_secret(segments, &starts, total, secret, &mut scan);
+            // An empty secret matches nothing by contract (every caller
+            // skips empty secrets); the naive oracle would say
+            // `contains("")` is true, so it is not the oracle here.
+            let expected = if secret.is_empty() {
+                Some(false)
+            } else {
+                Some(naive(segments, secret))
+            };
+            assert_eq!(got, expected, "segments={segments:?} secret={secret:?}");
+        }
+        check(&["hun", "ter"], "hunter");
+        check(&["hun", "ter"], "hunt");
+        check(&["hun", "ter"], "unter");
+        check(&["hun", "ter"], "nterx");
+        check(&["aaa", "aaa"], "aaaa");
+        check(&["aaa", "aaa"], "aaaaa");
+        check(&["", "a", "", "b", ""], "ab");
+        check(&["", "a", "", "b", ""], "ba");
+        check(&["a"], "a");
+        check(&["a"], "b");
+        check(&["ab", "cd"], "abcd");
+        check(&["ab", "cd"], "bc");
+        check(&["ab", "cd"], "abcde");
+        check(&[], "a");
+        check(&["abc"], "");
+        check(&["aaaa", "aaaa"], "aaa");
+        // Deterministic pseudo-random cases: xorshift32, fixed seed.
+        let mut state: u32 = 0x9E37_79B9;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..500 {
+            let n_segments = (next() % 5) as usize;
+            let mut segments: Vec<String> = Vec::with_capacity(n_segments);
+            for _ in 0..n_segments {
+                let len = (next() % 7) as usize;
+                segments.push(
+                    (0..len)
+                        .map(|_| (b'a' + (next() % 3) as u8) as char)
+                        .collect(),
+                );
+            }
+            let secret_len = (next() % 9) as usize;
+            let secret: String = (0..secret_len)
+                .map(|_| (b'a' + (next() % 3) as u8) as char)
+                .collect();
+            let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+            check(&refs, &secret);
+        }
+    }
+
+    #[test]
+    fn concat_contains_secret_scan_exhaustion_returns_none() {
+        // The budget path: a concatenation larger than the scan budget
+        // cannot be checked, so the matcher reports unknown (the estimate
+        // walk then aborts instead of guessing, round 3 M3). With a
+        // sufficient budget the same inputs answer exactly.
+        let segments = ["abc", "def"];
+        let starts = [0usize, 3];
+        let mut scan = 5usize; // less than total (6) + secret (3)
+        assert_eq!(
+            concat_contains_secret(&segments, &starts, 6, "bcd", &mut scan),
+            None,
+            "an exhausted scan budget must report unknown"
+        );
+        let mut scan = usize::MAX;
+        assert_eq!(
+            concat_contains_secret(&segments, &starts, 6, "bcd", &mut scan),
+            Some(true),
+            "the same spanning secret must be found with budget"
+        );
+        assert_eq!(
+            concat_contains_secret(&segments, &starts, 6, "xyz", &mut scan),
+            Some(false),
+            "an absent secret must be reported absent with budget"
         );
     }
 }

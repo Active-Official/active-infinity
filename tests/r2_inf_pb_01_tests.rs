@@ -17,16 +17,16 @@
 //!   canonicalisation-preamble transient — the follow-up early-walk
 //!   extension pre-charge refuses before `canonical_redacted` runs. The
 //!   audit's literal 100 MB shape stays unreachable since R2-INF-LAY-01
-//!   gave `encode()` 64 MiB per-payload and aggregate extension ceilings,
-//!   and the cumulative-work shape's peak is set during the root phase and
-//!   the canonicalisation inside `to_protobuf` before the extension loop
-//!   runs (measured: the literal fix leaves its delta unchanged, 234,624 KiB
-//!   fail-before vs 234,628 KiB pass-after), so no extension peak test can
-//!   isolate the extension Vec's contribution under the ceiling on that
-//!   tree — see the note above the extension tests. The extension
-//!   pre-charges are implemented at both sites (same mechanism, same
-//!   error); the behavioural tests pin the observable half (cumulative
-//!   refusal kind, and that a legal extension still encodes);
+//!   gave `encode()` 64 MiB per-payload and aggregate extension ceilings.
+//!   The cumulative-work shape (a 40 MB root plus a 40 MB extension) is
+//!   covered by a peak test too since round 3 M1: the early walk now
+//!   accumulates the extension total into the root/binding pre-charges, so
+//!   it refuses before the canonicalisation preamble runs (fail-before
+//!   delta 469,992 KiB, pass-after under the 16 MiB ceiling). The round-1
+//!   note that no peak test could isolate the extension contribution was
+//!   about the layer-2 loop pre-charge, which runs after canonicalisation;
+//!   the early walk runs before it — see the note above the extension
+//!   tests;
 //! * a small legal module must still encode cleanly (the fix must not
 //!   refuse legal small projections);
 //! * the over-ceiling refusal must keep its kind: the 1 GiB
@@ -292,6 +292,47 @@ fn probe_ext_preamble_peak() -> u64 {
     delta
 }
 
+/// Cumulative-work shape (round 3 M1): a 40 MB string root plus a 40 MB
+/// extension (tag 7). Neither site alone exceeds the 64 MiB work ceiling
+/// (root cumulative ~40 MB, extension wire length ~40 MB), but together
+/// they are ~80 MB — so only an early walk that ACCUMULATES the extension
+/// total into the root pre-charge can refuse before the canonicalisation
+/// preamble runs. The payloads are built before `before` is read, so they
+/// do not count in the delta — same as the other probes. No up-front
+/// `encode()` here: the shape encodes fine up front (40 MB string heap,
+/// 40 MB extension aggregate, both under `encode()`'s 64 MiB ceilings),
+/// so the delta below is the refused call's full transient.
+fn probe_ext_cumulative_peak() -> u64 {
+    let payload = "x".repeat(40_000_000);
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Str(payload));
+    module.set_root(Some(root));
+    module.add_extension(7, vec![b'y'; 40_000_000]);
+    let before = peak_kib();
+    let error =
+        to_protobuf(&module).expect_err("root + extension work exceeds the 64 MiB work ceiling");
+    let after = peak_kib();
+    let delta = after.saturating_sub(before);
+    // Printed BEFORE the kind assertions below, so a fail-before run still
+    // records the exact delta and the refusal kind it actually produced.
+    eprintln!(
+        "ext-cumulative refused: code={} message={error} peak before={before} KiB after={after} KiB delta={delta} KiB",
+        error.code(),
+    );
+    assert_eq!(error.code(), "infinity/limit");
+    match error {
+        active_infinity::Error::Limit { kind, limit } => {
+            assert_eq!(
+                kind, "protobuf work bytes",
+                "refusal kind must be the work ceiling"
+            );
+            assert_eq!(limit, 64 << 20, "work ceiling limit must stay 64 MiB");
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
+    delta
+}
+
 // ---------------------------------------------------------------------------
 // (ii) extension site: behavioural coverage, plus one peak test.
 //
@@ -314,20 +355,23 @@ fn probe_ext_preamble_peak() -> u64 {
 // extension). Its fail-before peak delta reproduces (234,624 KiB, above the
 // 70,000 KiB threshold) — but the delta is set during the root phase and
 // the canonicalisation inside `to_protobuf` (redact + encode + decode of
-// an 80 MB module) before the extension loop runs, so the extension
-// pre-charge cannot move it: the literal fix leaves the delta unchanged
-// (234,624 KiB fail-before vs 234,628 KiB pass-after, measured). No
-// extension shape can isolate the extension Vec's contribution under the
-// 65,536 KiB threshold on this tree, because any module large enough to
-// trip the work ceiling via extensions already carries a canonicalisation
-// transient past the threshold. A peak test here would therefore be
-// vacuous (it would pass or fail identically with the fix reverted) or
-// unpassable, so it is replaced by these behavioural tests, which pin the
-// observable half: the cumulative refusal keeps the work-ceiling kind and
-// limit, and a legal extension still encodes. The extension pre-charge
-// itself (refuse before the Vec is built, identical error) stays in
-// `src/protobuf.rs`, same mechanism as the root and binding sites, whose
-// peak effect IS proven by the root peak test above.
+// an 80 MB module) before the extension loop runs, so the LAYER-2
+// extension-loop pre-charge cannot move it: the literal fix leaves the
+// delta unchanged (234,624 KiB fail-before vs 234,628 KiB pass-after,
+// measured). That reasoning is about the layer-2 site only, and it is
+// superseded for the cumulative shape by round 3 M1 (official R2 Alert 1):
+// the EARLY walk now accumulates the extension total into the root
+// pre-charge, so it refuses before the canonicalisation preamble runs at
+// all, and the peak test below IS non-vacuous — it fails with the fix
+// reverted (delta 469,992 KiB) and passes with it (delta under the 16 MiB
+// ceiling). The adjudication is the test: the round-2 comment's claim
+// ("the extension pre-charge cannot move that delta") was about the
+// layer-2 loop pre-charge, while the round-3 fix is in the early walk,
+// which runs before canonicalisation. The behavioural half (cumulative
+// refusal kind and limit) is still pinned — now inside the child probe,
+// which asserts the refusal before measuring the peak — and a legal
+// extension still encodes (`pb01_extension_under_ceiling_still_encodes`
+// below).
 //
 // The follow-up (R2-INF-PB-01 round-1 completion) adds the peak test the
 // round-1 reasoning left open: `pb01_ext_preamble_peak_is_bounded`
@@ -339,31 +383,39 @@ fn probe_ext_preamble_peak() -> u64 {
 // thing that can bound it. See the test for the full reasoning.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// (ii) extension site, cumulative shape: the early walk must accumulate
+// the extension total into the root pre-charge (round 3 M1).
+//
+// This test replaces `pb01_extension_cumulative_work_refuses_with_work_bytes`
+// (same shape, same refusal kind/limit — now asserted inside the child
+// probe): a 40 MB string root plus a 40 MB extension. Each site alone fits
+// the 64 MiB work ceiling; together they are ~80 MB. The round-2 walk
+// pre-charged each site against a fresh 0, so it passed both and the
+// canonicalisation preamble paid the ~459 MiB transient before the layer-2
+// loop refused (fail-before delta 469,992 KiB). The round-3 walk carries
+// one accumulator from the extension total through the root (and bindings),
+// so it refuses before the preamble runs.
+// ---------------------------------------------------------------------------
+
 #[test]
-fn pb01_extension_cumulative_work_refuses_with_work_bytes() {
-    // Root: one 40 MB string (work ~40 MB after its copy charge).
-    // Extension: a 40 MB payload, legal on its own under encode's ceilings
-    // (per-payload and aggregate both 64 MiB) but 40 + 40 past the work
-    // ceiling. The refusal must come from the work ceiling, with its kind
-    // and limit unchanged.
-    let payload = "x".repeat(40_000_000);
-    let mut module = InfinityModule::new();
-    let root = module.push(Inode::Str(payload));
-    module.set_root(Some(root));
-    module.add_extension(7, vec![b'y'; 40_000_000]);
-    let error =
-        to_protobuf(&module).expect_err("root + extension work exceeds the 64 MiB work ceiling");
-    assert_eq!(error.code(), "infinity/limit");
-    match error {
-        active_infinity::Error::Limit { kind, limit } => {
-            assert_eq!(
-                kind, "protobuf work bytes",
-                "refusal kind must be the work ceiling"
-            );
-            assert_eq!(limit, 64 << 20, "work ceiling limit must stay 64 MiB");
-        }
-        other => panic!("expected Error::Limit, got {other:?}"),
+fn pb01_extension_cumulative_work_peak_is_bounded() {
+    if std::env::var("R2_PB01_CHILD_SHAPE").as_deref() == Ok("ext-cumulative") {
+        run_probe_as_child("ext-cumulative", probe_ext_cumulative_peak);
+        return;
     }
+    if !PEAK_SUPPORTED {
+        eprintln!("PB01 peak measurement unsupported on this platform; skipped");
+        return;
+    }
+    let delta = run_peak_in_child(
+        "pb01_extension_cumulative_work_peak_is_bounded",
+        "ext-cumulative",
+    );
+    assert!(
+        delta < PB01_PEAK_CEILING_KIB,
+        "refused root+extension projection transiently allocated {delta} KiB, over the tightened 16 MiB ceiling ({PB01_PEAK_CEILING_KIB} KiB; work ceiling is 65_536 KiB); fail-before delta was 469_992 KiB (round-2 walk passed each site against a fresh 0; the round-2 note's 234_624 KiB was measured with an up-front encode, which raises the baseline high-water mark and hides part of the transient)"
+    );
 }
 
 #[test]
@@ -993,4 +1045,189 @@ fn pb01_secret_media_type_blob_encodes_small() {
         pb01_contains_marker(&bytes),
         "the media type in the output must be the secret marker"
     );
+}
+
+// ---------------------------------------------------------------------------
+// R2-INF-PB-01 round 3 (of 3): the four Mediums from the official R2
+// verdict. The R2 LOW (depth refusal pre-empted by the extension
+// pre-charge) is filed as registry row 1584 and is NOT reworked here.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// M2 (round 3): a non-UTF-8 secret must not cost a lossy copy before the
+// early walk can refuse. Probe: a 30 MB string shared by 3 table fields
+// (~90 MB cumulative work) plus a reachable 16 MiB invalid-UTF-8 secret
+// (0xff bytes) as a fourth field. Before the fix, `borrowed_secrets`
+// built a 48 MiB owned lossy `String` for the secret (every invalid byte
+// becomes the 3-byte replacement character) before the early walk ran, so
+// the peak delta was ~48 MiB; after the fix the secret stays a borrowed
+// byte slice and the early walk refuses with no 48 MiB transient. The
+// payloads are built before `before` is read, so they do not count in the
+// delta — same as the other probes.
+// ---------------------------------------------------------------------------
+
+fn probe_invalid_secret_peak() -> u64 {
+    let payload = "x".repeat(30_000_000);
+    let invalid = vec![0xffu8; 16_000_000];
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(payload));
+    let secret = module.push(Inode::Secret(SecretBytes::new(invalid)));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("a".into(), text),
+            ("b".into(), text),
+            ("c".into(), text),
+            ("d".into(), secret),
+        ],
+    });
+    module.set_root(Some(root));
+    let before = peak_kib();
+    let error = to_protobuf(&module)
+        .expect_err("90 MB root + 16 MiB invalid secret exceeds the work ceiling");
+    let after = peak_kib();
+    assert_eq!(error.code(), "infinity/limit");
+    assert!(
+        error.to_string().contains("protobuf work bytes"),
+        "the refusal must come from the work ceiling, got {error}"
+    );
+    let delta = after.saturating_sub(before);
+    eprintln!(
+        "invalid-secret refused: code={} message={error} peak before={before} KiB after={after} KiB delta={delta} KiB",
+        error.code(),
+    );
+    delta
+}
+
+#[test]
+fn pb01_invalid_utf8_secret_peak_is_bounded() {
+    if std::env::var("R2_PB01_CHILD_SHAPE").as_deref() == Ok("invalid-secret") {
+        run_probe_as_child("invalid-secret", probe_invalid_secret_peak);
+        return;
+    }
+    if !PEAK_SUPPORTED {
+        eprintln!("PB01 peak measurement unsupported on this platform; skipped");
+        return;
+    }
+    let delta = run_peak_in_child("pb01_invalid_utf8_secret_peak_is_bounded", "invalid-secret");
+    assert!(
+        delta < PB01_PEAK_CEILING_KIB,
+        "refused invalid-secret projection transiently allocated {delta} KiB, over the tightened 16 MiB ceiling ({PB01_PEAK_CEILING_KIB} KiB; work ceiling is 65_536 KiB); fail-before delta was 62_612 KiB (the ~48 MiB lossy copy of the 16 MiB invalid secret plus allocator slack)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M3 (round 3): the interpolation scan fallback falsely refused legal
+// projections. Reviewer sketch: secret "a"*999 + "b"; 250 literal parts
+// of "a"*1000, then a 20 MB part beginning with "b"; the secret in a
+// sibling field. The secret spans the junction between the last "a"*1000
+// part and the 20 MB part, so the whole interpolation redacts to the
+// 12-byte marker and the projection is tiny. The round-2 estimator spent
+// 269,001,000 scan units on the quadratic boundary search (over the
+// 268,435,456 budget) and fell back to the 20.25 MB raw length, estimating
+// ~81 MB of cumulative work for one field and falsely refusing with
+// "protobuf work bytes" (fail-before, verified by probe). The round-3 fix
+// aborts the estimate on scan exhaustion instead of treating the raw
+// length as exact, and the linear streaming matcher completes the check,
+// so the legal projection encodes. The estimate-vs-`projected_size`
+// comparison for this shape is pinned by the unit test
+// `sketch_interpolation_estimate_matches_projected_size` in
+// `src/protobuf.rs`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_scan_exhausted_interpolation_encodes_as_markers() {
+    let secret_text = format!("{}b", "a".repeat(999));
+    let secret_bytes = secret_text.clone().into_bytes();
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::new(secret_text.into_bytes())));
+    let mut parts: Vec<InterpPart> = Vec::new();
+    for _ in 0..250 {
+        parts.push(InterpPart::Literal("a".repeat(1000)));
+    }
+    let mut big = String::from("b");
+    big.push_str(&"c".repeat(20_000_000 - 1));
+    parts.push(InterpPart::Literal(big));
+    let interp = module.push(Inode::Interpolate { parts });
+    let root = module.push(Inode::Table {
+        fields: vec![("i".into(), interp), ("s".into(), secret)],
+    });
+    module.set_root(Some(root));
+    let bytes =
+        to_protobuf(&module).expect("an interpolation that redacts to the marker must encode");
+    assert!(
+        bytes.len() < 10_000,
+        "a 2-marker projection must be small, got {} bytes",
+        bytes.len()
+    );
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the secret marker"
+    );
+    assert!(
+        !bytes
+            .windows(secret_bytes.len())
+            .any(|w| w == secret_bytes.as_slice()),
+        "the projection must not leak the spanning secret"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M4 (round 3): the binding pre-charge must be exact at the 64 MiB
+// boundary. Rootless module, binding "x" to a Str(n): the true binding
+// copy work is 2n + 18 — the encoded value (n + 5: 1 tag byte + 4 varint
+// bytes + n payload bytes) charged once into the binding message and once
+// as the binding message into the output, plus the 3-byte name field and
+// the 5-byte field-2 framing around the encoded value inside the binding
+// message: (n + 5) + (3 + (n + 10)) = 2n + 18. At n = 33,554,423 the work
+// is exactly 64 MiB (67,108,864) and the projection succeeds; at n + 1 it
+// is 67,108,866 and the work ceiling refuses. The round-1 allowance
+// (exact + name.len() + 16 = 2n + 27) falsely refused at n = 33,554,419
+// and above.
+//
+// BOUNDARY CORRECTION (probe evidence, scratch/pb01-r3-probe-m4.log): the
+// brief said the true work is 2n + 13 with success at n = 33,554,425.
+// The live probe shows 2n + 18: the binding message length is
+// field_len(name) + field_len(exact), not field_len(name) + exact — the
+// field-2 tag+length (5 bytes) around the encoded value was missing from
+// the 2n + 13 figure. The probe's per-n outcome (Ok at 33,554,418 on the
+// round-2 code, where the 2n + 27 allowance is the binding constraint,
+// and the exact out_len 33,554,477 there) confirms the encoding model
+// byte for byte. The boundary below is the probed one, and the fixed
+// estimate charges exactly it.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_binding_work_boundary_is_exact() {
+    // Success at the boundary: work is exactly the 64 MiB ceiling, and
+    // `message()` refuses only past it.
+    let n = 33_554_423usize;
+    let payload = "x".repeat(n);
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(payload));
+    module.bind("x", text);
+    let bytes = to_protobuf(&module)
+        .expect("a binding at exactly 64 MiB of copy work (2n + 18 = 67,108,864) must encode");
+    assert_eq!(
+        bytes.len(),
+        33_554_482,
+        "the boundary projection must have the exact expected length"
+    );
+    // Refusal one byte past it: work is 67,108,866, past the ceiling.
+    let payload = "x".repeat(n + 1);
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(payload));
+    module.bind("x", text);
+    let error =
+        to_protobuf(&module).expect_err("a binding one byte past 64 MiB of copy work must refuse");
+    assert_eq!(error.code(), "infinity/limit");
+    match error {
+        active_infinity::Error::Limit { kind, limit } => {
+            assert_eq!(
+                kind, "protobuf work bytes",
+                "refusal kind must be the work ceiling"
+            );
+            assert_eq!(limit, 64 << 20, "work ceiling limit must stay 64 MiB");
+        }
+        other => panic!("expected Error::Limit, got {other:?}"),
+    }
 }

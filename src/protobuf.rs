@@ -141,9 +141,9 @@ use crate::encode::{encode, hash_image};
 use crate::error::{Error, Result};
 use crate::interop::{
     first_entry_per_key, project_node_with, redact_within, redacted_value_within, secret_bytes,
-    secret_table, Projected,
+    secret_table, Projected, SECRET_MARKER,
 };
-use crate::ir::{AnnotationKind, InfinityModule, Inode, NodeId, ProvValue};
+use crate::ir::{AnnotationKind, InfinityModule, Inode, InterpPart, NodeId, ProvValue};
 use crate::merge::escape_field;
 use std::collections::BTreeSet;
 
@@ -224,11 +224,16 @@ fn message(out: &mut Vec<u8>, field: u32, body: &[u8], work: &mut usize) -> Resu
 /// without the allocation. It is a check only, never an advance charge:
 /// the exact per-copy charges in `message()` still enforce the ceiling, so
 /// a body that fits the remaining budget is charged exactly as before.
-/// The estimate is a safe over-estimate of the encoded size (see
-/// `projected_size` and the per-site estimates below), so the refusal can
-/// only trigger for a body within the over-estimate slack (a few bytes per
-/// tree node) of the remaining budget — the same conservatism the existing
-/// half-cap bytes pre-check already applies.
+/// The estimate passed here is the CUMULATIVE work (round 2, M1): the
+/// nested `message()` charges `encode_value` incurs while building the
+/// body, plus the outer charge of the body itself — not the final encoded
+/// size. A single-field record over a 40 MB string is ~40 MB encoded but
+/// ~160 MB of copy work, and only the cumulative figure bounds the
+/// transient. The cumulative model is exact (minimal varints, post-
+/// redaction lengths), so the refusal can only trigger for a body whose
+/// actual work is past the remaining budget; the layer-2 pre-charge on
+/// `projected_size` and the per-copy charges remain the backstop for the
+/// bounded label-replacement gap documented in `redacted_replace_len`.
 fn precharge_work(estimated: usize, work: usize) -> Result<()> {
     if estimated > MAX_PROTOBUF_WORK.saturating_sub(work) {
         return Err(Error::Limit {
@@ -532,45 +537,64 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     // The walk estimates the tree from the caller's module: the canonical
     // tree has the same reachable shape, and the layer-1 call below
     // re-checks on the canonical module while layer 2 re-checks on the
-    // built tree, so any mismatch falls back to those. Extensions are
-    // estimated alongside the tree (payload length + 24 each, accumulated):
-    // the preamble copies the whole module, extensions included, and the
-    // tree walk has nothing to bound for them. The
-    // redact-in-memory-first step itself is untouched — it still runs,
-    // unchanged, for every projection the walk passes. The work budget is
-    // whole here (no charge has happened yet), hence the explicit 0.
+    // built tree, so any mismatch falls back to those. The estimate is
+    // the CUMULATIVE copy work (round 2, M1), not the final encoded size:
+    // every nested `message()` copy `encode_value` will make, plus the
+    // outer charge — a single-field record over a 40 MB string is ~40 MB
+    // encoded and ~160 MB of work. The work budget is whole here (no
+    // charge has happened yet), hence the explicit 0.
     {
-        let caller_secrets = secret_table(module);
-        let caller_placeholder = crate::interop::hiding_placeholder(&caller_secrets);
-        if let Some(root) = module.root() {
-            if let Some(estimate) =
-                projected_tree_estimate(module, root, &caller_secrets, caller_placeholder)
-            {
-                precharge_work(estimate, 0)?;
-            }
-        }
-        for (_, id) in module.bindings() {
-            if let Some(estimate) =
-                projected_tree_estimate(module, *id, &caller_secrets, caller_placeholder)
-            {
-                precharge_work(estimate, 0)?;
-            }
-        }
-        // R2-INF-PB-01, follow-up: accumulate the extension payloads and
-        // refuse against the whole budget when the total exceeds it. The
-        // accumulation matters: no single extension need exceed the ceiling
-        // for the total to do so (two 40 MB extensions are 80 MB against
-        // a 64 MiB budget). The +24 per extension is the same tag/length
-        // overhead as the layer-2 extension pre-charge below. Per-site,
-        // like the root/binding walks above: the layer-2 pre-charge stays
-        // the backstop for cross-site totals and estimate gaps.
+        // R2-INF-PB-01 round 2, M2: the extension total is independent of
+        // every secret, so it is checked FIRST — before any secret view is
+        // built. The extension-only shape (tiny root + two 40 MB
+        // extensions + a large reachable secret) refused only after the
+        // ~80 MB secret table was built. The accumulation matters: no
+        // single extension need exceed the ceiling for the total to do so
+        // (two 40 MB extensions are 80 MB against a 64 MiB budget). The
+        // wire length is exact (the tag varint field plus the payload
+        // bytes field); the layer-2 pre-charge stays the backstop for
+        // cross-site totals and estimate gaps.
         let mut extension_estimate = 0usize;
-        for (_, payload) in module.extensions() {
-            extension_estimate = extension_estimate
-                .saturating_add(payload.len())
-                .saturating_add(24);
+        for (tag, payload) in module.extensions() {
+            extension_estimate =
+                extension_estimate.saturating_add(extension_wire_len(*tag, payload.len()));
         }
         precharge_work(extension_estimate, 0)?;
+        // R2-INF-PB-01 round 2, M2: the root/binding estimates run over a
+        // BORROWED secret view (`borrowed_secrets`), never over a
+        // materialised table — a 40 MB reachable secret cost ~80 MB of
+        // transient (raw clone + lossy strings) before the walk could
+        // refuse anything. The view keeps the exact matching semantics
+        // (lossy forms, including for non-UTF-8 literals, which get one
+        // owned lossy copy each and no raw table).
+        let caller_view = borrowed_secrets(module);
+        let caller_placeholder = caller_view.placeholder();
+        if let Some(root) = module.root() {
+            if let Some(estimate) =
+                projected_tree_estimate(module, root, &caller_view, caller_placeholder)
+            {
+                precharge_work(estimate.cumulative, 0)?;
+            }
+        }
+        for (name, id) in module.bindings() {
+            if let Some(estimate) =
+                projected_tree_estimate(module, *id, &caller_view, caller_placeholder)
+            {
+                // A binding costs its cumulative work, plus the charge of
+                // the encoded value into the binding message, plus the
+                // binding message into the output: the encoded length, the
+                // name length, and the tag/length overhead of both fields
+                // (16, the round-1 convention).
+                precharge_work(
+                    estimate
+                        .cumulative
+                        .saturating_add(estimate.exact)
+                        .saturating_add(name.len())
+                        .saturating_add(16),
+                    0,
+                )?;
+            }
+        }
     }
     // Redact in memory first (R2-INF-CANON-02, Option A): the canonical
     // encode refuses a whole secret used as a structural label, so the
@@ -607,6 +631,11 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
     let mut redaction = crate::interop::PROJECTION_REDACTION_BUDGET;
     let mut projection_bytes = 256usize << 20;
     let placeholder = crate::interop::hiding_placeholder(&secrets);
+    // A borrowed view over the canonical secret table, for the estimate
+    // walk below (M2: the caller block builds its own borrowed view; the
+    // canonical table is already materialised here, so this only borrows
+    // it).
+    let view = view_of_owned(&secrets);
     let mut binding_names: BTreeSet<String> = BTreeSet::new();
     if let Some(root) = module.root() {
         // R2-INF-PB-01, layer 1: refuse before the projected tree is built
@@ -617,8 +646,21 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         // from the tree. When the walk cannot complete within the projection
         // budgets it returns None and the pre-charge is skipped — the
         // existing machinery then refuses with its own kind.
-        if let Some(estimate) = projected_tree_estimate(module, root, &secrets, placeholder) {
-            precharge_work(estimate, work)?;
+        if let Some(estimate) = projected_tree_estimate(module, root, &view, placeholder) {
+            precharge_work(estimate.cumulative, work)?;
+            // The estimate's `enc` is the allowance size of the tree
+            // `project_node_with` is about to build (it equals
+            // `projected_size` of that tree): a tree that cannot fit half
+            // the cap is refused here, before the tree is built, with the
+            // same kind and limit the layer-2 check below applies to the
+            // built tree. When the estimate under-counts (the multi-pass
+            // label gap), the layer-2 check remains authoritative.
+            if estimate.enc > MAX_PROTOBUF_BYTES / 2 {
+                return Err(Error::Limit {
+                    kind: "protobuf projection bytes",
+                    limit: MAX_PROTOBUF_BYTES as u64,
+                });
+            }
         }
         let value = project_node_with(
             module,
@@ -654,8 +696,25 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
 
     for (name, id) in module.bindings() {
         // R2-INF-PB-01, layer 1: same pre-charge as the root, per binding.
-        if let Some(estimate) = projected_tree_estimate(module, *id, &secrets, placeholder) {
-            precharge_work(estimate, work)?;
+        if let Some(estimate) = projected_tree_estimate(module, *id, &view, placeholder) {
+            precharge_work(
+                estimate
+                    .cumulative
+                    .saturating_add(estimate.exact)
+                    .saturating_add(name.len())
+                    .saturating_add(16),
+                work,
+            )?;
+            // Early half-cap refusal, as for the root above: `enc` is the
+            // allowance size of the value `project_node_with` is about to
+            // build, and the layer-2 check below applies the same kind and
+            // limit to the built tree.
+            if estimate.enc > MAX_PROTOBUF_BYTES / 2 {
+                return Err(Error::Limit {
+                    kind: "protobuf projection bytes",
+                    limit: MAX_PROTOBUF_BYTES as u64,
+                });
+            }
         }
         let value = project_node_with(
             module,
@@ -696,7 +755,7 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
 
     if let Some(prov) = module.provenance() {
         // R2-INF-PB-01: pre-charge the provenance body before it is built.
-        precharge_work(provenance_estimate(prov), work)?;
+        precharge_work(provenance_estimate(prov, &view, placeholder), work)?;
         message(
             &mut out,
             5,
@@ -708,7 +767,10 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
 
     for annotation in module.annotations() {
         // R2-INF-PB-01: pre-charge the annotation body before it is built.
-        precharge_work(annotation_estimate(annotation, &paths), work)?;
+        precharge_work(
+            annotation_estimate(annotation, &paths, &view, placeholder),
+            work,
+        )?;
         message(
             &mut out,
             6,
@@ -729,7 +791,7 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
         // R2-INF-PB-01: pre-charge the extension body before it is built:
         // the payload is copied verbatim, so its length plus the tag/length
         // overhead of both fields is the body size.
-        precharge_work(payload.len().saturating_add(24), work)?;
+        precharge_work(extension_wire_len(*tag, payload.len()), work)?;
         let mut extension = Vec::new();
         uint(&mut extension, 1, *tag);
         bytes(&mut extension, 2, payload);
@@ -816,251 +878,958 @@ fn check_size(out: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Upper bound on the projected size of the value rooted at `id`, estimated
-/// by walking the canonical module DAG without building the projected tree
-/// (R2-INF-PB-01, layer 1).
+/// The length of `value` as a minimal protobuf varint, in bytes.
+const fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// The wire length of one length-delimited field: one tag byte (every
+/// field number here is below 16) plus the length varint plus the payload.
+const fn field_len(payload_len: usize) -> usize {
+    1usize
+        .saturating_add(varint_len(payload_len as u64))
+        .saturating_add(payload_len)
+}
+
+/// Exact wire length of one extension body: the tag varint field plus the
+/// payload bytes field. (R2-INF-PB-01 round 2, M1: the round-1 `+24`
+/// allowance is replaced by the exact length, so the early-walk
+/// accumulation and the loop pre-charge agree exactly.)
+fn extension_wire_len(tag: u64, payload_len: usize) -> usize {
+    1usize
+        .saturating_add(varint_len(tag))
+        .saturating_add(field_len(payload_len))
+}
+
+/// Budgets mirrored from `build_projected` (interop.rs). The node budget
+/// is public there; the depth and bytes caps are private, hence repeated
+/// here with their source named — if interop.rs ever changes them, update
+/// these to match.
+const ESTIMATE_DEPTH: usize = 4096; // interop::PROJECTION_DEPTH
+const ESTIMATE_BYTES: usize = 256 << 20; // interop::PROJECTION_BYTES
+/// Scan budget for the redaction refinement below, in units of
+/// (text bytes x secret count).
+const ESTIMATE_SCAN: usize = 256 << 20;
+
+/// A secret table that borrows instead of cloning (R2-INF-PB-01 round 2,
+/// M2).
+///
+/// `secret_table` materialises two owned tables at once — the raw bytes
+/// (`secret_literals`) and their lossy UTF-8 forms (`secret_texts`) — so a
+/// 40 MB reachable secret costs ~80 MB of transient before the early walk
+/// can refuse anything. This view walks the same nodes (`Secret` literals
+/// directly, `SecretRef` locator subtrees) but keeps only borrowed slices:
+/// a `Str`/`Ident`/interpolation-literal text is already valid UTF-8, so
+/// its lossy form IS the borrowed text; a `Secret` node's bytes borrow as
+/// `&str` when they are valid UTF-8 and get one owned lossy copy only when
+/// they are not. No raw table is ever built, so the peak is a few pointers
+/// plus, in the non-UTF-8 case only, one lossy copy per such secret.
+///
+/// Set semantics are what every consumer uses (containment and marker
+/// checks), so the view is sorted and deduplicated exactly like
+/// `secret_literals`. The matching semantics are unchanged: a secret that
+/// is not valid UTF-8 still matches through its lossy form (the same form
+/// `secret_texts` produces), and the byte-level `secret_bytes` surface is
+/// untouched — the canonical walk still builds its own tables for
+/// `project_node_with`.
+struct SecretView<'m> {
+    /// Lossy text of every secret literal, borrowed where possible.
+    texts: Vec<&'m str>,
+    /// Lossy forms of the non-UTF-8 secret literals only (empty in the
+    /// common case).
+    lossy_owned: Vec<String>,
+}
+
+impl<'m> SecretView<'m> {
+    /// Whether the module names any secret at all.
+    fn is_empty(&self) -> bool {
+        self.texts.is_empty() && self.lossy_owned.is_empty()
+    }
+
+    /// Number of distinct secret literals (the scan-cost unit).
+    fn len(&self) -> usize {
+        self.texts.len() + self.lossy_owned.len()
+    }
+
+    /// Every secret literal, as lossy text.
+    fn all(&self) -> impl Iterator<Item = &str> {
+        self.texts
+            .iter()
+            .copied()
+            .chain(self.lossy_owned.iter().map(String::as_str))
+    }
+
+    /// Whether any secret literal occurs in `text` (whole-text
+    /// containment, the `redacted_value` rule).
+    fn contains_in(&self, text: &str) -> bool {
+        self.all()
+            .any(|secret| !secret.is_empty() && text.contains(secret))
+    }
+
+    /// The placeholder for this secret set, mirroring
+    /// `crate::interop::hiding_placeholder`: the marker unless a secret
+    /// is itself a substring of it, in which case inserting the marker
+    /// would publish that secret and the replacement is the empty string.
+    fn placeholder(&self) -> &'static str {
+        if self
+            .all()
+            .any(|secret| !secret.is_empty() && SECRET_MARKER.contains(secret))
+        {
+            ""
+        } else {
+            SECRET_MARKER
+        }
+    }
+}
+
+/// Build a borrowed secret view over `module` (M2; see [`SecretView`]).
+fn borrowed_secrets(module: &InfinityModule) -> SecretView<'_> {
+    let count = module.node_count();
+    let mut visited = vec![false; count];
+    let mut raw: Vec<&[u8]> = Vec::new();
+    let mut texts: Vec<&str> = Vec::new();
+    let mut stack: Vec<NodeId> = Vec::new();
+    for node in module.nodes() {
+        match node {
+            Inode::Secret(secret) => raw.push(secret.expose()),
+            Inode::SecretRef { locator } => stack.push(*locator),
+            _ => {}
+        }
+    }
+    while let Some(id) = stack.pop() {
+        if id.index() >= count || visited[id.index()] {
+            continue;
+        }
+        visited[id.index()] = true;
+        let Some(node) = module.get(id) else {
+            continue;
+        };
+        match node {
+            Inode::Str(text) | Inode::Ident(text) => texts.push(text),
+            Inode::Interpolate { parts } => {
+                for part in parts {
+                    if let InterpPart::Literal(text) = part {
+                        texts.push(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend(node.children());
+    }
+    // Raw secret bytes borrow as text when they are valid UTF-8; only a
+    // non-UTF-8 literal gets one owned lossy copy (its lossy form, the
+    // same string `secret_texts` would produce for it).
+    let mut lossy_owned = Vec::new();
+    for bytes in raw {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => texts.push(text),
+            Err(_) => lossy_owned.push(String::from_utf8_lossy(bytes).into_owned()),
+        }
+    }
+    texts.sort();
+    texts.dedup();
+    lossy_owned.sort();
+    lossy_owned.dedup();
+    SecretView { texts, lossy_owned }
+}
+
+/// A borrowed view over an already-owned secret table (the canonical
+/// walk's `secret_table` result). The table itself is built by the caller;
+/// this only borrows it, so the view costs a few pointers.
+fn view_of_owned(secrets: &[String]) -> SecretView<'_> {
+    let mut texts: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    texts.sort();
+    texts.dedup();
+    SecretView {
+        texts,
+        lossy_owned: Vec::new(),
+    }
+}
+
+/// The length a value-position string projects to: the marker when it
+/// contains a secret literal, its raw length otherwise. The scan is
+/// charged against `scan`; when the scan budget is spent the raw length is
+/// used (an over-estimate — value text only shrinks under redaction).
+fn refined_value_len(
+    text: &str,
+    view: &SecretView<'_>,
+    placeholder: &'static str,
+    scan: &mut usize,
+) -> usize {
+    if view.is_empty() {
+        return text.len();
+    }
+    let cost = text.len().saturating_mul(view.len());
+    if cost > *scan {
+        return text.len();
+    }
+    *scan -= cost;
+    if view.contains_in(text) {
+        placeholder.len()
+    } else {
+        text.len()
+    }
+}
+
+/// Whether `text` contains a secret literal, charged against `scan` like
+/// `refined_value_len`. On a spent scan returns `false`, so the caller uses
+/// the raw length — an over-estimate for whole-value redaction (the text
+/// only shrinks when it contains a secret).
+fn media_contains_secret(text: &str, view: &SecretView<'_>, scan: &mut usize) -> bool {
+    if view.is_empty() {
+        return false;
+    }
+    let cost = text.len().saturating_mul(view.len());
+    if cost > *scan {
+        return false;
+    }
+    *scan -= cost;
+    view.contains_in(text)
+}
+
+/// The length of `text` after a single-pass, longest-first secret
+/// replacement (the `redact_text` rule for labels: each secret occurrence
+/// becomes the placeholder). The comparison work is charged byte by byte
+/// against `scan`; when the scan budget is spent the fallback is the
+/// maximum growth — every byte replaced — which over-estimates, so the
+/// fallback stays fail-closed. A multi-pass recreation (a replacement
+/// joining into a new secret, up to 8 passes in `redact_text`) can add a
+/// few more markers; the exact per-copy charges in `message()` remain the
+/// backstop for that bounded gap, exactly as the round-1 estimate's `+16`
+/// label slack was backstopped.
+fn redacted_replace_len(
+    text: &str,
+    view: &SecretView<'_>,
+    placeholder: &'static str,
+    scan: &mut usize,
+) -> usize {
+    if view.is_empty() {
+        return text.len();
+    }
+    // Compare `rest` against `secret` byte by byte, charging `scan` per
+    // compared byte. `None` means the scan budget ran out.
+    fn match_at(rest: &[u8], secret: &[u8], scan: &mut usize) -> Option<bool> {
+        if secret.len() > rest.len() {
+            return Some(false);
+        }
+        for (index, byte) in secret.iter().enumerate() {
+            if *scan == 0 {
+                return None;
+            }
+            *scan -= 1;
+            if rest[index] != *byte {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+    let bytes = text.as_bytes();
+    let mut len = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let mut best = 0usize;
+        for secret in view.all() {
+            if secret.is_empty() {
+                continue;
+            }
+            match match_at(&bytes[pos..], secret.as_bytes(), scan) {
+                Some(true) => best = best.max(secret.len()),
+                Some(false) => {}
+                None => {
+                    // Scan spent: maximum growth — every remaining byte
+                    // replaced by the placeholder.
+                    return text
+                        .len()
+                        .saturating_add(placeholder.len().saturating_mul(text.len()));
+                }
+            }
+        }
+        if best > 0 {
+            len = len.saturating_add(placeholder.len());
+            pos += best;
+        } else {
+            // Advance one UTF-8 character (never split one).
+            let ch_len = text[pos..].chars().next().map_or(1, |c| c.len_utf8());
+            len = len.saturating_add(ch_len);
+            pos += ch_len;
+        }
+    }
+    len
+}
+
+/// The byte at `index` of the concatenation of `segments`, located through
+/// the cumulative `starts` offsets (binary search, no allocation).
+/// `starts[i]` is the offset of segment `i`.
+fn concat_byte(segments: &[&str], starts: &[usize], index: usize) -> u8 {
+    let segment = starts.partition_point(|start| *start <= index);
+    let segment = segment.saturating_sub(1);
+    segments[segment].as_bytes()[index - starts[segment]]
+}
+
+/// Whether `secret` occurs in the concatenation of `segments` (the
+/// whole-concatenation rule `build_projected` applies to an interpolation's
+/// rendered text). `starts[i]` is the offset of segment `i` and `total` is
+/// the concatenation's length. `None` means the scan budget ran out before
+/// the check completed — the caller then uses the fail-closed length
+/// `max(concatenated, placeholder)`, which covers both outcomes.
+///
+/// The check is allocation-free: a secret inside one segment is found by
+/// `str::contains`; a secret spanning a segment boundary is found by
+/// comparing the boundary's neighbourhood byte by byte (charged against
+/// `scan`), using the segments' cumulative offsets for indexed access.
+fn concat_contains_secret(
+    segments: &[&str],
+    starts: &[usize],
+    total: usize,
+    secret: &str,
+    scan: &mut usize,
+) -> Option<bool> {
+    if secret.is_empty() || secret.len() > total {
+        return Some(false);
+    }
+    // One pass over the concatenation per secret, charged up front; the
+    // boundary comparisons below charge per compared byte.
+    if total > *scan {
+        return None;
+    }
+    *scan -= total;
+    for segment in segments {
+        if segment.contains(secret) {
+            return Some(true);
+        }
+    }
+    // A secret spanning a boundary: for some split k, the last k bytes
+    // before the boundary are `secret[..k]` and the first `m - k` bytes
+    // after it are `secret[k..]`. Compared from the boundary outward, so a
+    // mismatch surfaces at the first differing byte.
+    let secret_bytes = secret.as_bytes();
+    let m = secret_bytes.len();
+    for boundary in 1..segments.len() {
+        let at = starts[boundary];
+        for k in 1..m {
+            if k > at || m - k > total - at {
+                continue;
+            }
+            let mut matches = true;
+            for j in 0..k {
+                if *scan == 0 {
+                    return None;
+                }
+                *scan -= 1;
+                if concat_byte(segments, starts, at - 1 - j) != secret_bytes[k - 1 - j] {
+                    matches = false;
+                    break;
+                }
+            }
+            if !matches {
+                continue;
+            }
+            for j in 0..(m - k) {
+                if *scan == 0 {
+                    return None;
+                }
+                *scan -= 1;
+                if concat_byte(segments, starts, at + j) != secret_bytes[k + j] {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Mirror of `crate::interop::resolves_to_secret` for the estimate walk
+/// (M3): whether the value at `id` resolves to a secret, following the
+/// same wrapper arms in the same order. `None` means the shared node
+/// budget ran out — the real walk would refuse with `projection node
+/// budget`, so the estimate aborts and lets the real machinery refuse. A
+/// depth past the projection limit is treated as secret (fail-closed),
+/// exactly as the original. Taint short-circuits: once any part is
+/// tainted the interpolation is the marker regardless of later parts, so
+/// later parts are not resolved — the outcome is identical, and budget
+/// exhaustion in a later part surfaces in the real walk instead.
+fn estimate_resolves_to_secret(
+    module: &InfinityModule,
+    id: NodeId,
+    visits: &mut usize,
+) -> Option<bool> {
+    let mut stack = vec![(id, 0usize)];
+    while let Some((id, depth)) = stack.pop() {
+        *visits = visits.saturating_add(1);
+        if *visits > crate::interop::PROJECTION_NODE_BUDGET {
+            return None;
+        }
+        if depth > ESTIMATE_DEPTH {
+            return Some(true);
+        }
+        match module.get(id) {
+            Some(Inode::Secret(_)) | Some(Inode::SecretRef { .. }) => return Some(true),
+            Some(Inode::Ref(inner) | Inode::Semantic { inner, .. }) => {
+                stack.push((*inner, depth + 1));
+            }
+            Some(Inode::Quantity { value, .. }) => {
+                stack.push((*value, depth + 1));
+            }
+            Some(Inode::Unary { expr, .. }) => stack.push((*expr, depth + 1)),
+            Some(Inode::Binary { lhs, rhs, .. }) => {
+                stack.push((*rhs, depth + 1));
+                stack.push((*lhs, depth + 1));
+            }
+            Some(Inode::Constrained { target, .. }) => {
+                stack.push((*target, depth + 1));
+            }
+            Some(Inode::Patch(crate::ir::PatchOp::Set { value, .. })) => {
+                stack.push((*value, depth + 1));
+            }
+            Some(Inode::ContentAddressed { data, .. }) => {
+                stack.push((*data, depth + 1));
+            }
+            Some(Inode::Env {
+                default: Some(fallback),
+                ..
+            }) => stack.push((*fallback, depth + 1)),
+            Some(Inode::Interpolate { parts }) => {
+                for part in parts.iter().rev() {
+                    if let InterpPart::Expr(inner) = part {
+                        stack.push((*inner, depth + 1));
+                    }
+                }
+            }
+            Some(node) if node.is_secret() => return Some(true),
+            Some(_) | None => {}
+        }
+    }
+    Some(false)
+}
+
+/// The estimated size and work of one projected value (R2-INF-PB-01 round
+/// 2, M1).
+///
+/// * `enc` — the allowance size of the value's encoding, in the same
+///   convention as [`projected_size`] (8 bytes of tag/length allowance per
+///   node). It equals `projected_size` of the tree `build_projected`
+///   actually builds, so layer 1 and layer 2 agree on the final size. The
+///   canonical walk also uses it for the early half-cap bytes refusal
+///   (see the call sites in `to_protobuf`).
+/// * `exact` — the exact wire length of the value's encoding (minimal
+///   varints, no allowance). This is what `message()` charges when the
+///   value is copied into its parent.
+/// * `cumulative` — the exact additional copy work encoding this value as
+///   a root costs: the internal `message()` charges of `encode_value`
+///   plus the one outer charge of the encoded value itself. This is the
+///   quantity the work ceiling bounds, and the one the round-1 estimate
+///   mistook for `enc`.
+struct TreeEstimate {
+    enc: usize,
+    exact: usize,
+    cumulative: usize,
+}
+
+/// Per-node result of the estimate walk: the allowance size, the exact
+/// wire size, and the internal copy work of `encode_value` for the
+/// subtree (excluding the outer charge, which the caller adds).
+struct EstVal {
+    enc: usize,
+    exact: usize,
+    work: usize,
+}
+
+/// Estimated size and work of the value rooted at `id`, by walking the
+/// canonical module DAG without building the projected tree (R2-INF-PB-01,
+/// layer 1).
 ///
 /// Layer 2 (`precharge_work` on `projected_size`, in `to_protobuf`) bounds
 /// the body built *from* the tree, but the tree itself is the first big
 /// allocation: `project_node_with` expands the DAG into a tree with one copy
 /// per reference, so a refused projection's tree can itself be ~120 MB (one
 /// 40 MB string shared by 3 fields). This walk estimates that tree's size
-/// before it is built, so the refusal can fire before either allocation.
+/// and work before it is built, so the refusal can fire before either
+/// allocation.
 ///
 /// The walk mirrors `build_projected` (interop.rs) arm for arm — the same
-/// edges followed, the same per-arm allowances as `projected_size` — but it
-/// allocates nothing: an explicit stack of `(NodeId, depth)` and integer
+/// edges followed, the same per-arm allowances as `projected_size` for
+/// `enc` — but it allocates nothing: an explicit frame stack and integer
 /// sums. The estimate is compared against the remaining work budget by the
 /// caller; it is a check only, never an advance charge.
 ///
 /// The walk also mirrors the three budgets `build_projected` enforces, and
 /// aborts (returns `None`) when any of them trips, so the caller skips the
 /// pre-charge and the existing machinery refuses with its own kind instead
-/// of this walk pre-empting it with the work ceiling: depth past the
-/// projection depth limit (the projection refuses with `projection depth`),
-/// more node visits than the node budget (`projection node budget`), or more
-/// projected text than the bytes budget (`projection bytes`). The depth and
-/// bytes caps are private in interop.rs, so their values are repeated here
-/// with their source named — if interop.rs ever changes them, update these
-/// to match.
+/// of this walk pre-empting it with the work ceiling: depth at the
+/// projection depth limit (see below), more node visits than the node
+/// budget (`projection node budget`), or more projected text than the bytes
+/// budget (`projection bytes`).
+///
+/// The depth abort is at the limit itself, not past it: the codec counts
+/// nodes from 1 while the projection counts edges from 0, so a node at
+/// projection depth 4096 sits at codec depth 4097 and `encode` in the
+/// preamble refuses the module with `infinity/depth` before the projection
+/// ceiling is ever reached (`past_ceiling_tables_are_refused_by_the_codec_first`).
+/// A cumulative pre-charge must never pre-empt that refusal with a
+/// work-bytes refusal — a 4096-deep single-field chain has ~226 MB of
+/// cumulative work, so the early walk would refuse it with work bytes if
+/// it completed. A legal module never reaches depth 4096 (its deepest node
+/// sits at projection depth 4095, codec depth 4096), so the abort weakens
+/// nothing: it only declines to pre-charge modules the codec refuses
+/// first.
+///
+/// Cumulative work (round 2, M1): the returned `cumulative` is the exact
+/// additional copy work encoding the value as a root costs — every nested
+/// `message()` charge `encode_value` incurs while building the body, plus
+/// the one outer charge of the encoded value itself. The round-1 estimate
+/// returned the final encoded size, but the ceiling charges every nested
+/// copy, so a single-field record over a 40 MB string is ~40 MB encoded
+/// and ~160 MB of work, and only the cumulative figure bounds the
+/// transient. The model is EXACT, not allowance-based: `exact` uses
+/// minimal varints and the real field structure of `encode_value`, so a
+/// legal projection whose cumulative work is under the ceiling is never
+/// newly refused — an allowance model would falsely refuse a 1500-deep
+/// single-field chain (~27 MB of work, ~81 MB of allowances) and a
+/// 40 MB single string (~40 MB of work, ~80 MB of allowances).
 ///
 /// Redaction: the estimate counts what the tree will actually hold, so
 /// value-position text uses its redacted length (the hiding marker when it
-/// contains a secret literal, its raw length otherwise). That check scans
-/// the text against the secrets, charged against a scan budget of the same
-/// order as the redaction budget; when the scan budget is spent the raw
-/// length is used, which for value text is an over-estimate (redaction only
-/// shrinks it), so the fallback stays fail-closed. Labels (field names,
-/// binding names, unit names, keys, media types) use their raw length plus
-/// one marker of slack each — labels are short, and the slack covers the
-/// growth of one secret replacement; a label heavy with secrets can still
-/// under-count, and the layer-2 pre-charge and the per-copy charges in
-/// `message()` remain the backstop for that case. An interpolation's
-/// literals are checked one by one (a secret split across two literals is
-/// missed and falls back to the raw over-estimate); whether an interpolation
-/// is tainted through an expression part is not modelled — that also falls
-/// back to the raw over-estimate. A non-secret expression part is one more
-/// known gap: each renders as `"${}"` (3 bytes) in the projected text
-/// (`build_projected`, interop.rs), which the estimate does not count —
-/// bounded (3 bytes per part), and backstopped by the exact per-copy
-/// charges in `message()`. All arithmetic saturates, so no
-/// multiplicity can overflow the estimate.
+/// contains a secret literal, its raw length otherwise) and labels use
+/// their single-pass replacement length (`redacted_replace_len`). That
+/// check scans the text against the borrowed secret view, charged against
+/// a scan budget of the same order as the redaction budget; when the scan
+/// budget is spent the raw length is used, which for value text is an
+/// over-estimate (redaction only shrinks it), so the fallback stays
+/// fail-closed. The `text_bytes` accounting is deliberately unchanged from
+/// round 1 (labels charged raw plus 16) — the projection-byte budget's
+/// encoding slack is the filed LOW (registry row 1582), not fixed here;
+/// only the SIZE accounting uses exact post-redaction lengths.
+///
+/// Interpolations (round 2, M3): every expression part is resolved for
+/// secret taint the way `build_projected` does — a tainted interpolation
+/// projects to the placeholder alone, and the estimate counts exactly the
+/// placeholder, skipping the literal text; an untainted interpolation is
+/// matched as one concatenated value, so a secret split across adjacent
+/// literal parts still collapses the whole interpolation to the marker.
+/// A non-secret expression part renders as `"${}"` (3 bytes) and is
+/// counted exactly, closing the round-1 gap rather than documenting it.
+///
+/// Blobs (round 2, M4): a tainted blob projects the marker as its media
+/// type, and so does an untainted blob whose media type contains a secret
+/// — canonical redaction replaces the whole media type with the marker,
+/// so the estimate counts the placeholder, not the raw 30 MB.
+///
+/// All arithmetic saturates, so no multiplicity can overflow the estimate.
 fn projected_tree_estimate(
     module: &InfinityModule,
     root: NodeId,
-    secrets: &[String],
+    view: &SecretView<'_>,
     placeholder: &'static str,
-) -> Option<usize> {
-    // Budgets mirrored from `build_projected` (interop.rs). The node budget
-    // is public there; the depth and bytes caps are private, hence repeated.
-    const ESTIMATE_DEPTH: usize = 4096; // interop::PROJECTION_DEPTH
-    const ESTIMATE_BYTES: usize = 256 << 20; // interop::PROJECTION_BYTES
-                                             // Scan budget for the redaction refinement below, in units of
-                                             // (text bytes x secret count).
-    const ESTIMATE_SCAN: usize = 256 << 20;
-
-    /// The length a value-position string projects to: the marker when it
-    /// contains a secret literal, its raw length otherwise. The scan is
-    /// charged against `scan`; when the scan budget is spent the raw length
-    /// is used (an over-estimate — value text only shrinks under redaction).
-    fn refined_value_len(
-        text: &str,
-        secrets: &[String],
-        placeholder: &'static str,
-        scan: &mut usize,
-    ) -> usize {
-        if secrets.is_empty() {
-            return text.len();
-        }
-        let cost = text.len().saturating_mul(secrets.len());
-        if cost > *scan {
-            return text.len();
-        }
-        *scan -= cost;
-        if secrets
-            .iter()
-            .any(|secret| !secret.is_empty() && text.contains(secret.as_str()))
-        {
-            placeholder.len()
-        } else {
-            text.len()
-        }
+) -> Option<TreeEstimate> {
+    enum Frame {
+        Visit(NodeId, usize),
+        CombineQuantity { unit: usize },
+        CombineArray { count: usize },
+        CombineRecord { keys: Vec<usize> },
+        CombineEnv { name: usize, has_default: bool },
     }
 
-    let mut total = 0usize;
-    let mut visits = 0usize;
     let mut text_bytes = 0usize;
+    let mut visits = 0usize;
     let mut scan = ESTIMATE_SCAN;
-    let mut stack = vec![(root, 0usize)];
-    while let Some((id, depth)) = stack.pop() {
-        if depth > ESTIMATE_DEPTH {
-            return None;
-        }
-        visits += 1;
-        if visits > crate::interop::PROJECTION_NODE_BUDGET {
-            return None;
-        }
-        let Some(node) = module.get(id) else {
-            // A dangling reference projects as Null.
-            total = total.saturating_add(16);
-            continue;
-        };
-        match node {
-            Inode::Null | Inode::Bool(_) | Inode::Int(_) | Inode::Float(_) => {
-                total = total.saturating_add(16);
-            }
-            Inode::Str(text) => {
-                let len = refined_value_len(text, secrets, placeholder, &mut scan);
-                total = total.saturating_add(8).saturating_add(len);
-                text_bytes = text_bytes.saturating_add(len);
-                if text_bytes > ESTIMATE_BYTES {
+    let mut stack = vec![Frame::Visit(root, 0)];
+    let mut done: Vec<EstVal> = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Visit(id, depth) => {
+                // Abort at the depth limit itself, not past it: a node at
+                // projection depth 4096 is at codec depth 4097, and the
+                // preamble's `encode` refuses it with `infinity/depth` —
+                // the early walk must not pre-empt that with work bytes
+                // (see the fn doc).
+                if depth >= ESTIMATE_DEPTH {
                     return None;
                 }
-            }
-            Inode::Ident(text) => {
-                let len = text.len().saturating_add(16);
-                total = total.saturating_add(8).saturating_add(len);
-                text_bytes = text_bytes.saturating_add(len);
-                if text_bytes > ESTIMATE_BYTES {
+                visits += 1;
+                if visits > crate::interop::PROJECTION_NODE_BUDGET {
                     return None;
                 }
-            }
-            Inode::DurationMs(_) => {
-                total = total.saturating_add(16);
-            }
-            Inode::Quantity { value, unit } => {
-                let unit_len = if unit.is_builtin() {
-                    unit.name().len()
-                } else {
-                    unit.name().len().saturating_add(16)
+                let Some(node) = module.get(id) else {
+                    // A dangling reference projects as Null.
+                    done.push(EstVal {
+                        enc: 16,
+                        exact: field_len(0),
+                        work: 0,
+                    });
+                    continue;
                 };
-                total = total.saturating_add(16).saturating_add(unit_len);
-                text_bytes = text_bytes.saturating_add(unit_len);
-                if text_bytes > ESTIMATE_BYTES {
-                    return None;
-                }
-                stack.push((*value, depth + 1));
-            }
-            Inode::Array { elements } => {
-                total = total.saturating_add(8);
-                for element in elements {
-                    total = total.saturating_add(8);
-                    stack.push((*element, depth + 1));
-                }
-            }
-            Inode::Table { fields } => {
-                total = total.saturating_add(8);
-                for (name, child) in fields {
-                    total = total
-                        .saturating_add(8)
-                        .saturating_add(name.len())
-                        .saturating_add(16);
-                    text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
-                    if text_bytes > ESTIMATE_BYTES {
-                        return None;
+                match node {
+                    Inode::Null => done.push(EstVal {
+                        enc: 16,
+                        exact: field_len(0),
+                        work: 0,
+                    }),
+                    Inode::Bool(_) => done.push(EstVal {
+                        enc: 16,
+                        exact: 2,
+                        work: 0,
+                    }),
+                    Inode::Int(number) => {
+                        let zigzag = ((*number << 1) ^ (*number >> 63)) as u64;
+                        done.push(EstVal {
+                            enc: 16,
+                            exact: 1 + varint_len(zigzag),
+                            work: 0,
+                        });
                     }
-                    stack.push((*child, depth + 1));
-                }
-            }
-            Inode::Secret(_) | Inode::SecretRef { .. } => {
-                total = total.saturating_add(8).saturating_add(placeholder.len());
-            }
-            Inode::Ref(id) => {
-                stack.push((*id, depth + 1));
-            }
-            Inode::Env { name, default } => {
-                total = total
-                    .saturating_add(8)
-                    .saturating_add(name.len())
-                    .saturating_add(16);
-                text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
-                if text_bytes > ESTIMATE_BYTES {
-                    return None;
-                }
-                if let Some(default) = default {
-                    total = total.saturating_add(8);
-                    stack.push((*default, depth + 1));
-                }
-            }
-            Inode::Interpolate { parts } => {
-                // The parts' literals are concatenated and then redacted as
-                // one value: the projection is the marker when any literal
-                // contains a secret, else the concatenated length.
-                let mut len = 0usize;
-                let mut redacted = false;
-                for part in parts {
-                    if let crate::ir::InterpPart::Literal(literal) = part {
-                        len = len.saturating_add(literal.len());
-                        if !redacted && !secrets.is_empty() {
-                            let cost = literal.len().saturating_mul(secrets.len());
-                            if cost <= scan {
-                                scan -= cost;
-                                if secrets.iter().any(|secret| {
-                                    !secret.is_empty() && literal.contains(secret.as_str())
-                                }) {
-                                    redacted = true;
+                    Inode::Float(_) => done.push(EstVal {
+                        enc: 16,
+                        exact: 9,
+                        work: 0,
+                    }),
+                    Inode::Str(text) => {
+                        let len = refined_value_len(text, view, placeholder, &mut scan);
+                        text_bytes = text_bytes.saturating_add(len);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        done.push(EstVal {
+                            enc: 8usize.saturating_add(len),
+                            exact: field_len(len),
+                            work: 0,
+                        });
+                    }
+                    Inode::Ident(text) => {
+                        let len = redacted_replace_len(text, view, placeholder, &mut scan);
+                        // text_bytes keeps the round-1 accounting exactly
+                        // (raw plus 16); only the size uses the exact
+                        // post-redaction length (see the fn doc).
+                        text_bytes = text_bytes.saturating_add(text.len()).saturating_add(16);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        done.push(EstVal {
+                            enc: 8usize.saturating_add(len),
+                            exact: field_len(len),
+                            work: 0,
+                        });
+                    }
+                    Inode::DurationMs(ms) => {
+                        let body = 1usize.saturating_add(varint_len(*ms));
+                        done.push(EstVal {
+                            enc: 16,
+                            exact: field_len(body),
+                            work: body,
+                        });
+                    }
+                    Inode::Quantity { value, unit } => {
+                        let name = unit.name();
+                        let unit_len = if unit.is_builtin() {
+                            name.len()
+                        } else {
+                            redacted_replace_len(name, view, placeholder, &mut scan)
+                        };
+                        // text_bytes keeps the round-1 accounting exactly.
+                        let unit_text = if unit.is_builtin() {
+                            name.len()
+                        } else {
+                            name.len().saturating_add(16)
+                        };
+                        text_bytes = text_bytes.saturating_add(unit_text);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        stack.push(Frame::CombineQuantity { unit: unit_len });
+                        stack.push(Frame::Visit(*value, depth + 1));
+                    }
+                    Inode::Array { elements } => {
+                        let count = elements.len();
+                        stack.push(Frame::CombineArray { count });
+                        for element in elements.iter().rev() {
+                            stack.push(Frame::Visit(*element, depth + 1));
+                        }
+                    }
+                    Inode::Table { fields } => {
+                        let mut keys = Vec::with_capacity(fields.len());
+                        for (name, _) in fields {
+                            // text_bytes keeps the round-1 accounting
+                            // exactly (raw plus 16 per key).
+                            text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
+                            if text_bytes > ESTIMATE_BYTES {
+                                return None;
+                            }
+                            keys.push(redacted_replace_len(name, view, placeholder, &mut scan));
+                        }
+                        stack.push(Frame::CombineRecord { keys });
+                        for (_, child) in fields.iter().rev() {
+                            stack.push(Frame::Visit(*child, depth + 1));
+                        }
+                    }
+                    Inode::Secret(_) | Inode::SecretRef { .. } => done.push(EstVal {
+                        enc: 8usize.saturating_add(placeholder.len()),
+                        exact: field_len(placeholder.len()),
+                        work: 0,
+                    }),
+                    Inode::Ref(id) => {
+                        stack.push(Frame::Visit(*id, depth + 1));
+                    }
+                    Inode::Env { name, default } => {
+                        let name_len = redacted_replace_len(name, view, placeholder, &mut scan);
+                        // text_bytes keeps the round-1 accounting exactly.
+                        text_bytes = text_bytes.saturating_add(name.len()).saturating_add(16);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        stack.push(Frame::CombineEnv {
+                            name: name_len,
+                            has_default: default.is_some(),
+                        });
+                        if let Some(default) = default {
+                            stack.push(Frame::Visit(*default, depth + 1));
+                        }
+                    }
+                    Inode::Interpolate { parts } => {
+                        // Resolve every expression part for secret taint,
+                        // exactly as `build_projected` does: a tainted
+                        // interpolation projects to the placeholder alone.
+                        let mut segments: Vec<&str> = Vec::with_capacity(parts.len());
+                        let mut tainted = false;
+                        for part in parts {
+                            match part {
+                                InterpPart::Literal(literal) => segments.push(literal),
+                                InterpPart::Expr(id) => {
+                                    match estimate_resolves_to_secret(module, *id, &mut visits) {
+                                        Some(true) => {
+                                            tainted = true;
+                                            break;
+                                        }
+                                        Some(false) => segments.push("${}"),
+                                        None => return None,
+                                    }
                                 }
                             }
                         }
+                        let len = if tainted {
+                            placeholder.len()
+                        } else {
+                            // Whole-concatenation secret matching: the
+                            // rendered text is the literals plus "${}" per
+                            // non-secret expression part, redacted as one
+                            // value — a secret split across parts still
+                            // collapses the whole interpolation to the
+                            // marker.
+                            let mut starts = Vec::with_capacity(segments.len());
+                            let mut total = 0usize;
+                            for segment in &segments {
+                                starts.push(total);
+                                total = total.saturating_add(segment.len());
+                            }
+                            let mut contained = false;
+                            let mut unknown = false;
+                            for secret in view.all() {
+                                if secret.is_empty() {
+                                    continue;
+                                }
+                                match concat_contains_secret(
+                                    &segments, &starts, total, secret, &mut scan,
+                                ) {
+                                    Some(true) => {
+                                        contained = true;
+                                        break;
+                                    }
+                                    Some(false) => {}
+                                    None => {
+                                        unknown = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if contained {
+                                placeholder.len()
+                            } else if unknown {
+                                // Scan spent: the fail-closed length covers
+                                // both outcomes (contained -> marker,
+                                // uncontained -> the concatenation).
+                                total.max(placeholder.len())
+                            } else {
+                                total
+                            }
+                        };
+                        text_bytes = text_bytes.saturating_add(len);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        done.push(EstVal {
+                            enc: 8usize.saturating_add(len),
+                            exact: field_len(len),
+                            work: 0,
+                        });
+                    }
+                    Inode::Blob {
+                        size,
+                        media_type,
+                        tainted,
+                        ..
+                    } => {
+                        // A tainted blob projects the marker as its media
+                        // type; an untainted one whose media type contains
+                        // a secret does too — canonical redaction replaces
+                        // the whole media type with the marker, so the
+                        // estimate counts the placeholder, not the raw
+                        // 30 MB.
+                        let media_len =
+                            if *tainted || media_contains_secret(media_type, view, &mut scan) {
+                                placeholder.len()
+                            } else {
+                                redacted_replace_len(media_type, view, placeholder, &mut scan)
+                            };
+                        // text_bytes keeps the round-1 accounting exactly.
+                        let media_text = if *tainted {
+                            placeholder.len()
+                        } else {
+                            media_type.len().saturating_add(16)
+                        };
+                        text_bytes = text_bytes.saturating_add(media_text);
+                        if text_bytes > ESTIMATE_BYTES {
+                            return None;
+                        }
+                        let body = field_len(32)
+                            .saturating_add(1usize.saturating_add(varint_len(*size)))
+                            .saturating_add(field_len(media_len))
+                            .saturating_add(2);
+                        done.push(EstVal {
+                            enc: 80usize.saturating_add(media_len),
+                            exact: field_len(body),
+                            work: body,
+                        });
+                    }
+                    Inode::Semantic { inner, .. } => {
+                        stack.push(Frame::Visit(*inner, depth + 1));
+                    }
+                    // Everything else projects as its kind name (Expr): the
+                    // exact kind length, so `enc` matches `projected_size`
+                    // exactly (the round-1 16-byte allowance over-counted
+                    // short kind names). No children are followed, exactly
+                    // as `build_projected` renders these arms without
+                    // visiting them.
+                    _ => {
+                        let kind = crate::view::node_kind_name(node.kind_code());
+                        let body = field_len(kind.len());
+                        done.push(EstVal {
+                            enc: 8usize.saturating_add(kind.len()),
+                            exact: field_len(body),
+                            work: body,
+                        });
                     }
                 }
-                let len = if redacted { placeholder.len() } else { len };
-                total = total.saturating_add(8).saturating_add(len);
-                text_bytes = text_bytes.saturating_add(len);
-                if text_bytes > ESTIMATE_BYTES {
-                    return None;
+            }
+            Frame::CombineQuantity { unit } => {
+                let child = done
+                    .pop()
+                    .expect("a Quantity combine always has one child encoding");
+                let body = field_len(child.exact).saturating_add(field_len(unit));
+                done.push(EstVal {
+                    enc: 16usize.saturating_add(unit).saturating_add(child.enc),
+                    exact: field_len(body),
+                    work: child.work.saturating_add(child.exact).saturating_add(body),
+                });
+            }
+            Frame::CombineArray { count } => {
+                let mut children = Vec::with_capacity(count);
+                for _ in 0..count {
+                    children.push(
+                        done.pop()
+                            .expect("an Array combine always has one encoding per element"),
+                    );
                 }
-            }
-            Inode::Blob {
-                tainted,
-                media_type,
-                ..
-            } => {
-                // A tainted blob projects the marker as its media type.
-                let media_len = if *tainted {
-                    placeholder.len()
-                } else {
-                    media_type.len().saturating_add(16)
-                };
-                total = total.saturating_add(80).saturating_add(media_len);
-                text_bytes = text_bytes.saturating_add(media_len);
-                if text_bytes > ESTIMATE_BYTES {
-                    return None;
+                children.reverse();
+                let mut enc = 8usize;
+                let mut body = 0usize;
+                let mut work = 0usize;
+                for child in &children {
+                    enc = enc.saturating_add(8).saturating_add(child.enc);
+                    body = body.saturating_add(field_len(child.exact));
+                    work = work.saturating_add(child.work).saturating_add(child.exact);
                 }
+                work = work.saturating_add(body);
+                done.push(EstVal {
+                    enc,
+                    exact: field_len(body),
+                    work,
+                });
             }
-            Inode::Semantic { inner, .. } => {
-                stack.push((*inner, depth + 1));
+            Frame::CombineRecord { keys } => {
+                let count = keys.len();
+                let mut children = Vec::with_capacity(count);
+                for _ in 0..count {
+                    children.push(
+                        done.pop()
+                            .expect("a Record combine always has one encoding per field"),
+                    );
+                }
+                children.reverse();
+                let mut enc = 8usize;
+                let mut body = 0usize;
+                let mut work = 0usize;
+                for (key_len, child) in keys.into_iter().zip(children) {
+                    let field_buf = field_len(key_len).saturating_add(field_len(child.exact));
+                    enc = enc
+                        .saturating_add(8)
+                        .saturating_add(key_len)
+                        .saturating_add(child.enc);
+                    body = body.saturating_add(field_len(field_buf));
+                    work = work
+                        .saturating_add(child.work)
+                        .saturating_add(child.exact)
+                        .saturating_add(field_buf);
+                }
+                work = work.saturating_add(body);
+                done.push(EstVal {
+                    enc,
+                    exact: field_len(body),
+                    work,
+                });
             }
-            // Everything else projects as its kind name (Expr): a fixed
-            // allowance covers the longest kind name ("ContentAddressed",
-            // 16 bytes). No children are followed, exactly as
-            // `build_projected` renders these arms without visiting them.
-            _ => {
-                total = total.saturating_add(8).saturating_add(16);
+            Frame::CombineEnv { name, has_default } => {
+                let mut body = field_len(name);
+                let mut enc = 8usize.saturating_add(name);
+                let mut work = 0usize;
+                if has_default {
+                    let child = done
+                        .pop()
+                        .expect("an Env combine with a default always has one child encoding");
+                    body = body.saturating_add(field_len(child.exact));
+                    enc = enc.saturating_add(8).saturating_add(child.enc);
+                    work = work.saturating_add(child.work).saturating_add(child.exact);
+                }
+                work = work.saturating_add(body);
+                done.push(EstVal {
+                    enc,
+                    exact: field_len(body),
+                    work,
+                });
             }
         }
     }
-    Some(total)
+    let root_val = done.pop()?;
+    if !done.is_empty() {
+        // The walk is balanced by construction (one result per visited
+        // node, consumed by its combine); a leftover means a bug, not a
+        // shape to refuse silently — but there is no error channel here
+        // (the caller treats None as "skip the pre-charge"), and the
+        // layer-2 pre-charge remains the backstop.
+        return None;
+    }
+    Some(TreeEstimate {
+        enc: root_val.enc,
+        exact: root_val.exact,
+        cumulative: root_val.work.saturating_add(root_val.exact),
+    })
 }
 
 /// Whether an opaque payload contains a secret literal, comparing raw bytes.
@@ -1255,66 +2024,111 @@ pub(crate) fn node_path(paths: &NodePaths, id: NodeId) -> Option<String> {
 /// `message()` remain the backstop for that case. It iterates the same
 /// first-entry-per-key set `encode_provenance` emits, so duplicate keys
 /// are not double-counted.
-fn provenance_estimate(prov: &crate::ir::Provenance) -> usize {
-    let mut size = 16usize;
+/// Cumulative copy work of a provenance body (R2-INF-PB-01 round 2, M1):
+/// each entry is charged once by its nested `message()` inside
+/// `encode_provenance` and the whole body once more by the outer
+/// `message()` in `to_protobuf`. Lengths are post-redaction
+/// (`refined_value_len` for value text, `redacted_replace_len` for keys),
+/// so the estimate is exact up to the label-replacement gap documented in
+/// `redacted_replace_len`.
+fn provenance_estimate(
+    prov: &crate::ir::Provenance,
+    view: &SecretView<'_>,
+    placeholder: &'static str,
+) -> usize {
+    let mut scan = ESTIMATE_SCAN;
+    let mut body = 0usize;
+    let mut nested = 0usize;
     if let Some(text) = &prov.producer {
-        size = size.saturating_add(text.len()).saturating_add(8);
+        body = body.saturating_add(field_len(refined_value_len(
+            text,
+            view,
+            placeholder,
+            &mut scan,
+        )));
     }
+    body = body.saturating_add(1usize.saturating_add(varint_len(prov.timestamp_ms)));
     if let Some(text) = &prov.model {
-        size = size.saturating_add(text.len()).saturating_add(8);
+        body = body.saturating_add(field_len(refined_value_len(
+            text,
+            view,
+            placeholder,
+            &mut scan,
+        )));
     }
     if let Some(text) = &prov.tool {
-        size = size.saturating_add(text.len()).saturating_add(8);
+        body = body.saturating_add(field_len(refined_value_len(
+            text,
+            view,
+            placeholder,
+            &mut scan,
+        )));
     }
     if let Some(parent) = &prov.parent {
-        size = size.saturating_add(parent.len()).saturating_add(8);
+        body = body.saturating_add(field_len(parent.len()));
     }
     for entry in first_entry_per_key(&prov.entries) {
-        size = size.saturating_add(entry.key.len()).saturating_add(8);
-        size = size
-            .saturating_add(match &entry.value {
-                ProvValue::Text(text) => text.len().saturating_add(8),
-                ProvValue::Int(_) => 16,
-                ProvValue::Flag(_) => 8,
-                ProvValue::Hash(hash) => hash.len().saturating_add(8),
-            })
-            .saturating_add(8);
+        let key_len = redacted_replace_len(&entry.key, view, placeholder, &mut scan);
+        let value_len = match &entry.value {
+            ProvValue::Text(text) => {
+                field_len(refined_value_len(text, view, placeholder, &mut scan))
+            }
+            ProvValue::Int(number) => {
+                1usize.saturating_add(varint_len(((*number << 1) ^ (*number >> 63)) as u64))
+            }
+            ProvValue::Flag(_) => 2,
+            ProvValue::Hash(hash) => field_len(hash.len()),
+        };
+        let entry_len = field_len(key_len).saturating_add(value_len);
+        nested = nested.saturating_add(entry_len);
+        body = body.saturating_add(field_len(entry_len));
     }
-    size
+    nested.saturating_add(body)
 }
 
-/// Estimated encoded size of an annotation body, from the raw lengths
-/// (R2-INF-PB-01 pre-charge estimate for `encode_annotation`).
-///
-/// The node-id varint, the kind text (or the constraint source plus the
-/// expr id), and the dotted paths, each with tag/length overhead. The
-/// paths are the already-redacted dotted paths `encode_annotation` emits,
-/// read through `node_path` (a short transient string, not the body), so
-/// the estimate counts exactly what the body carries for them. Kind text
-/// uses its raw length: like the provenance estimate, value-position text
-/// can only shrink under redaction, and the exact per-copy charges in
-/// `message()` remain the backstop.
-fn annotation_estimate(annotation: &crate::ir::Annotation, paths: &NodePaths) -> usize {
-    let mut size = 16usize;
+/// Cumulative copy work of an annotation body (R2-INF-PB-01 round 2, M1):
+/// a constraint body is charged once by its nested `message()` inside
+/// `encode_annotation` and the whole body once more by the outer
+/// `message()` in `to_protobuf`. The dotted paths are the already-redacted
+/// paths `encode_annotation` emits, so their lengths are exact; kind text
+/// uses its redacted length (`refined_value_len`).
+fn annotation_estimate(
+    annotation: &crate::ir::Annotation,
+    paths: &NodePaths,
+    view: &SecretView<'_>,
+    placeholder: &'static str,
+) -> usize {
+    let mut scan = ESTIMATE_SCAN;
+    let mut body = 1usize.saturating_add(varint_len(annotation.node.index() as u64));
+    let mut nested = 0usize;
     match &annotation.kind {
         AnnotationKind::Intent(text) => {
-            size = size.saturating_add(text.len()).saturating_add(8);
+            body = body.saturating_add(field_len(refined_value_len(
+                text,
+                view,
+                placeholder,
+                &mut scan,
+            )));
         }
         AnnotationKind::Constraint { source, expr } => {
-            size = size.saturating_add(source.len()).saturating_add(8);
-            size = size.saturating_add(16);
+            let mut constraint = field_len(refined_value_len(source, view, placeholder, &mut scan));
+            constraint = constraint
+                .saturating_add(1)
+                .saturating_add(varint_len(expr.index() as u64));
             if let Some(path) = node_path(paths, *expr) {
-                size = size.saturating_add(path.len()).saturating_add(8);
+                constraint = constraint.saturating_add(field_len(path.len()));
             }
+            nested = nested.saturating_add(constraint);
+            body = body.saturating_add(field_len(constraint));
         }
         AnnotationKind::AiImmutable(_) => {
-            size = size.saturating_add(8);
+            body = body.saturating_add(2);
         }
     }
     if let Some(path) = node_path(paths, annotation.node) {
-        size = size.saturating_add(path.len()).saturating_add(8);
+        body = body.saturating_add(field_len(path.len()));
     }
-    size
+    nested.saturating_add(body)
 }
 
 fn encode_annotation(
@@ -1412,4 +2226,159 @@ fn encode_provenance(
         message(&mut body, 6, &encoded, work)?;
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod pb01_r2_estimate_probes {
+    // Unit probes for the R2 rework, written against the cumulative API
+    // (`projected_tree_estimate` returns `Option<TreeEstimate>`). The
+    // estimate gaps these pin are not observable behaviourally at any
+    // feasible sharing count — a 40 MB literal trips the preamble's
+    // redaction-scan budget before the estimate matters, and the 6-byte
+    // split-secret gap needs a multiplicity no budget survives — so the
+    // pins live here, next to the estimator, while the integration tests
+    // in `tests/r2_inf_pb_01_tests.rs` pin the behaviour (peaks, refusals,
+    // markers). Fail-before on the round-1 code: tainted 8 vs 20,
+    // split-secret 14 vs 20, single-field 10,000,041 vs actual 40,000,059.
+    use super::{
+        borrowed_secrets, encode_value, projected_size, projected_tree_estimate, TreeEstimate,
+    };
+    use crate::interop::{
+        hiding_placeholder, project_node_with, secret_bytes, secret_table,
+        PROJECTION_REDACTION_BUDGET,
+    };
+    use crate::ir::{InfinityModule, Inode, InterpPart, NodeId, SecretBytes};
+
+    fn estimate_of(module: &InfinityModule, root: NodeId) -> Option<TreeEstimate> {
+        let view = borrowed_secrets(module);
+        let placeholder = view.placeholder();
+        projected_tree_estimate(module, root, &view, placeholder)
+    }
+
+    fn projected_of(module: &InfinityModule, root: NodeId) -> crate::interop::Projected {
+        let secrets = secret_table(module);
+        let raw = secret_bytes(module);
+        let placeholder = hiding_placeholder(&secrets);
+        let mut budget = 0usize;
+        let mut redaction = PROJECTION_REDACTION_BUDGET;
+        let mut bytes = 256usize << 20;
+        project_node_with(
+            module,
+            root,
+            &secrets,
+            &raw,
+            placeholder,
+            &mut budget,
+            &mut redaction,
+            &mut bytes,
+        )
+        .expect("project the probe module")
+    }
+
+    #[test]
+    fn tainted_interpolation_estimate_matches_projected_size() {
+        let mut module = InfinityModule::new();
+        let secret = module.push(Inode::Secret(SecretBytes::new(b"hunter2-secret".to_vec())));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![InterpPart::Expr(secret)],
+        });
+        module.set_root(Some(interp));
+        let projected = projected_of(&module, interp);
+        let size = projected_size(&projected);
+        let estimate = estimate_of(&module, interp).expect("the estimate must complete");
+        assert_eq!(
+            estimate.enc, size,
+            "tainted interpolation: enc must equal projected size (round-1 said 8)"
+        );
+        // A leaf's cumulative work is its exact wire length: no nested
+        // `message()` charges inside it.
+        assert_eq!(
+            estimate.cumulative, estimate.exact,
+            "tainted interpolation: cumulative must equal exact for a leaf"
+        );
+    }
+
+    #[test]
+    fn split_secret_interpolation_estimate_is_marker() {
+        // The interpolation itself is the root (the secret node only needs
+        // to be in the module for the secret table): the estimate is then
+        // exactly the interpolation's, so the gap is the 6 raw bytes vs the
+        // 12-byte marker and nothing else.
+        let mut module = InfinityModule::new();
+        let _secret = module.push(Inode::Secret(SecretBytes::new(b"hunter".to_vec())));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![
+                InterpPart::Literal("hun".into()),
+                InterpPart::Literal("ter".into()),
+            ],
+        });
+        module.set_root(Some(interp));
+        let projected = projected_of(&module, interp);
+        let size = projected_size(&projected);
+        let estimate = estimate_of(&module, interp).expect("the estimate must complete");
+        assert_eq!(
+            estimate.enc, size,
+            "split-secret interpolation: enc must equal projected size (round-1 said 14: 8 + the 6 raw bytes, missing the 12-byte marker)"
+        );
+        assert_eq!(
+            estimate.cumulative, estimate.exact,
+            "split-secret interpolation: cumulative must equal exact for a leaf"
+        );
+    }
+
+    #[test]
+    fn single_field_cumulative_matches_actual_work() {
+        // 10 MB, not 40 MB: at 40 MB the actual cumulative work (~160 MB)
+        // trips `encode_value`'s own ceiling, so the work counter is only
+        // observable under the ceiling. Same shape, same 4x multiplier.
+        let payload = "x".repeat(10_000_000);
+        let mut module = InfinityModule::new();
+        let text = module.push(Inode::Str(payload));
+        let root = module.push(Inode::Table {
+            fields: vec![("k".into(), text)],
+        });
+        module.set_root(Some(root));
+        let projected = projected_of(&module, root);
+        let size = projected_size(&projected);
+        let mut body = Vec::new();
+        let mut work = 0usize;
+        encode_value(&projected, &mut body, &mut work).expect("encode the projected value");
+        let actual = work + body.len();
+        let estimate = estimate_of(&module, root).expect("the estimate must complete");
+        let cumulative = estimate.cumulative;
+        assert_eq!(
+            estimate.enc, size,
+            "single-field record: enc must equal projected size"
+        );
+        assert_eq!(
+            cumulative, actual,
+            "single-field record: cumulative {cumulative} must equal actual work {actual} (round-1 said ~10 MB)"
+        );
+    }
+
+    #[test]
+    fn borrowed_secret_view_matches_secret_table() {
+        // The borrowed view must name exactly the secrets `secret_table`
+        // names, including a non-UTF-8 literal through its lossy form.
+        let mut module = InfinityModule::new();
+        module.push(Inode::Secret(SecretBytes::new(b"abc".to_vec())));
+        let locator = module.push(Inode::Str("def".into()));
+        module.push(Inode::SecretRef { locator });
+        module.push(Inode::Secret(SecretBytes::new(vec![0xff, 0xfe])));
+        let table = secret_table(&module);
+        let view = borrowed_secrets(&module);
+        let mut viewed: Vec<&str> = view.all().collect();
+        viewed.sort();
+        let mut table_refs: Vec<&str> = table.iter().map(String::as_str).collect();
+        table_refs.sort();
+        assert_eq!(
+            viewed, table_refs,
+            "borrowed view must name exactly the secrets secret_table names"
+        );
+        // The non-UTF-8 literal matches through its lossy form only.
+        assert!(
+            view.contains_in("\u{FFFD}\u{FFFD}"),
+            "a non-UTF-8 secret must match through its lossy form"
+        );
+    }
 }

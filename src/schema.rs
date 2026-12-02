@@ -250,6 +250,18 @@ impl Schema {
         };
         let mut declared: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(schema_fields.len());
+        // R2-INF-SCH-03: one proven set per module for the whole
+        // validation. Every present-value check below addresses the
+        // instance module and every default check addresses the schema
+        // module, so the two sets never mix proofs across modules
+        // (SCH-01-F1) -- but within one module a subtree proven by an
+        // earlier field is never re-walked: N fields sharing one subtree
+        // cost one walk, not N. The per-call budget stays as the backstop
+        // for each individual walk.
+        let mut proven_instance: std::collections::HashSet<NodeId> =
+            std::collections::HashSet::new();
+        let mut proven_defaults: std::collections::HashSet<NodeId> =
+            std::collections::HashSet::new();
         for (name, node) in schema_fields {
             declared.insert(name.as_str());
             let spec = match self.module.get(*node) {
@@ -269,13 +281,14 @@ impl Schema {
                     let inode = instance
                         .get(id)
                         .ok_or(Error::Schema("instance field points outside the module"))?;
-                    // A fresh proven set per check: the instance module and the
-                    // schema module are different modules, and a NodeId is
-                    // only unique within its own module, so a proof from one
-                    // must never short-circuit a check in the other (SCH-01-F1).
-                    let mut proven: std::collections::HashSet<NodeId> =
-                        std::collections::HashSet::new();
-                    if !matches_type(&spec.typ, instance, id, inode, &mut proven) {
+                    // Shared across all present-value checks: every one of
+                    // them addresses the instance module (SCH-01-F1), so a
+                    // subtree proven by an earlier field is never re-walked
+                    // (R2-INF-SCH-03). Proofs from the schema module's
+                    // default checks live in `proven_defaults` and never
+                    // cross over: a NodeId is only unique within its own
+                    // module.
+                    if !matches_type(&spec.typ, instance, id, inode, &mut proven_instance) {
                         return Err(Error::Schema("instance field has the wrong type"));
                     }
                     self.check_constraints(spec, instance, id, inode)?;
@@ -286,12 +299,13 @@ impl Schema {
                         .module
                         .get(default)
                         .ok_or(Error::Schema("schema default points outside the module"))?;
-                    // Fresh proven set per check, as above: this default
-                    // lives in the schema module, while the present-value
-                    // checks above address the instance module (SCH-01-F1).
-                    let mut proven: std::collections::HashSet<NodeId> =
-                        std::collections::HashSet::new();
-                    if !matches_type(&spec.typ, &self.module, default, node, &mut proven) {
+                    // Shared across all default checks: every one of them
+                    // addresses the schema module (SCH-01-F1), so a default
+                    // subtree proven by an earlier field is never re-walked
+                    // (R2-INF-SCH-03). Proofs from the instance module's
+                    // present-value checks live in `proven_instance` and
+                    // never cross over.
+                    if !matches_type(&spec.typ, &self.module, default, node, &mut proven_defaults) {
                         return Err(Error::Schema("schema default has the wrong type"));
                     }
                     // A default is what a consumer reads for a missing field, so
@@ -929,9 +943,11 @@ fn matches_type(
 /// table walk it once instead of N times -- total load work is linear in the
 /// schema size. A failed walk records nothing, and the set never crosses a
 /// load/validation boundary: each `check_enforceable` call starts from its
-/// own set, and `validate_instance` starts each check from a fresh one (its
-/// two call sites address different modules, and a NodeId is only unique
-/// within its own module). The budget stays: it bounds the walk itself, and
+/// own set, and `validate_instance` keeps one set per module for the whole
+/// call (R2-INF-SCH-03) -- one for the present-value checks, which all
+/// address the instance module, and one for the default checks, which all
+/// address the schema module -- because a NodeId is only unique within its
+/// own module. The budget stays: it bounds the walk itself, and
 /// the two guards serve different purposes (the set dedupes sharing, the
 /// budget caps total work).
 fn is_value_subtree(

@@ -624,13 +624,23 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
                 // the already-redacted name), never a leak. A name with
                 // no secret redacts to itself, so the M4 boundary
                 // exactness above is unchanged.
+                // Round 5 (official R4 finding 2, Medium): the single-pass
+                // length above is still not the canonical length — see
+                // `canonical_redacted_name_len`. When canonical redaction
+                // collapses the whole label to the placeholder (redaction
+                // cost above the 64 MiB per-call ceiling) the single pass
+                // charges up to the whole name and falsely refuses a legal
+                // projection; the helper charges the collapsed length
+                // instead.
                 let mut scan = ESTIMATE_SCAN;
-                let redacted_name_len =
-                    redacted_replace_len(name, &caller_view, caller_placeholder, &mut scan);
-                let name_charge = if scan == 0 {
-                    0
-                } else {
-                    field_len(redacted_name_len)
+                let name_charge = match canonical_redacted_name_len(
+                    name,
+                    &caller_view,
+                    caller_placeholder,
+                    &mut scan,
+                ) {
+                    Some(len) => field_len(len),
+                    None => 0,
                 };
                 let binding_work = estimate
                     .cumulative
@@ -1246,6 +1256,14 @@ fn view_of_owned(secrets: &[String]) -> SecretView<'_> {
 static LOSSY_RAW_SCAN_BYTES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Test-only count of anchor searches performed by `lossy_contains`
+/// (R5 High regression, see `lossy_contains_charges_anchor_searches`):
+/// one per `slice.find` call. The test resets this before its own calls,
+/// so the count bounds the searches its own shape performs.
+#[cfg(test)]
+static LOSSY_ANCHOR_FIND_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether `text` (from its first byte) begins with the lossy form of
 /// `raw`, compared byte by byte and charged against `scan` per compared
 /// byte (`None` when the scan budget runs out mid-comparison). The lossy
@@ -1316,19 +1334,26 @@ fn fffd_run_in(text: &str, wanted: usize, scan: &mut usize) -> Option<bool> {
 
 /// Whether the lossy form of `secret` occurs in `text`, without constructing
 /// it. The longest valid run of the lossy form — precomputed once in
-/// `LossySecret` — anchors the search (`str::find`, so the scan is linear
-/// in the text); each anchor hit is verified with `lossy_match_at`, and the
-/// search advances one char boundary past each hit, so an overlapping anchor
-/// occurrence is not skipped. A pattern with no valid run at all is a run
-/// of U+FFFD: the text is scanned once for that many consecutive
-/// replacement characters (`fffd_run_in`). `None` means the scan budget ran
-/// out — the caller treats it as unknown and falls back to the raw length
+/// `LossySecret` — anchors the search; each `str::find` is charged
+/// `slice.len() + anchor.len()` against `scan` before it runs (round 5,
+/// official R4 finding 1, High — the searches are one per overlapping
+/// anchor hit, so the per-search charge is what bounds the work), each
+/// anchor hit is verified with `lossy_match_at`, and the search advances
+/// one char boundary past each hit, so an overlapping anchor occurrence
+/// is not skipped. A pattern with no valid run at all is a run of U+FFFD:
+/// the text is scanned once for that many consecutive replacement
+/// characters (`fffd_run_in`). `None` means the scan budget ran out — the
+/// caller treats it as unknown and falls back to the raw length
 /// (fail-closed).
 fn lossy_contains(text: &str, secret: LossySecret<'_>, scan: &mut usize) -> Option<bool> {
     // Round 4: the anchor and its offset are precomputed once per secret
     // (`LossySecret::new`), so this call never rescans the raw bytes —
     // its work is O(anchor hits), not O(raw secret length) (official R3
-    // finding 1, High). The lossy form itself stays unmaterialised.
+    // finding 1, High). Round 5 charges each anchor search against
+    // `scan` (official R4 finding 1, High): the hit count is unbounded
+    // in the text (one search per overlapping hit), so the per-search
+    // charge is what bounds the work, not the hit count. The lossy form
+    // itself stays unmaterialised.
     if secret.anchor.is_empty() {
         return fffd_run_in(text, secret.fffd_count, scan);
     }
@@ -1339,6 +1364,26 @@ fn lossy_contains(text: &str, secret: LossySecret<'_>, scan: &mut usize) -> Opti
         let Some(slice) = text.get(search_from..) else {
             break;
         };
+        // Round 5: charge the search itself before running it (official
+        // R4 finding 1, High). The loop used to call `slice.find` once
+        // per overlapping anchor hit with no charge at all, while each
+        // hit's verification (`lossy_match_at`) charged as little as 1
+        // byte — a long anchor over a dense text did Θ(A·(N-A))
+        // uncharged search work against O(N) charged. A std substring
+        // search is linear in the remaining text plus the pattern, so
+        // the charge is `slice.len() + anchor.len()`; when the scan
+        // cannot pay it the answer is unknown (`None`) and the caller
+        // falls back to the raw length, fail-closed.
+        let search_cost = slice.len().saturating_add(anchor_str.len());
+        if search_cost > *scan {
+            return None;
+        }
+        *scan -= search_cost;
+        // Test-only (R5 High regression): count the anchor searches, so
+        // the regression test can prove the per-search charge bounds
+        // them (see `lossy_contains_charges_anchor_searches`).
+        #[cfg(test)]
+        LOSSY_ANCHOR_FIND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(rel) = slice.find(anchor_str) else {
             break;
         };
@@ -1504,6 +1549,66 @@ fn redacted_replace_len(
         }
     }
     len
+}
+
+/// The exact length of a binding name after canonical label redaction
+/// (`redact_within` / `redact_text`), or `None` when the scan budget
+/// cannot prove it — the caller then omits the name term and the exact
+/// canonical-layer check below is the backstop (round 5, official R4
+/// finding 2, Medium).
+///
+/// The round-4 charge used the single-pass `redacted_replace_len` result
+/// as though it were the canonical length, but canonical redaction
+/// differs from the single pass in the over-charge direction in one
+/// place: when `redaction_cost` exceeds `MAX_REDACTION_SCAN_BYTES`
+/// (64 MiB) the whole label collapses to the placeholder
+/// (`canonical::redact_text`), however long the single-pass result is —
+/// e.g. a 16,000,000-byte secret-free name with one secret in the table
+/// costs 128,000,000 and collapses to the 12-byte marker, while the
+/// single pass charges 16,000,000. The collapse applies only when the
+/// placeholder is the marker: a tainted marker takes the `redact_within`
+/// deletion path (`delete_secrets`), which has no per-call collapse, so
+/// a tainted name falls through to the single pass. The cost uses the
+/// view's own secret count — the view counts the same deduplicated
+/// literals as the canonical secret table (`secret_literals`), so the
+/// threshold agrees exactly with the canonical one. The remaining gap
+/// runs the other way: a multi-pass recreation can add a few more
+/// markers, so the single-pass length can only under-charge — never a
+/// false refusal — and the exact per-copy charges in `message()` remain
+/// the backstop for that bounded gap, as the round-1 estimate's `+16`
+/// label slack was backstopped. (A disambiguation suffix, when two names
+/// collapse onto one key, is likewise uncharged here — an under-charge
+/// of a few bytes, same direction.)
+fn canonical_redacted_name_len(
+    name: &str,
+    view: &SecretView<'_>,
+    placeholder: &'static str,
+    scan: &mut usize,
+) -> Option<usize> {
+    if view.is_empty() {
+        return Some(name.len());
+    }
+    // The canonical per-call collapse (`canonical::redact_text`): the
+    // cost is `secrets x max(name, 1) x 8` (`canonical::redaction_cost`).
+    // Above 64 MiB the whole label becomes the placeholder, whatever the
+    // single pass says — and the decision needs no scanning at all, so it
+    // is exact regardless of the scan budget.
+    if placeholder == SECRET_MARKER {
+        let cost = view
+            .len()
+            .saturating_mul(name.len().max(1))
+            .saturating_mul(8);
+        if cost > crate::canonical::MAX_REDACTION_SCAN_BYTES {
+            return Some(placeholder.len());
+        }
+    }
+    let single = redacted_replace_len(name, view, placeholder, scan);
+    if *scan == 0 {
+        // Scan spent: the single-pass result is the max-growth fallback,
+        // which would over-charge again — unknown, omit the term.
+        return None;
+    }
+    Some(single)
 }
 
 /// The byte at `index` of the concatenation of `segments`, located through
@@ -3113,6 +3218,71 @@ mod pb01_r2_estimate_probes {
         assert!(
             reread <= 64,
             "repeated containment checks reread the raw secret: {reread} raw bytes streamed after the view was built (200 one-byte texts against a 1 MiB all-0xff secret); the anchor pass must run once per secret, not once per text"
+        );
+    }
+
+    #[test]
+    fn lossy_contains_charges_anchor_searches() {
+        // R5 High (official R4 finding 1): `lossy_contains` called
+        // `slice.find(anchor_str)` once per overlapping anchor hit
+        // without charging the search, while `lossy_match_at` charged
+        // only 1 byte per hit (first-byte mismatch on U+FFFD). Sketch:
+        // secret `[0xff] + "a"^A`, lossy form U+FFFD + "a"^A, anchor
+        // "a"^A, against text "a"^N, N ≈ 2A — every position is an
+        // anchor hit, each fresh find rematches the long anchor, so the
+        // uncharged work is Θ(A·(N-A)) against O(N) charged. The fix
+        // charges each search (`slice.len() + anchor.len()`, the linear
+        // bound of the std searcher) against `scan` before searching and
+        // reports unknown (`None`) on exhaustion — the caller falls back
+        // to the raw length, fail-closed. This test proves the charge
+        // with a bounded scan: fixed code returns `None` after a few
+        // searches, unfixed code returns `Some(false)` after ~8,000
+        // uncharged finds. Scale is reduced from the sketch (A = 8,000,
+        // N = 16,000) so the fail-before run finishes in seconds; the
+        // shape is the same — dense overlapping long-anchor hits.
+        // Fail-before on round-4 code: `Some(false)` with 8,002 find
+        // calls (live count recorded in the R5 handover).
+        // The find-call bound is slack for other tests in this binary
+        // constructing lossy secrets on parallel threads; the unfixed
+        // value is two orders of magnitude above it.
+        let mut raw = vec![0xffu8];
+        raw.extend(std::iter::repeat_n(b'a', 8_000));
+        let mut module = InfinityModule::new();
+        module.push(Inode::Secret(SecretBytes::new(raw)));
+        let view = borrowed_secrets(&module);
+        let text = "a".repeat(16_000);
+        // Bounded scan: the fix charges ~24,000 per search, so the scan
+        // is spent after a few hits and the answer is unknown. The call
+        // count is read before asserting, so the fail-before log shows
+        // the live unfixed count.
+        super::LOSSY_ANCHOR_FIND_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut scan = 100_000usize;
+        let result = view.contains_in(&text, &mut scan);
+        let calls = super::LOSSY_ANCHOR_FIND_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            result,
+            None,
+            "a bounded scan must report unknown once the per-search charge exhausts it; got {result:?} after {calls} anchor searches"
+        );
+        assert!(
+            calls <= 64,
+            "dense overlapping anchor hits must be bounded by the scan: {calls} anchor searches on a 100,000-unit scan (16,000-byte text, 8,000-byte anchor); the search charge must bound the work"
+        );
+        // Ample scan: the exact answer is preserved — the lossy form
+        // (U+FFFD + "a"^8,000) genuinely does not occur in "a"^16,000 —
+        // and the matcher still walks every overlapping hit (it must not
+        // skip one to save work).
+        super::LOSSY_ANCHOR_FIND_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut scan = usize::MAX;
+        assert_eq!(
+            view.contains_in(&text, &mut scan),
+            Some(false),
+            "with ample scan the dense-overlap case must answer exactly: the lossy form does not occur"
+        );
+        let calls = super::LOSSY_ANCHOR_FIND_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            calls > 1_000,
+            "with ample scan the matcher must still walk the overlapping hits, not skip them: {calls} anchor searches for 8,001 overlapping positions"
         );
     }
 }

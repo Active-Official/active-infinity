@@ -241,6 +241,10 @@ check-case.
         move "reencode did not report the required size" to ws-reason
         perform fail-now
     end-if
+    if ws-out-cap > 2097152
+        move "reencode output exceeds ws-out" to ws-reason
+        perform fail-now
+    end-if
     call static "active_infinity_reencode" using
         by reference ws-image
         by value ws-image-length
@@ -401,6 +405,10 @@ check-from-active.
         move "from_active did not report the required size" to ws-reason
         perform fail-now
     end-if
+    if ws-out-cap > 2097152
+        move "from_active output exceeds ws-out" to ws-reason
+        perform fail-now
+    end-if
     call static "active_infinity_from_active" using
         by reference ws-source
         by value ws-source-length
@@ -436,6 +444,10 @@ check-redaction.
         returning ws-status
     if ws-status not = -2
         move "redacted_json did not report the required size" to ws-reason
+        perform fail-now
+    end-if
+    if ws-out-cap > 2097152
+        move "redacted_json output exceeds ws-out" to ws-reason
         perform fail-now
     end-if
     call static "active_infinity_redacted_json" using

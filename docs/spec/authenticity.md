@@ -36,7 +36,9 @@ thing.
    unknown key, so a smuggled or future field cannot ride on a verified sidecar.
    An integer field may arrive as a decimal string: a verifier written in a
    language with f64 numbers loses precision past 2^53, and the string form
-   round-trips `dialect_hash` exactly.
+   round-trips `dialect_hash` exactly. `Proof::to_json` emits `dialect_hash`
+   as that decimal string, so no emitted sidecar carries a bare number above
+   2^53; a bare number is still accepted on parse for sidecars already issued.
 
 ## Using it
 

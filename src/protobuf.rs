@@ -608,9 +608,33 @@ pub fn to_protobuf(module: &InfinityModule) -> Result<Vec<u8>> {
                 // value field by 5 (`exact` vs `field_len(exact)`) — a net
                 // overcharge of 9, enough to falsely refuse a binding at
                 // 64 MiB − 1 of true work.
+                // Round 4 (official R3 finding 2, Medium): the name term
+                // above charges the ORIGINAL caller-side name, but
+                // canonical redaction shrinks a secret-containing name to
+                // the marker before anything is encoded — a 30 MB secret
+                // root plus a binding named by that secret plus a 40 MB
+                // extension pre-charged 70,000,032 > 64 MiB while the
+                // actual work is ~40,000,041. Charge the REDACTED name
+                // length instead (`redacted_replace_len`, the single-pass
+                // label rule the estimate already uses). When its scan
+                // budget is spent the result is the max-growth fallback,
+                // which would over-charge again, so a spent scan omits
+                // the name term instead: omitting only defers a refusal
+                // to the exact canonical-layer check below (which runs on
+                // the already-redacted name), never a leak. A name with
+                // no secret redacts to itself, so the M4 boundary
+                // exactness above is unchanged.
+                let mut scan = ESTIMATE_SCAN;
+                let redacted_name_len =
+                    redacted_replace_len(name, &caller_view, caller_placeholder, &mut scan);
+                let name_charge = if scan == 0 {
+                    0
+                } else {
+                    field_len(redacted_name_len)
+                };
                 let binding_work = estimate
                     .cumulative
-                    .saturating_add(field_len(name.len()))
+                    .saturating_add(name_charge)
                     .saturating_add(field_len(estimate.exact));
                 precharge_work(binding_work, early_work)?;
                 early_work = early_work.saturating_add(binding_work);
@@ -953,7 +977,7 @@ const ESTIMATE_SCAN: usize = 256 << 20;
 /// secret of `0xff` cost a 48 MiB owned string (every invalid byte becomes
 /// the 3-byte replacement character) before the early walk could refuse
 /// anything; round 3 matches against the lossy form incrementally instead
-/// (see `lossy_len`, `lossy_match_at`, `lossy_contains`,
+/// (see `LossySecret`, `lossy_match_at`, `lossy_contains`,
 /// `concat_contains_lossy`), so no complete lossy string is ever
 /// constructed and the peak is a few pointers. No raw table is ever built.
 ///
@@ -966,38 +990,109 @@ const ESTIMATE_SCAN: usize = 256 << 20;
 /// through its lossy form (the same form `secret_texts` produces), and the
 /// byte-level `secret_bytes` surface is untouched — the canonical walk
 /// still builds its own tables for `project_node_with`.
+/// A non-UTF-8 secret literal with its lossy form precomputed once
+/// (R4 High fix for the official R3 finding 1): the lossy length, the
+/// longest valid run (the search anchor) and that anchor's byte offset
+/// in the lossy form, and the number of U+FFFD characters in the lossy
+/// form — all from a single streaming pass over the raw bytes, at view
+/// construction. `lossy_contains` used to recompute all three on EVERY
+/// call (one raw pass to find the anchor, a second through `lossy_len`
+/// when no anchor existed), neither pass charged to `scan`: 60,000
+/// one-byte texts against one 16 MiB all-`0xff` secret cost ~1.92
+/// trillion raw-byte inspections. The per-call matcher now reads only
+/// these fields, so it is O(anchor hits), not O(raw secret length).
+/// The lossy form itself stays unmaterialised — the anchor borrows a
+/// run of the raw bytes, and the rest is streamed by `lossy_match_at`
+/// — so the R2 M2 fix (no owned lossy copy) is preserved.
+// `Ord`/`PartialEq` are for the view's sort + dedup: derived order
+// compares `raw` first, so the ordering and the duplicates removed are
+// exactly the old raw-bytes ones (two raws sharing one lossy form stay
+// two entries, as before).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LossySecret<'m> {
+    /// The raw bytes of the non-UTF-8 literal, borrowed, never copied.
+    raw: &'m [u8],
+    /// Length of the lossy UTF-8 form, without constructing it: every
+    /// valid run keeps its length, and every invalid run becomes one
+    /// U+FFFD (3 bytes) — exactly `String::from_utf8_lossy`, chunk for
+    /// chunk (`<[u8]>::utf8_chunks` yields the same valid/invalid splits).
+    lossy_len: usize,
+    /// The longest valid run of the lossy form, borrowed from `raw`.
+    anchor: &'m [u8],
+    /// Byte offset of `anchor` in the lossy form.
+    anchor_offset: usize,
+    /// Number of U+FFFD characters in the lossy form (one per invalid
+    /// run); when `anchor` is empty the whole lossy form is this many
+    /// replacement characters.
+    fffd_count: usize,
+}
+
+impl<'m> LossySecret<'m> {
+    /// Precompute the lossy metadata of `raw` in one streaming pass.
+    fn new(raw: &'m [u8]) -> Self {
+        // Test-only (R4 High regression): count the raw bytes this
+        // one-time pass streams, so the regression test can prove
+        // repeated containment checks do not reread the secret.
+        #[cfg(test)]
+        LOSSY_RAW_SCAN_BYTES.fetch_add(raw.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut anchor: &[u8] = &[];
+        let mut anchor_offset = 0usize;
+        let mut offset = 0usize;
+        let mut fffd_count = 0usize;
+        for chunk in raw.utf8_chunks() {
+            let valid = chunk.valid();
+            if valid.len() > anchor.len() {
+                anchor = valid.as_bytes();
+                anchor_offset = offset;
+            }
+            offset = offset.saturating_add(valid.len());
+            if !chunk.invalid().is_empty() {
+                offset = offset.saturating_add(3);
+                fffd_count = fffd_count.saturating_add(1);
+            }
+        }
+        Self {
+            raw,
+            lossy_len: offset,
+            anchor,
+            anchor_offset,
+            fffd_count,
+        }
+    }
+}
+
 struct SecretView<'m> {
     /// Lossy text of every secret literal, borrowed where possible.
     texts: Vec<&'m str>,
-    /// Raw bytes of the non-UTF-8 secret literals only (empty in the
-    /// common case), borrowed, never copied.
-    lossy_raw: Vec<&'m [u8]>,
+    /// Precomputed lossy metadata of the non-UTF-8 secret literals only
+    /// (empty in the common case), borrowed, never copied (round 4: one
+    /// pass per secret, at construction).
+    lossy_raw: Vec<LossySecret<'m>>,
 }
 
 /// One secret literal as the estimate walk matches it: valid UTF-8 text
-/// borrowed as-is, or the raw bytes of a non-UTF-8 literal, matched
-/// through its lossy form without ever materialising that form
-/// (round 3, M2).
+/// borrowed as-is, or a non-UTF-8 literal with its lossy metadata
+/// precomputed, matched through its lossy form without ever
+/// materialising that form (round 3, M2; round 4 precomputation).
 enum SecretPattern<'m> {
     Text(&'m str),
-    LossyRaw(&'m [u8]),
+    LossyRaw(LossySecret<'m>),
 }
 
 impl<'m> SecretPattern<'m> {
     fn is_empty(&self) -> bool {
         match self {
             SecretPattern::Text(text) => text.is_empty(),
-            SecretPattern::LossyRaw(bytes) => bytes.is_empty(),
+            SecretPattern::LossyRaw(secret) => secret.raw.is_empty(),
         }
     }
 
     /// The length of the secret as it appears in redacted text: the text
-    /// itself, or the length of its lossy form (computed incrementally by
-    /// `lossy_len`).
+    /// itself, or the precomputed length of its lossy form.
     fn redacted_len(&self) -> usize {
         match self {
             SecretPattern::Text(text) => text.len(),
-            SecretPattern::LossyRaw(bytes) => lossy_len(bytes),
+            SecretPattern::LossyRaw(secret) => secret.lossy_len,
         }
     }
 }
@@ -1032,8 +1127,8 @@ impl<'m> SecretView<'m> {
                 return Some(true);
             }
         }
-        for raw in &self.lossy_raw {
-            match lossy_contains(text, raw, scan) {
+        for secret in &self.lossy_raw {
+            match lossy_contains(text, *secret, scan) {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => return None,
@@ -1054,7 +1149,7 @@ impl<'m> SecretView<'m> {
             || self
                 .lossy_raw
                 .iter()
-                .any(|raw| lossy_occurs_in(SECRET_MARKER, raw))
+                .any(|secret| lossy_occurs_in(SECRET_MARKER, *secret))
         {
             ""
         } else {
@@ -1103,11 +1198,14 @@ fn borrowed_secrets(module: &InfinityModule) -> SecretView<'_> {
     // incremental lossy matching (round 3, M2) — its lossy form is the
     // same string `secret_texts` would produce for it, matched without
     // ever being constructed.
+    // Round 4: each non-UTF-8 literal precomputes its lossy metadata
+    // once, here (`LossySecret::new`) — the per-call matcher never
+    // rescans the raw bytes (official R3 finding 1, High).
     let mut lossy_raw = Vec::new();
     for bytes in raw {
         match std::str::from_utf8(bytes) {
             Ok(text) => texts.push(text),
-            Err(_) => lossy_raw.push(bytes),
+            Err(_) => lossy_raw.push(LossySecret::new(bytes)),
         }
     }
     texts.sort();
@@ -1133,22 +1231,20 @@ fn view_of_owned(secrets: &[String]) -> SecretView<'_> {
 // ---------------------------------------------------------------------------
 // Incremental lossy matching (round 3, M2): the lossy UTF-8 form of a
 // non-UTF-8 secret, matched without ever constructing the form itself.
+// Round 4 precomputes each secret's lossy metadata once (`LossySecret`):
+// the per-call matcher used to rescan the raw secret for its anchor on
+// every call (official R3 finding 1, High).
 // ---------------------------------------------------------------------------
 
-/// The length of the lossy UTF-8 form of `bytes`, without constructing it:
-/// every valid run keeps its length, and every invalid run becomes one
-/// U+FFFD (3 bytes) — exactly `String::from_utf8_lossy`, chunk for chunk
-/// (`<[u8]>::utf8_chunks` yields the same valid/invalid splits).
-fn lossy_len(bytes: &[u8]) -> usize {
-    let mut len = 0usize;
-    for chunk in bytes.utf8_chunks() {
-        len = len.saturating_add(chunk.valid().len());
-        if !chunk.invalid().is_empty() {
-            len = len.saturating_add(3);
-        }
-    }
-    len
-}
+/// Test-only count of raw secret bytes streamed by the one-time lossy
+/// precomputation (R4 High regression, see
+/// `lossy_contains_does_not_rescan_raw_secret`): `LossySecret::new` adds
+/// `raw.len()` here once per secret. The test resets this after the view
+/// is built, so any increment afterwards is a reread by a repeated
+/// containment check.
+#[cfg(test)]
+static LOSSY_RAW_SCAN_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether `text` (from its first byte) begins with the lossy form of
 /// `raw`, compared byte by byte and charged against `scan` per compared
@@ -1218,36 +1314,25 @@ fn fffd_run_in(text: &str, wanted: usize, scan: &mut usize) -> Option<bool> {
     Some(false)
 }
 
-/// Whether the lossy form of `raw` occurs in `text`, without constructing
-/// it. The longest valid run of the lossy form anchors the search
-/// (`str::find`, so the scan is linear in the text); each anchor hit is
-/// verified with `lossy_match_at`, and the search advances one char
-/// boundary past each hit, so an overlapping anchor occurrence is not
-/// skipped. A pattern with no valid run at all is a run of U+FFFD: the
-/// text is scanned once for that many consecutive replacement characters
-/// (`fffd_run_in`). `None` means the scan budget ran out — the caller
-/// treats it as unknown and falls back to the raw length (fail-closed).
-fn lossy_contains(text: &str, raw: &[u8], scan: &mut usize) -> Option<bool> {
-    // Longest valid run + its byte offset in the lossy form, in one
-    // streaming pass over the raw bytes.
-    let mut anchor: &[u8] = &[];
-    let mut anchor_offset = 0usize;
-    let mut offset = 0usize;
-    for chunk in raw.utf8_chunks() {
-        let valid = chunk.valid();
-        if valid.len() > anchor.len() {
-            anchor = valid.as_bytes();
-            anchor_offset = offset;
-        }
-        offset = offset.saturating_add(valid.len());
-        if !chunk.invalid().is_empty() {
-            offset = offset.saturating_add(3);
-        }
+/// Whether the lossy form of `secret` occurs in `text`, without constructing
+/// it. The longest valid run of the lossy form — precomputed once in
+/// `LossySecret` — anchors the search (`str::find`, so the scan is linear
+/// in the text); each anchor hit is verified with `lossy_match_at`, and the
+/// search advances one char boundary past each hit, so an overlapping anchor
+/// occurrence is not skipped. A pattern with no valid run at all is a run
+/// of U+FFFD: the text is scanned once for that many consecutive
+/// replacement characters (`fffd_run_in`). `None` means the scan budget ran
+/// out — the caller treats it as unknown and falls back to the raw length
+/// (fail-closed).
+fn lossy_contains(text: &str, secret: LossySecret<'_>, scan: &mut usize) -> Option<bool> {
+    // Round 4: the anchor and its offset are precomputed once per secret
+    // (`LossySecret::new`), so this call never rescans the raw bytes —
+    // its work is O(anchor hits), not O(raw secret length) (official R3
+    // finding 1, High). The lossy form itself stays unmaterialised.
+    if secret.anchor.is_empty() {
+        return fffd_run_in(text, secret.fffd_count, scan);
     }
-    if anchor.is_empty() {
-        return fffd_run_in(text, lossy_len(raw) / 3, scan);
-    }
-    let anchor_str = std::str::from_utf8(anchor).expect("a valid run is valid UTF-8");
+    let anchor_str = std::str::from_utf8(secret.anchor).expect("a valid run is valid UTF-8");
     let text_bytes = text.as_bytes();
     let mut search_from = 0usize;
     while search_from <= text.len() {
@@ -1258,9 +1343,9 @@ fn lossy_contains(text: &str, raw: &[u8], scan: &mut usize) -> Option<bool> {
             break;
         };
         let anchor_pos = search_from + rel;
-        if anchor_pos >= anchor_offset {
-            let pattern_start = anchor_pos - anchor_offset;
-            match lossy_match_at(&text_bytes[pattern_start..], raw, scan) {
+        if anchor_pos >= secret.anchor_offset {
+            let pattern_start = anchor_pos - secret.anchor_offset;
+            match lossy_match_at(&text_bytes[pattern_start..], secret.raw, scan) {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => return None,
@@ -1277,20 +1362,20 @@ fn lossy_contains(text: &str, raw: &[u8], scan: &mut usize) -> Option<bool> {
     Some(false)
 }
 
-/// Whether the lossy form of `raw` occurs in the short fixed `text` (the
+/// Whether the lossy form of `secret` occurs in the short fixed `text` (the
 /// secret marker): every start position is tried with `lossy_match_at`,
 /// so there is no anchor shortcut to miss an overlapping occurrence. The
 /// scan here is unbounded — the text is the 12-byte marker, so the
 /// comparison is at most a few hundred bytes.
-fn lossy_occurs_in(text: &str, raw: &[u8]) -> bool {
+fn lossy_occurs_in(text: &str, secret: LossySecret<'_>) -> bool {
     let mut scan = usize::MAX;
     let text_bytes = text.as_bytes();
-    let len = lossy_len(raw);
+    let len = secret.lossy_len;
     if len == 0 || len > text_bytes.len() {
         return false;
     }
     for start in 0..=(text_bytes.len() - len) {
-        if lossy_match_at(&text_bytes[start..], raw, &mut scan) == Some(true) {
+        if lossy_match_at(&text_bytes[start..], secret.raw, &mut scan) == Some(true) {
             return true;
         }
     }
@@ -1382,7 +1467,7 @@ fn redacted_replace_len(
     fn match_pattern_at(rest: &[u8], secret: &SecretPattern<'_>, scan: &mut usize) -> Option<bool> {
         match secret {
             SecretPattern::Text(text) => match_at(rest, text.as_bytes(), scan),
-            SecretPattern::LossyRaw(raw) => lossy_match_at(rest, raw, scan),
+            SecretPattern::LossyRaw(secret) => lossy_match_at(rest, secret.raw, scan),
         }
     }
     let bytes = text.as_bytes();
@@ -1574,7 +1659,7 @@ fn concat_spanning_contains(
     Some(false)
 }
 
-/// Whether the lossy form of `raw` occurs in the concatenation of
+/// Whether the lossy form of `secret` occurs in the concatenation of
 /// `segments` (the whole-concatenation rule, round 3 M2). `None` means the
 /// scan budget ran out — the caller aborts the estimate (round 3, M3).
 /// Within one segment the check is `lossy_contains`; a secret spanning a
@@ -1584,15 +1669,15 @@ fn concat_contains_lossy(
     segments: &[&str],
     starts: &[usize],
     total: usize,
-    raw: &[u8],
+    secret: LossySecret<'_>,
     scan: &mut usize,
 ) -> Option<bool> {
-    let len = lossy_len(raw);
+    let len = secret.lossy_len;
     if len == 0 || len > total {
         return Some(false);
     }
     for segment in segments {
-        match lossy_contains(segment, raw, scan) {
+        match lossy_contains(segment, secret, scan) {
             Some(true) => return Some(true),
             Some(false) => {}
             None => return None,
@@ -1605,7 +1690,7 @@ fn concat_contains_lossy(
         let first = at.saturating_sub(len - 1);
         let last = at.saturating_sub(1).min(total.saturating_sub(len));
         for start in first..=last {
-            match lossy_match_at_concat(segments, starts, start, raw, scan) {
+            match lossy_match_at_concat(segments, starts, start, secret.raw, scan) {
                 Some(true) => return Some(true),
                 Some(false) => {}
                 None => return None,
@@ -1620,7 +1705,7 @@ fn concat_contains_lossy(
 /// `concat_byte` (charged against `scan` per compared byte; `None` when
 /// the scan budget runs out). The lossy form is streamed chunk by chunk,
 /// never built. The caller guarantees the lossy form fits
-/// (`start + lossy_len(raw) <= total`).
+/// (`start + secret.lossy_len <= total`).
 fn lossy_match_at_concat(
     segments: &[&str],
     starts: &[usize],
@@ -2053,8 +2138,8 @@ fn projected_tree_estimate(
                                     SecretPattern::Text(text) => concat_contains_secret(
                                         &segments, &starts, total, text, &mut scan,
                                     ),
-                                    SecretPattern::LossyRaw(raw) => concat_contains_lossy(
-                                        &segments, &starts, total, raw, &mut scan,
+                                    SecretPattern::LossyRaw(secret) => concat_contains_lossy(
+                                        &segments, &starts, total, secret, &mut scan,
                                     ),
                                 };
                                 match found {
@@ -2800,7 +2885,7 @@ mod pb01_r2_estimate_probes {
             .patterns()
             .map(|pattern| match pattern {
                 SecretPattern::Text(text) => text.to_string(),
-                SecretPattern::LossyRaw(raw) => String::from_utf8_lossy(raw).into_owned(),
+                SecretPattern::LossyRaw(secret) => String::from_utf8_lossy(secret.raw).into_owned(),
             })
             .collect();
         viewed.sort();
@@ -2987,6 +3072,47 @@ mod pb01_r2_estimate_probes {
             concat_contains_secret(&segments, &starts, 6, "xyz", &mut scan),
             Some(false),
             "an absent secret must be reported absent with budget"
+        );
+    }
+
+    #[test]
+    fn lossy_contains_does_not_rescan_raw_secret() {
+        // R4 High (official R3 finding 1): `lossy_contains` rescanned the
+        // entire non-UTF-8 secret to find an anchor for EVERY candidate
+        // text, and scanned it again through `lossy_len` when no anchor
+        // existed — neither traversal charged to `scan`. Sketch: 60,000
+        // one-byte strings + one 16 MiB all-`0xff` secret ~= 1.92 trillion
+        // raw-byte inspections. The fix precomputes the lossy length,
+        // longest anchor and anchor offset once per secret (see
+        // `LossySecret`), so repeated containment checks never reread the
+        // raw secret. This test counts the raw bytes the anchor pass
+        // streams (test-only counter, `LOSSY_RAW_SCAN_BYTES`): the count
+        // is reset after the view is built, so any increment afterwards
+        // is a reread. Scale is reduced from the sketch (1 MiB, 200
+        // texts) so the fail-before run finishes in seconds; the shape
+        // is the same — per-call rereads, not one precompute pass.
+        // Fail-before on round-3 code: 209,715,200 reread bytes
+        // (200 calls x 1 MiB; the second `lossy_len` rescan is uncounted).
+        // The 64-byte bound is slack for other tests in this binary
+        // constructing tiny lossy secrets on parallel threads (a few bytes
+        // each); the unfixed value is eight orders of magnitude above it.
+        let raw = vec![0xffu8; 1 << 20];
+        let mut module = InfinityModule::new();
+        module.push(Inode::Secret(SecretBytes::new(raw)));
+        let view = borrowed_secrets(&module);
+        super::LOSSY_RAW_SCAN_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut scan = usize::MAX;
+        for _ in 0..200 {
+            assert_eq!(
+                view.contains_in("a", &mut scan),
+                Some(false),
+                "a one-byte text cannot contain the 1 MiB lossy form"
+            );
+        }
+        let reread = super::LOSSY_RAW_SCAN_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            reread <= 64,
+            "repeated containment checks reread the raw secret: {reread} raw bytes streamed after the view was built (200 one-byte texts against a 1 MiB all-0xff secret); the anchor pass must run once per secret, not once per text"
         );
     }
 }

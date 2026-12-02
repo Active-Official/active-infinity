@@ -33,6 +33,7 @@ dependencies = [
  "proptest",
  "prost",
  "rkyv",
+ "rustix",
  "serde_json",
  "sha2",
  "tempfile",

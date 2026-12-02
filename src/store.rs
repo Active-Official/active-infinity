@@ -49,6 +49,13 @@ pub struct Store {
     /// objects another handle stored under looser limits — it simply refuses
     /// to read or write above its own ceiling.
     limits: Limits,
+    /// True when this handle was opened with [`Store::open_read_only`]:
+    /// the root may be owned by another user (a deliberate shared read),
+    /// and every write method fails closed with `infinity/store`
+    /// ("store is read-only") before touching the filesystem. Reads are
+    /// unaffected. The flag is a property of the handle, like `limits`:
+    /// [`Store::with_limits`] preserves it.
+    read_only: bool,
     /// Device/inode captured when the store was opened (Unix only; see
     /// [`root_identity`]). Every write re-checks it: once before the scratch
     /// file is created, once after it is created and before any byte is
@@ -89,6 +96,15 @@ impl Store {
     /// identity — a whole-directory copy carries it along, so a copied root
     /// is not detected; see `read_pin` below.
     ///
+    /// On Unix a writable store's root must be owned by the process's
+    /// effective uid (R2-INF-STORE-02): a foreign-owned root is refused
+    /// even when its mode is `0755`, because the owner is the one with
+    /// write permission there. A deployment that deliberately shares a
+    /// root for reads uses [`Store::open_read_only`] instead. On Windows
+    /// (and other non-Unix platforms) there is no uid to compare, so no
+    /// ownership check runs: a foreign-owned root is accepted exactly as
+    /// before, a documented limitation, not a guarantee.
+    ///
     /// The store enforces [`Limits::default`] (1 GiB objects). A deployment
     /// that needs a stricter ceiling uses [`Store::open_with_limits`]
     /// instead; `open` is exactly `open_with_limits(root,
@@ -96,6 +112,37 @@ impl Store {
     /// they had (INF-16).
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with_limits(root, Limits::default())
+    }
+
+    /// Open an existing store directory for reads only (R2-INF-STORE-02).
+    ///
+    /// This is the constructor for a deliberate shared read: a root owned
+    /// by another user is accepted, and every write method on the handle
+    /// ([`Store::put`], [`Store::put_module`], `Store::put_signed`)
+    /// fails closed with `infinity/store` ("store is read-only") before
+    /// touching the filesystem. Reads ([`Store::get`],
+    /// `Store::get_signature`, [`Store::contains`], [`Store::len`])
+    /// behave exactly as on a writable handle. A read-only handle never
+    /// creates a missing root, never sweeps stale scratch files, and (on
+    /// non-Unix) never writes a root pin file: opening it has no write
+    /// side effect on the directory. The root still has to pass every
+    /// other check — not a symbolic link, a directory, and not group- or
+    /// world-writable — only the ownership check is skipped, because a
+    /// foreign owner is the intended deployment here.
+    ///
+    /// The store enforces [`Limits::default`] (1 GiB objects); a
+    /// deployment that needs a stricter ceiling uses
+    /// [`Store::open_read_only_with_limits`] instead.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_read_only_with_limits(root, Limits::default())
+    }
+
+    /// Open an existing store directory for reads only, enforcing
+    /// `limits` (R2-INF-STORE-02). Same contract as
+    /// [`Store::open_read_only`]: a foreign-owned root is accepted for
+    /// reads and every write method fails closed.
+    pub fn open_read_only_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+        Self::open_with_limits_inner(root, limits, true)
     }
 
     /// Open or create a store directory enforcing `limits` (INF-16).
@@ -109,11 +156,29 @@ impl Store {
     /// a second handle over the same root — opened with `open`, with
     /// different limits, or with [`Store::with_limits`] — is unaffected.
     pub fn open_with_limits(root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+        Self::open_with_limits_inner(root, limits, false)
+    }
+
+    /// Shared open path: `read_only` selects the read-only contract
+    /// (see [`Store::open_read_only`]). A read-only open never creates
+    /// a missing root and never sweeps stale scratch files, so opening
+    /// it has no write side effect on the directory.
+    fn open_with_limits_inner(
+        root: impl Into<PathBuf>,
+        limits: Limits,
+        read_only: bool,
+    ) -> Result<Self> {
         limits.check()?;
         let root = root.into();
         let identity = match fs::symlink_metadata(&root) {
-            Ok(meta) => validate_root_metadata(&meta)?,
+            Ok(meta) => validate_root_metadata(&meta, read_only)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
+                if read_only {
+                    // A read-only open must not create the directory it
+                    // was asked to read: creating it would be a write
+                    // to a path the caller may not own.
+                    return Err(Error::Store("cannot inspect store directory"));
+                }
                 create_store_dir(&root)?;
                 // The root was just created: re-run the same validation on
                 // what is actually there now. A link, a non-directory, or
@@ -131,24 +196,29 @@ impl Store {
                 // states the residual (docs/spec/store.md).
                 let meta = fs::symlink_metadata(&root)
                     .map_err(|_| Error::Store("cannot inspect store directory"))?;
-                validate_root_metadata(&meta)?
+                validate_root_metadata(&meta, read_only)?
             }
             Err(_) => return Err(Error::Store("cannot inspect store directory")),
         };
         #[cfg(not(unix))]
         let pin = {
-            ensure_pin_file(&root);
+            if !read_only {
+                ensure_pin_file(&root);
+            }
             read_pin(&root)
         };
         let store = Self {
             root,
             limits,
+            read_only,
             root_id: identity,
             #[cfg(not(unix))]
             pin,
             scratch: Arc::new(AtomicU64::new(scratch_seed())),
         };
-        store.sweep_stale_scratch();
+        if !read_only {
+            store.sweep_stale_scratch();
+        }
         Ok(store)
     }
 
@@ -159,9 +229,16 @@ impl Store {
     /// [`Store::open_with_limits`] would refuse it. No object is copied or
     /// rewritten; only the ceiling changes. The limits are checked before
     /// the root is touched, so an invalid configuration fails without
-    /// side effects. The original handle is unaffected.
+    /// side effects. The original handle is unaffected. A read-only
+    /// handle stays read-only: the new handle is opened with
+    /// [`Store::open_read_only_with_limits`], so it still accepts a
+    /// foreign-owned root and still fails every write closed.
     pub fn with_limits(&self, limits: Limits) -> Result<Self> {
-        Self::open_with_limits(self.root.clone(), limits)
+        if self.read_only {
+            Self::open_read_only_with_limits(self.root.clone(), limits)
+        } else {
+            Self::open_with_limits(self.root.clone(), limits)
+        }
     }
 
     /// The limits this handle enforces.
@@ -187,6 +264,7 @@ impl Store {
     /// re-encodes differently would otherwise get a second key for one logical
     /// module, and a signature over it would bind bytes nobody can reproduce.
     pub fn put(&self, image: &[u8]) -> Result<[u8; 32]> {
+        self.require_writable()?;
         let meta = validate_canonical(image, self.limits)?;
         let hash = meta.content_hash;
         let path = self.path_for(&hash);
@@ -290,6 +368,7 @@ impl Store {
     /// The envelope is verified under this handle's limits, so a strict store
     /// refuses an envelope a default store accepts (R2-INF-SIG-02).
     pub fn put_signed(&self, signed: &SignedImage) -> Result<[u8; 32]> {
+        self.require_writable()?;
         signed.verify_with_limits(self.limits)?;
         let hash = self.put(&signed.image)?;
         let path = self.path_for_signature(&hash);
@@ -372,8 +451,31 @@ impl Store {
         self.get_verified(hash, Some(&key))
     }
 
+    /// Fail closed on a read-only handle, before any validation or
+    /// filesystem access: a read-only store never writes, not even the
+    /// deduplicated no-op path of [`Store::put`]. Called at the top of
+    /// every public write method; [`Store::ensure_root`] repeats the
+    /// refusal for the private write path, so a future internal caller
+    /// that forgot its gate still fails closed.
+    fn require_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Store("store is read-only"));
+        }
+        Ok(())
+    }
+
     /// Refuse to use a root that changed since it was opened.
     fn ensure_root(&self) -> Result<()> {
+        if self.read_only {
+            // A read-only handle never writes: `store_bytes` and `commit`
+            // are unreachable through a public write method (gated at
+            // `put`/`put_signed`), and the open-path sweep is skipped
+            // for read-only handles, so this arm is defense-in-depth
+            // only -- a future write path that forgot its gate still
+            // fails closed here, with the read-only message rather than
+            // a root message.
+            return Err(Error::Store("store is read-only"));
+        }
         let meta = fs::symlink_metadata(&self.root)
             .map_err(|_| Error::Store("store root is unavailable"))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -392,6 +494,12 @@ impl Store {
             // (R2-INF-STORE-01 part (b)).
             return Err(Error::Store("store root is group- or world-writable"));
         }
+        // R2-INF-STORE-02: the owner can write the directory too, so a
+        // root re-owned by another user after open is refused on the
+        // next write exactly like a root that became writable. The
+        // same check runs at open (`validate_root_metadata`); this is
+        // its write-path re-check.
+        check_root_ownership(&meta)?;
         #[cfg(not(unix))]
         if let Some(expected) = self.pin {
             // The pin file is gone, torn or different: the directory at the
@@ -684,7 +792,11 @@ impl Store {
 /// cannot be established is refused rather than opened with an empty
 /// `root_id`, which would leave `ensure_root` unable to detect a later
 /// directory swap at the same path (CAND-R2-INF-CLI03-R3-F3-R1-A1).
-fn validate_root_metadata(meta: &fs::Metadata) -> Result<Option<(u64, u64)>> {
+/// On Unix a writable root must also be owned by the process's effective
+/// uid (R2-INF-STORE-02); a read-only root skips that check -- a
+/// foreign-owned root is the deliberate shared-read deployment, and
+/// `open_read_only` is the constructor that allows it.
+fn validate_root_metadata(meta: &fs::Metadata, read_only: bool) -> Result<Option<(u64, u64)>> {
     if meta.file_type().is_symlink() {
         return Err(Error::Store("store root is a symbolic link"));
     }
@@ -695,6 +807,9 @@ fn validate_root_metadata(meta: &fs::Metadata) -> Result<Option<(u64, u64)>> {
         // Anyone who can write the directory can plant or replace
         // objects; a shared store is not a store.
         return Err(Error::Store("store root is group- or world-writable"));
+    }
+    if !read_only {
+        check_root_ownership(meta)?;
     }
     let identity = root_identity(meta);
     #[cfg(unix)]
@@ -846,6 +961,50 @@ fn ensure_pin_file(root: &Path) {
 fn is_group_or_world_writable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     meta.permissions().mode() & 0o022 != 0
+}
+
+/// Refuse a store root owned by another user (R2-INF-STORE-02).
+///
+/// The writability check assumes the directory's owner is the caller:
+/// mode `0755` is accepted as safe. But if the directory is owned by
+/// another uid, that other uid is the one with write permission, so the
+/// owner can plant, replace, or delete objects at will. Permission bits
+/// alone cannot establish "nobody but me can write here" -- they say who
+/// *may* write only relative to an owner the code never identified. The
+/// comparison is against the process *effective* uid: the identity the
+/// kernel uses for permission checks, so a setuid/seteuid process is
+/// judged by what it can actually write. No special case for euid 0 is
+/// needed: a root-owned root is accepted (0 == 0), and a process running
+/// as root against a root owned by someone else is still refused -- root
+/// can write there too, but so can the other owner, so the store's
+/// integrity would still depend on a stranger. Off Unix there is no uid
+/// to compare: the check is a no-op and a foreign-owned root is
+/// accepted, the same documented limitation as the writability check
+/// (`is_group_or_world_writable` is a stub off Unix).
+#[cfg(unix)]
+fn check_root_ownership(meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if is_foreign_owner(meta.uid()) {
+        return Err(Error::Store("store root is owned by another user"));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_root_ownership(_meta: &fs::Metadata) -> Result<()> {
+    Ok(())
+}
+
+/// Pure predicate behind [`check_root_ownership`], unit-tested with
+/// synthetic uids: `true` when `owner` is not the process's effective
+/// uid. The euid comes from `rustix::process::geteuid`, a safe wrapper:
+/// `libc::geteuid` is `unsafe` in libc 0.2.191 and this crate forbids
+/// `unsafe` code (`#![forbid(unsafe_code)]`), so `rustix` is the route.
+/// `rustix` is already in the lock as a transitive dependency, so this
+/// adds only the direct edge for Unix targets (see Cargo.toml).
+#[cfg(unix)]
+fn is_foreign_owner(owner: u32) -> bool {
+    owner != rustix::process::geteuid().as_raw()
 }
 
 #[cfg(not(unix))]
@@ -1356,7 +1515,7 @@ mod validate_root_metadata_tests {
         let root = directory.path().join("store");
         fs::create_dir(&root).expect("create");
         let identity =
-            validate_root_metadata(&metadata(&root)).expect("a plain directory is accepted");
+            validate_root_metadata(&metadata(&root), false).expect("a plain directory is accepted");
         // On Unix the identity must always be present: a root opened
         // without one would leave `ensure_root` blind to a later swap.
         #[cfg(unix)]
@@ -1370,8 +1529,8 @@ mod validate_root_metadata_tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let root = directory.path().join("store");
         fs::write(&root, b"not a directory").expect("file fixture");
-        let error =
-            validate_root_metadata(&metadata(&root)).expect_err("a non-directory is refused");
+        let error = validate_root_metadata(&metadata(&root), false)
+            .expect_err("a non-directory is refused");
         assert_eq!(error.code(), "infinity/store");
         assert!(
             format!("{error}").contains("store root is not a directory"),
@@ -1387,7 +1546,8 @@ mod validate_root_metadata_tests {
         fs::create_dir(&target).expect("target");
         let link = directory.path().join("link");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        let error = validate_root_metadata(&metadata(&link)).expect_err("a symlink is refused");
+        let error =
+            validate_root_metadata(&metadata(&link), false).expect_err("a symlink is refused");
         assert_eq!(error.code(), "infinity/store");
         assert!(
             format!("{error}").contains("store root is a symbolic link"),
@@ -1403,7 +1563,7 @@ mod validate_root_metadata_tests {
         let root = directory.path().join("store");
         fs::create_dir(&root).expect("create");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).expect("chmod");
-        let error = validate_root_metadata(&metadata(&root))
+        let error = validate_root_metadata(&metadata(&root), false)
             .expect_err("a group- or world-writable directory is refused");
         assert_eq!(error.code(), "infinity/store");
         assert!(
@@ -1412,7 +1572,32 @@ mod validate_root_metadata_tests {
         );
 
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
-        validate_root_metadata(&metadata(&root)).expect("a 0755 directory is accepted");
+        validate_root_metadata(&metadata(&root), false).expect("a 0755 directory is accepted");
+    }
+
+    /// R2-INF-STORE-02: the ownership predicate distinguishes the
+    /// process euid from any other uid, with synthetic uids -- no
+    /// foreign-owned directory is needed to prove the comparison.
+    #[cfg(unix)]
+    #[test]
+    fn ownership_predicate_distinguishes_own_and_foreign_uids() {
+        let own = rustix::process::geteuid().as_raw();
+        assert!(!is_foreign_owner(own), "the euid itself is never foreign");
+        let foreign = if own == 0 { 1 } else { 0 };
+        assert!(is_foreign_owner(foreign), "any other uid is foreign");
+    }
+
+    /// R2-INF-STORE-02: the ownership check accepts a directory the
+    /// process owns (its tempdir), proving the metadata plumbing on
+    /// the accept path; the refusal path is proven end-to-end by
+    /// `tests/r2_inf_store_02_tests.rs::open_refuses_a_foreign_owned_root`.
+    #[cfg(unix)]
+    #[test]
+    fn ownership_check_accepts_an_own_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().join("store");
+        fs::create_dir(&root).expect("create");
+        check_root_ownership(&metadata(&root)).expect("an own directory is accepted");
     }
 
     /// CAND-R2-INF-CLI03-R3-F3-R1-A4: a Windows junction (a mount-point
@@ -1437,7 +1622,8 @@ mod validate_root_metadata_tests {
             .status()
             .expect("mklink runs");
         assert!(status.success(), "mklink /J failed: {status}");
-        let error = validate_root_metadata(&metadata(&link)).expect_err("a junction is refused");
+        let error =
+            validate_root_metadata(&metadata(&link), false).expect_err("a junction is refused");
         assert_eq!(error.code(), "infinity/store");
         assert!(
             format!("{error}").contains("store root is a symbolic link"),

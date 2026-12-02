@@ -1295,3 +1295,55 @@ fn pb01_binding_name_redacted_before_caller_side_charge() {
         bytes.len()
     );
 }
+// ---------------------------------------------------------------------------
+// R2 rework (round 5 of 3, second Bud-authorized exception to the round
+// cap): the two findings from the official R4 verdict.
+//
+// R5-Medium (official R4 finding 2): the round-4 binding-name charge used
+// the single-pass `redacted_replace_len` result as though it were the
+// canonical redacted length, but `canonical::redact_text` collapses the
+// whole label to the 12-byte marker when `redaction_cost` exceeds the
+// 64 MiB per-call ceiling (`MAX_REDACTION_SCAN_BYTES`). Sketch: one
+// reachable secret "hunter" as root, a 16,000,000-byte secret-free
+// binding name, one 52,000,000-byte extension. Early charge:
+// 52,000,007 (extension) + 14 (root) + 16,000,005 (name) + 2 + 4 =
+// 68,000,032 > 64 MiB, so the legal projection was falsely refused;
+// canonical name cost is 16,000,000 x 8 = 128,000,000, above the 64 MiB
+// per-call collapse threshold but below the 256 MiB projection redaction
+// budget, so the name becomes one 12-byte marker and the actual work is
+// ~52,000,041. Test: the sketch module must encode and emit the marker
+// name. Fail-before on round-4 code: refused with `protobuf work
+// bytes`.
+//
+// ENCODABILITY (probed live, not assumed): the literal sketch is used
+// unchanged — the 16,000,000-byte name is under the 30,000,000-byte name
+// the R4 test already encodes, the 52,000,000-byte extension is under
+// the 64 MiB per-payload ceiling, and the 6-byte secret is far under the
+// 16 MiB `max_secret_bytes` cap. The fail-before run below must refuse
+// with `protobuf work bytes` at the early walk (not any other limit) for
+// the shape to count as proved encodable; if it refuses otherwise, the
+// deviation is documented here, not silently adjusted.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_binding_name_collapse_to_marker_before_caller_side_charge() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Secret(SecretBytes::new(b"hunter".to_vec())));
+    module.set_root(Some(root));
+    let value = module.push(Inode::Int(1));
+    let name = "x".repeat(16_000_000);
+    module.bind(name.as_str(), value);
+    module.add_extension(7, vec![b'y'; 52_000_000]);
+    let bytes = to_protobuf(&module).expect(
+        "a binding whose 16 MB name collapses to the marker must encode: the caller-side charge must use the canonical collapsed name length, not the 16 MB original",
+    );
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the collapsed binding name (the marker)"
+    );
+    assert!(
+        bytes.len() < 53_000_000,
+        "the projection must be ~52 MB (extension + marker name), not the 68 MB the uncollapsed charge implied; got {}",
+        bytes.len()
+    );
+}

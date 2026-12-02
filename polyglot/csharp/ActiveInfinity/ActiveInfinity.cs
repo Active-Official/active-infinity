@@ -274,10 +274,27 @@ public sealed class Image
         return System.Text.Encoding.UTF8.GetString(json);
     }
 
+    // R2-INF-POLY-03: Encoding.UTF8 is lossy -- a lone surrogate is
+    // silently replaced by U+FFFD, so the FFI would compile text the
+    // caller did not write and its UTF-8 validation would never see the
+    // input. Encode with a strict encoder that throws on malformed
+    // input, and map that to the same infinity/utf8 channel the FFI uses.
+    private static readonly System.Text.Encoding StrictUtf8 =
+        new System.Text.UTF8Encoding(false, true);
+
     public static byte[] FromActive(string source, string name = "module.active")
     {
-        byte[] sourceBytes = System.Text.Encoding.UTF8.GetBytes(source);
-        byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(name + "\0");
+        byte[] sourceBytes;
+        byte[] nameBytes;
+        try
+        {
+            sourceBytes = StrictUtf8.GetBytes(source);
+            nameBytes = StrictUtf8.GetBytes(name + "\0");
+        }
+        catch (System.Text.EncoderFallbackException)
+        {
+            throw new ActiveInfinityException("infinity/utf8", -1);
+        }
         IntPtr namePointer = Marshal.AllocHGlobal(nameBytes.Length);
         Marshal.Copy(nameBytes, 0, namePointer, nameBytes.Length);
         try

@@ -139,6 +139,28 @@ async function main() {
 		Buffer.from(module.contentHash(second)).toString("hex"),
 	);
 
+	// R2-INF-POLY-03: a lone surrogate must be refused with infinity/utf8,
+	// not silently replaced by U+FFFD and compiled. Cover the source, the
+	// name, and both surrogate halves. A paired surrogate is a valid
+	// supplementary character and must still compile.
+	assert.throws(
+		() => module.fromActive('name = "\uD800"\nport = 1\n', "s.active"),
+		(error) => error.code === "infinity/utf8",
+		"a lone high surrogate in the source must be refused with infinity/utf8",
+	);
+	assert.throws(
+		() => module.fromActive('name = "\uDC00"\nport = 1\n', "s.active"),
+		(error) => error.code === "infinity/utf8",
+		"a lone low surrogate in the source must be refused with infinity/utf8",
+	);
+	assert.throws(
+		() => module.fromActive(source, "bad\uD800.active"),
+		(error) => error.code === "infinity/utf8",
+		"a lone surrogate in the name must be refused with infinity/utf8",
+	);
+	const paired = module.fromActive('name = "\uD83D\uDE00"\nport = 1\n', "p.active");
+	module.validate(paired);
+
 	const full = fs.readFileSync(
 		path.join(ROOT, "tests/vectors/valid/full.ainf"),
 	);

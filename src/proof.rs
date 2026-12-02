@@ -320,7 +320,14 @@ impl Proof {
         map.insert("secrets".to_string(), self.secrets.into());
         map.insert("major".to_string(), self.major.into());
         map.insert("minor".to_string(), self.minor.into());
-        map.insert("dialect_hash".to_string(), self.dialect_hash.into());
+        // R2-INF-PRF-01: the dialect hash is above 2^53, so a bare JSON number
+        // is corrupted by any f64/JS consumer on `JSON.parse`. Emit the
+        // canonical decimal string `from_json` already accepts; a bare number
+        // stays accepted on parse for sidecars already issued.
+        map.insert(
+            "dialect_hash".to_string(),
+            self.dialect_hash.to_string().into(),
+        );
         map.insert("canonical".to_string(), self.canonical.into());
         map.insert(
             "schema_hash".to_string(),

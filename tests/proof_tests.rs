@@ -210,6 +210,107 @@ fn the_sidecar_round_trips_through_json() {
     assert_eq!(error.code(), "infinity/proof");
 }
 
+/// R2-INF-PRF-01: `Proof::to_json` emitted `dialect_hash` as a bare JSON
+/// number, but the shipped dialect hash is above 2^53, so any f64/JS
+/// consumer corrupts every sidecar on `JSON.parse` (and serde_json re-emits
+/// the rounded f64 in scientific notation, which `from_json` then refuses).
+/// The emitter writes the canonical decimal string `from_json` already
+/// accepts; a bare number stays accepted for sidecars already issued.
+#[cfg(feature = "json")]
+#[test]
+fn to_json_emits_dialect_hash_as_a_decimal_string() {
+    use active_infinity::layout::DIALECT_HASH_GOLDEN;
+
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+    assert_eq!(proof.dialect_hash, DIALECT_HASH_GOLDEN);
+    assert!(
+        proof.dialect_hash > (1u64 << 53),
+        "the shipped hash is past 2^53: {}",
+        proof.dialect_hash
+    );
+    let json = proof.to_json();
+    // The string form, exactly the canonical decimal `from_json` accepts.
+    assert!(
+        json.contains(&format!("\"dialect_hash\":\"{}\"", DIALECT_HASH_GOLDEN)),
+        "{json}"
+    );
+    // And no bare-number spelling of the same value anywhere in the sidecar.
+    assert!(
+        !json.contains(&format!("\"dialect_hash\":{}", DIALECT_HASH_GOLDEN)),
+        "{json}"
+    );
+    // The other numeric fields stay bare numbers: only `dialect_hash` moves.
+    assert!(json.contains(&format!("\"size\":{}", proof.size)), "{json}");
+    assert!(
+        json.contains(&format!("\"nodes\":{}", proof.nodes)),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!("\"edges\":{}", proof.edges)),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!("\"secrets\":{}", proof.secrets)),
+        "{json}"
+    );
+    // The emitted sidecar still parses and verifies.
+    let parsed = Proof::from_json(&json).expect("parse");
+    assert_eq!(parsed, proof);
+    parsed.verify(&image).expect("verify parsed");
+}
+
+/// R2-INF-PRF-01: sidecars already issued carry `dialect_hash` as a bare
+/// number; the parser keeps accepting that form.
+#[cfg(feature = "json")]
+#[test]
+fn from_json_still_accepts_a_bare_dialect_hash_number() {
+    use active_infinity::layout::DIALECT_HASH_GOLDEN;
+
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+    let json = proof.to_json();
+    let bare = json.replace(
+        &format!("\"dialect_hash\":\"{}\"", DIALECT_HASH_GOLDEN),
+        &format!("\"dialect_hash\":{}", DIALECT_HASH_GOLDEN),
+    );
+    assert_ne!(bare, json, "the probe must change the sidecar");
+    let parsed = Proof::from_json(&bare).expect("a bare number still parses");
+    assert_eq!(parsed, proof);
+    parsed.verify(&image).expect("verify parsed");
+}
+
+/// R2-INF-PRF-01: the string form survives an f64 round-trip exactly, while
+/// the bare number does not -- that loss is why the emitter writes a string.
+/// (A JS verifier does `JSON.parse`, reads the string, and never touches
+/// f64.)
+#[cfg(feature = "json")]
+#[test]
+fn a_decimal_string_dialect_hash_survives_an_f64_round_trip() {
+    use active_infinity::layout::DIALECT_HASH_GOLDEN;
+
+    let image = vector("full.ainf");
+    let proof = Proof::issue(&image).expect("issue");
+    let json = proof.to_json();
+    // The emitted string, parsed back through JSON and re-emitted, is intact.
+    let value: serde_json::Value = serde_json::from_str(&json).expect("json");
+    assert_eq!(
+        value["dialect_hash"].as_str(),
+        Some(DIALECT_HASH_GOLDEN.to_string().as_str()),
+        "{json}"
+    );
+    let parsed = Proof::from_json(&value.to_string()).expect("re-emitted string parses");
+    assert_eq!(parsed, proof);
+    // Control for the claim: the same value as a bare f64 number does NOT
+    // survive -- f64 rounds it down by 152.
+    let as_f64 = DIALECT_HASH_GOLDEN as f64;
+    assert_ne!(
+        as_f64 as u64, DIALECT_HASH_GOLDEN,
+        "f64 must lose this value"
+    );
+    assert_eq!(as_f64 as u64, 7_497_060_239_411_695_616);
+}
+
 #[cfg(feature = "json")]
 #[test]
 fn an_unknown_sidecar_format_is_refused() {

@@ -67,7 +67,16 @@ impl SignedImage {
     /// Transient memory: signing builds the signed message `DOMAIN || image`
     /// as a second full copy of the image; see the module docs (INF-SIG-01).
     pub fn sign(image: Vec<u8>, key: &SigningKey) -> Result<Self> {
-        validate_canonical(&image, Limits::default())?;
+        Self::sign_with_limits(image, key, Limits::default())
+    }
+
+    /// Validate and sign an image under the caller's limits.
+    ///
+    /// The limits bound the canonical validation, so a deployment that
+    /// enforces `Limits::strict()` refuses here what the default path
+    /// accepts instead of silently validating under the 1 GiB default.
+    pub fn sign_with_limits(image: Vec<u8>, key: &SigningKey, limits: Limits) -> Result<Self> {
+        validate_canonical(&image, limits)?;
         let mut message = Vec::with_capacity(DOMAIN.len() + image.len());
         message.extend_from_slice(DOMAIN);
         message.extend_from_slice(&image);
@@ -84,8 +93,17 @@ impl SignedImage {
     /// A CLI or a deployment that keeps its key as bytes does not have to take
     /// a dependency on the signature crate to use the envelope.
     pub fn sign_with_seed(image: Vec<u8>, seed: &[u8; 32]) -> Result<Self> {
+        Self::sign_with_seed_with_limits(image, seed, Limits::default())
+    }
+
+    /// Sign an image from a raw 32-byte Ed25519 seed, under the caller's limits.
+    pub fn sign_with_seed_with_limits(
+        image: Vec<u8>,
+        seed: &[u8; 32],
+        limits: Limits,
+    ) -> Result<Self> {
         let key = SigningKey::from_bytes(seed);
-        Self::sign(image, &key)
+        Self::sign_with_limits(image, &key, limits)
     }
 
     /// Verify the image, public key and signature. Fail closed on any mismatch.
@@ -98,7 +116,12 @@ impl SignedImage {
     /// envelope's code; a resource ceiling (`infinity/limit`) is passed through
     /// so a caller counting on that code still sees it.
     pub fn verify(&self) -> Result<()> {
-        verify_parts(&self.image, &self.public_key, &self.signature)
+        self.verify_with_limits(Limits::default())
+    }
+
+    /// Verify the image, public key and signature under the caller's limits.
+    pub fn verify_with_limits(&self, limits: Limits) -> Result<()> {
+        verify_parts(&self.image, &self.public_key, &self.signature, limits)
     }
 
     /// Content hash of the signed image.
@@ -113,10 +136,15 @@ impl SignedImage {
     /// A malformed image is an envelope fault (`infinity/signature`); a
     /// resource ceiling is passed through.
     pub fn content_hash(&self) -> Result<[u8; 32]> {
+        self.content_hash_with_limits(Limits::default())
+    }
+
+    /// Content hash of the signed image, validated under the caller's limits.
+    pub fn content_hash_with_limits(&self, limits: Limits) -> Result<[u8; 32]> {
         // Prove the image is canonical before hashing it. The envelope only
         // ever holds a canonical image, and a hash over any other bytes would
         // name content that re-encodes to something else.
-        validate_canonical(&self.image, Limits::default()).map_err(envelope_fault)?;
+        validate_canonical(&self.image, limits).map_err(envelope_fault)?;
         // Hash the already-validated bytes directly: `crate::content_hash`
         // would run the whole canonical validation a second time for the
         // same answer (INF-SIG-01).
@@ -141,7 +169,15 @@ impl SignedImage {
     /// is refused with `infinity/limit`. Every other failure is
     /// `infinity/signature`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let limit = envelope_limit();
+        Self::from_bytes_with_limits(bytes, Limits::default())
+    }
+
+    /// Parse and verify a detached envelope under the caller's limits.
+    ///
+    /// The input is bounded before the image is copied, under the caller's
+    /// envelope ceiling: anything past it is refused with `infinity/limit`.
+    pub fn from_bytes_with_limits(bytes: &[u8], limits: Limits) -> Result<Self> {
+        let limit = envelope_limit(limits);
         if bytes.len() as u64 > limit {
             return Err(Error::Limit {
                 kind: "signature envelope bytes",
@@ -162,7 +198,7 @@ impl SignedImage {
         // before the canonical proof would double the transient memory for an
         // input that is about to be refused.
         let image = &bytes[HEADER..];
-        verify_parts(image, &public_key, &signature)?;
+        verify_parts(image, &public_key, &signature, limits)?;
         Ok(Self {
             image: image.to_vec(),
             public_key,
@@ -176,8 +212,13 @@ impl SignedImage {
 /// Split out so [`SignedImage::from_bytes`] can prove a borrowed slice before
 /// copying it. Every image fault is `infinity/signature` except a resource
 /// ceiling, which keeps `infinity/limit`.
-fn verify_parts(image: &[u8], public_key: &[u8; 32], signature: &[u8; 64]) -> Result<()> {
-    validate_canonical(image, Limits::default()).map_err(envelope_fault)?;
+fn verify_parts(
+    image: &[u8],
+    public_key: &[u8; 32],
+    signature: &[u8; 64],
+    limits: Limits,
+) -> Result<()> {
+    validate_canonical(image, limits).map_err(envelope_fault)?;
     let key =
         VerifyingKey::from_bytes(public_key).map_err(|_| Error::Signature("invalid public key"))?;
     // A small-order (weak) key makes verification independent of the message:
@@ -204,10 +245,10 @@ fn envelope_fault(error: Error) -> Error {
     }
 }
 
-/// Largest envelope accepted: the codec's image ceiling plus the fixed header
-/// and room for a future extension.
-fn envelope_limit() -> u64 {
-    Limits::default().max_total_bytes.saturating_add(4096)
+/// Largest envelope accepted under the caller's limits: the image ceiling
+/// plus the fixed header and room for a future extension.
+fn envelope_limit(limits: Limits) -> u64 {
+    limits.max_total_bytes.saturating_add(4096)
 }
 
 fn hex(bytes: &[u8]) -> String {

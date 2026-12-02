@@ -286,8 +286,11 @@ impl Store {
     /// no-op on every platform, and a second envelope for the same image (a
     /// different signer, or different signature bytes) is refused rather than
     /// replacing evidence that may already be pinned by a reader.
+    ///
+    /// The envelope is verified under this handle's limits, so a strict store
+    /// refuses an envelope a default store accepts (R2-INF-SIG-02).
     pub fn put_signed(&self, signed: &SignedImage) -> Result<[u8; 32]> {
-        signed.verify()?;
+        signed.verify_with_limits(self.limits)?;
         let hash = self.put(&signed.image)?;
         let path = self.path_for_signature(&hash);
         self.store_bytes(&path, &signed.to_bytes())?;
@@ -299,6 +302,9 @@ impl Store {
     ///
     /// `None` means the object was stored without a signature; an envelope that
     /// fails verification, or one that covers a different object, is an error.
+    ///
+    /// The envelope is parsed and verified under this handle's limits, so a
+    /// strict store refuses an envelope a default store accepts (R2-INF-SIG-02).
     pub fn get_signature(&self, hash: &[u8; 32]) -> Result<Option<SignedImage>> {
         let path = self.path_for_signature(hash);
         match fs::symlink_metadata(&path) {
@@ -313,8 +319,8 @@ impl Store {
             &path,
             self.object_limit().saturating_add(SIGNATURE_OVERHEAD),
         )?;
-        let signed = SignedImage::from_bytes(&bytes)?;
-        if &signed.content_hash()? != hash {
+        let signed = SignedImage::from_bytes_with_limits(&bytes, self.limits)?;
+        if &signed.content_hash_with_limits(self.limits)? != hash {
             return Err(Error::Signature(
                 "the signature covers a different object than the requested hash",
             ));

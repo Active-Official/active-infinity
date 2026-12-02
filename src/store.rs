@@ -384,6 +384,14 @@ impl Store {
                 return Err(Error::Store("store root changed since it was opened"));
             }
         }
+        if is_group_or_world_writable(&meta) {
+            // Anyone who can write the directory can plant or replace
+            // objects; a shared store is not a store. Re-checked on
+            // every write so a root that becomes group- or
+            // world-writable after open is refused on the next write
+            // (R2-INF-STORE-01 part (b)).
+            return Err(Error::Store("store root is group- or world-writable"));
+        }
         #[cfg(not(unix))]
         if let Some(expected) = self.pin {
             // The pin file is gone, torn or different: the directory at the
@@ -1674,6 +1682,69 @@ mod store_bytes_root_swap_tests {
         // truncated through its still-open handle, so no byte-bearing
         // scratch file remains in either directory.
         assert_refused(&error, commit_firings, 1, &fixture);
+    }
+
+    /// R2-INF-STORE-01 (b): a root chmodded world-writable at the
+    /// pre-commit hook point is refused by the pre-commit `ensure_root`
+    /// re-check, and no object is published. Unix only: the policy is
+    /// a mode-bit check. The hook fires after the bytes are written
+    /// and synced, so the writability message itself pins the refusal
+    /// to the pre-commit check: the first and post-scratch checks ran
+    /// while the root was still 0700, before the hook chmodded it.
+    /// No commit-firings assertion: the hook is process-global, so a
+    /// concurrent non-hook write in the same lib-test process can fire
+    /// it too and the count is not deterministic under parallel test
+    /// execution (the full-suite lib run showed 2 firings). The mode
+    /// is restored to 0700 before the assertions so the fixture reads
+    /// the real root. The hook chmod ignores its result: a stale path
+    /// (a hook left armed by a panicking test) must not panic inside
+    /// another test's write; a chmod that fails on this test's own
+    /// write still fails the test, at the refusal assertion below.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_chmodded_world_writable_before_commit_is_refused_at_commit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _serial = STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fixture = SwapFixture::new();
+        let root = fixture.root();
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeCommit {
+                let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o777));
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let error = fixture
+            .store
+            .store_bytes(&fixture.dest(), b"swap-test object bytes")
+            .expect_err("a world-writable root must be refused at commit");
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        let _ = fs::set_permissions(&fixture.root(), fs::Permissions::from_mode(0o700));
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            format!("{error}").contains("store root is group- or world-writable"),
+            "{error}"
+        );
+        assert!(
+            SwapFixture::objects(&fixture.root()).is_empty(),
+            "no object may be published into the widened root"
+        );
+        assert!(
+            SwapFixture::byte_bearing_scratch(&fixture.root()).is_empty(),
+            "no byte-bearing scratch file may remain in the widened root"
+        );
     }
 }
 

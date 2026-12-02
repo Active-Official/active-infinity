@@ -104,6 +104,19 @@ Store::len() / Store::try_len()
   The create-path broadening stays a documented residual
   (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F5), the same residual as for an
   existing ACL-broadened root above.
+- On Unix a writable store's root must be owned by the process's effective
+  uid (R2-INF-STORE-02): `Store::open` refuses a foreign-owned root even
+  at mode `0755`, because the owner is the one with write permission
+  there, and `ensure_root` re-checks ownership on every write, so a root
+  re-owned after open is refused on the next write. A root shared
+  deliberately for reads is opened with `Store::open_read_only`, which
+  accepts a foreign-owned root and fails every write method closed with
+  `infinity/store` ("store is read-only"); it creates no directory,
+  sweeps no scratch files, and writes no pin file. On Windows (and other
+  non-Unix platforms) no ownership check exists: there is no uid to
+  compare, and the project adds no Win32 dependency for a SID check, so
+  a foreign-owned root is accepted there exactly as before -- the same
+  policy choice as for the Windows DACL check above.
 - No secret payload is logged; errors carry `infinity/store` only.
 - `get` reports every failure with the one message
   "object is absent or unreadable", whether the name is absent, the bytes

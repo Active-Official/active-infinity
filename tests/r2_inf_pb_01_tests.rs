@@ -1231,3 +1231,67 @@ fn pb01_binding_work_boundary_is_exact() {
         other => panic!("expected Error::Limit, got {other:?}"),
     }
 }
+// ---------------------------------------------------------------------------
+// R2 rework (round 4 of 3, Bud-authorized exception to the round cap): the
+// two findings from the official R3 verdict.
+//
+// R4-Medium (official R3 finding 2): the caller-side (early-walk) binding
+// charge used the ORIGINAL binding name length, but canonical redaction
+// shrinks a secret-containing name to the marker before anything is
+// encoded, so a legal projection was falsely refused. Sketch: 30 MB secret
+// root + binding name equal to that secret + 40 MB extension pre-charges
+// 70,000,032 > 64 MiB, while the actual work is ~40,000,041. Test: the
+// sketch module must encode and emit the redacted binding name.
+// Fail-before on round-3 code: refused with `protobuf work bytes`.
+//
+// DEVIATION (documented, not silent): the literal sketch is unencodable —
+// the encoder caps TOTAL secret bytes at `max_secret_bytes` = 16 MiB
+// (`src/layout.rs` default, enforced `src/canonical.rs:1492`), so a
+// 30,000,000-byte `Secret` can never reach the projection at all: on
+// fixed code the literal shape refuses with
+// `Limit { kind: "secret bytes", limit: 16777216 }` (proved live — the
+// early-walk refusal is already gone there, so the fix itself works).
+// A `SecretRef` locator does not escape it either: promotion moves a
+// solely-secret-reachable locator's bytes to the secret heap
+// (`canonical.rs:2966-2967`). The shape below preserves the finding's
+// arithmetic exactly instead: the binding NAME is still 30,000,000
+// bytes, the extension still 40,000,000, the unfixed pre-charge still
+// ~70,000,032 > 64 MiB, the actual work still ~40,000,05x. Only the
+// secret material changes: one 15,000,000-byte secret appearing TWICE
+// in the name (15 MB of secret bytes, under the 16 MiB cap) instead of
+// one 30,000,000-byte secret appearing once. The name still redacts to
+// markers (24 bytes), proving the same property — the caller-side
+// charge must use the redacted name length. The reviewer's minimal FIX
+// itself is implemented exactly as specified; only the test shape is
+// corrected, because the literal one cannot exist in an encodable
+// module. The name's redaction-scan cost is 1 x 30,000,000 x 8 =
+// 240,000,000, under the 256 MiB projection redaction budget.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pb01_binding_name_redacted_before_caller_side_charge() {
+    let secret = "a".repeat(15_000_000);
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Secret(SecretBytes::new(secret.clone().into_bytes())));
+    module.set_root(Some(root));
+    let value = module.push(Inode::Int(1));
+    let name = format!("{secret}{secret}");
+    module.bind(name.as_str(), value);
+    module.add_extension(7, vec![b'y'; 40_000_000]);
+    let bytes = to_protobuf(&module).expect(
+        "a binding whose name redacts to markers must encode: the caller-side charge must use the redacted name length, not the 30 MB original",
+    );
+    assert!(
+        pb01_contains_marker(&bytes),
+        "the projection must emit the redacted binding name (the marker)"
+    );
+    assert!(
+        !bytes.windows(1024).any(|w| w == [b'a'; 1024]),
+        "no 1024-byte run of the secret may survive in the projection"
+    );
+    assert!(
+        bytes.len() < 41_000_000,
+        "the projection must be ~40 MB (extension + markers), not the 70 MB the unredacted charge implied; got {}",
+        bytes.len()
+    );
+}

@@ -17,6 +17,21 @@ class ActiveInfinityError extends Error {
 	}
 }
 
+// R2-INF-POLY-03: TextEncoder is lossy -- a lone surrogate is silently
+// replaced by U+FFFD, so the FFI would compile text the caller did not
+// write and its UTF-8 validation would never see the input. Refuse
+// unpaired surrogates here, in the same infinity/utf8 channel the FFI
+// uses. A lone high surrogate is one not followed by a low surrogate; a
+// lone low surrogate is one not preceded by a high surrogate.
+const LONE_SURROGATE =
+	/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function assertNoLoneSurrogate(text) {
+	if (LONE_SURROGATE.test(text)) {
+		throw new ActiveInfinityError("infinity/utf8", -1);
+	}
+}
+
 // INF-FFI-02: caller-supplied budget. A Limits holds the 112-byte C
 // `active_infinity_limits` struct in WASM memory: 21 uint32 ceilings,
 // then max_total_bytes and max_decoded_bytes (uint64, at offsets 88 and
@@ -281,9 +296,15 @@ class ActiveInfinity {
 
 	/** Compile Active text into canonical AINF. */
 	fromActive(source, name = "module.active") {
+		// R2-INF-POLY-03: refuse unpaired surrogates before TextEncoder
+		// can silently replace them with U+FFFD. A Uint8Array source
+		// passes through untouched -- the FFI validates raw bytes.
+		if (typeof source === "string") assertNoLoneSurrogate(source);
+		const nameText = `${name}\0`;
+		assertNoLoneSurrogate(nameText);
 		const text =
 			typeof source === "string" ? new TextEncoder().encode(source) : source;
-		const nameBytes = new TextEncoder().encode(`${name}\0`);
+		const nameBytes = new TextEncoder().encode(nameText);
 		const nameAlloc = this._alloc(nameBytes.length);
 		new Uint8Array(this.memory.buffer, nameAlloc.pointer, nameBytes.length).set(
 			nameBytes,

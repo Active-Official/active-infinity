@@ -151,6 +151,36 @@ public final class Conformance {
         byte[] unicodeName = ActiveInfinity.fromActive(source, "java-\uD83D\uDE00.active");
         ActiveInfinity.validate(unicodeName);
 
+        // R2-INF-POLY-03: a lone surrogate must be refused with
+        // infinity/utf8, not silently replaced and compiled. Cover the
+        // source, the name, and both surrogate halves. A paired surrogate
+        // is a valid supplementary character and must still compile.
+        try {
+            ActiveInfinity.fromActive("name = \"\uD800\"\nport = 1\n", "s.active");
+            throw new IllegalStateException("a lone high surrogate in the source was compiled");
+        } catch (ActiveInfinity.Error error) {
+            if (!error.code().equals("infinity/utf8")) {
+                throw new IllegalStateException("a lone high surrogate in the source gave the wrong code " + error.code());
+            }
+        }
+        try {
+            ActiveInfinity.fromActive("name = \"\uDC00\"\nport = 1\n", "s.active");
+            throw new IllegalStateException("a lone low surrogate in the source was compiled");
+        } catch (ActiveInfinity.Error error) {
+            if (!error.code().equals("infinity/utf8")) {
+                throw new IllegalStateException("a lone low surrogate in the source gave the wrong code " + error.code());
+            }
+        }
+        try {
+            ActiveInfinity.fromActive(source, "bad\uD800.active");
+            throw new IllegalStateException("a lone surrogate in the name was compiled");
+        } catch (ActiveInfinity.Error error) {
+            if (!error.code().equals("infinity/utf8")) {
+                throw new IllegalStateException("a lone surrogate in the name gave the wrong code " + error.code());
+            }
+        }
+        ActiveInfinity.validate(ActiveInfinity.fromActive("name = \"\uD83D\uDE00\"\nport = 1\n", "p.active"));
+
         byte[] full = Files.readAllBytes(root.resolve("tests/vectors/valid/full.ainf"));
         // A claimed capacity larger than the array must be clamped by the shim;
         // trusting it would let Java overflow the native buffer.

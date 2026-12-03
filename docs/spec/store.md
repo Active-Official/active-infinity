@@ -30,10 +30,16 @@ Store::len() / Store::try_len()
   is fsynced after the link (or after the fallback rename), so the
   directory entry itself survives an OS crash or power loss; a failed
   directory sync fails the `put` with `infinity/store` instead of
-  acknowledging an object that may vanish. On non-Unix the directory
-  sync is a documented no-op. Creating the store directory likewise
-  syncs its parent, which is what persists the new directory's own
-  entry (R2-INF-STORE-03).
+  acknowledging an object that may vanish. A deduplicated
+  acknowledgement fsyncs the store directory too: the entry it
+  acknowledges may be one a failed sync left behind, so a retry after
+  a failed directory sync succeeds only with a successful sync
+  (R2-INF-STORE-03 round 2). On non-Unix the directory sync is a
+  documented no-op. Creating the store directory likewise syncs its
+  parent, which is what persists the new directory's own entry, and
+  reopening an existing writable root syncs its parent too, so a root
+  left behind by a failed creation is persisted before the handle is
+  returned (R2-INF-STORE-03 round 2).
   Every write re-checks the root after the scratch file is created and before
   any byte is written, and again before the commit: a root swapped in either
   window is refused and the write fails with `infinity/store`

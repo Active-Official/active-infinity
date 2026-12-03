@@ -171,7 +171,25 @@ impl Store {
         limits.check()?;
         let root = root.into();
         let identity = match fs::symlink_metadata(&root) {
-            Ok(meta) => validate_root_metadata(&meta, read_only)?,
+            Ok(meta) => {
+                let identity = validate_root_metadata(&meta, read_only)?;
+                if !read_only {
+                    // R2-INF-STORE-03 round 2 (MEDIUM 2): the root
+                    // already exists, so `create_store_dir` never ran
+                    // for it -- but the root may be one a failed
+                    // creation left behind, its parent sync never
+                    // having succeeded. Sync the parent before the
+                    // handle is returned, exactly as a fresh creation
+                    // does, so the root's own entry is durable. A
+                    // read-only open never syncs: opening it has no
+                    // write side effect on the directory. The failure
+                    // message matches `create_store_dir`'s parent-sync
+                    // failure: the failing operation is the same.
+                    sync_dir(parent_dir(&root))
+                        .map_err(|_| Error::Store("cannot create store directory"))?;
+                }
+                identity
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if read_only {
                     // A read-only open must not create the directory it
@@ -288,6 +306,11 @@ impl Store {
                 let stored = read_bounded(&path, image.len() as u64)
                     .map_err(|_| Error::Store("object exists with different bytes"))?;
                 if stored == image {
+                    // R2-INF-STORE-03 round 2 (MEDIUM 1): the entry
+                    // may be one a failed-sync `put` left behind, so
+                    // persist it before acknowledging the object --
+                    // the same rule as `compare_existing` below.
+                    sync_dir(&self.root)?;
                     return Ok(hash);
                 }
                 return Err(Error::Store("object exists with different bytes"));
@@ -631,9 +654,12 @@ impl Store {
     /// persists the bytes, but only the directory sync persists the
     /// entry that names them. A failed directory sync fails the `put`
     /// with `infinity/store` instead of acknowledging an object that
-    /// may vanish. The already-existing arms sync nothing: a
-    /// deduplicated put created no entry, so there is nothing new to
-    /// persist.
+    /// may vanish. The already-existing arms sync the directory too:
+    /// a deduplicated put created no entry, but the entry it
+    /// acknowledges may be one a `put` whose directory sync failed
+    /// left behind, so the acknowledgement persists the entry first
+    /// (R2-INF-STORE-03 round 2): a retry after a failed sync succeeds
+    /// only with a successful sync.
     fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
         // synced, but the root may have been swapped since the
@@ -766,7 +792,12 @@ impl Store {
         let existing = read_bounded(dest, bytes.len() as u64)
             .map_err(|_| Error::Store("object exists with different bytes"))?;
         if existing == bytes {
-            Ok(())
+            // R2-INF-STORE-03 round 2 (MEDIUM 1): the entry may have
+            // been published by a `put` whose directory sync failed,
+            // so the acknowledgement must persist the entry first: a
+            // retry after a failed sync succeeds only with a
+            // successful sync.
+            sync_dir(&self.root)
         } else {
             Err(Error::Store("object exists with different bytes"))
         }
@@ -1100,6 +1131,45 @@ fn sync_dir_calls() -> u64 {
     SYNC_DIR_CALLS.with(|count| count.get())
 }
 
+// Test-only one-shot directory-sync failure (R2-INF-STORE-03 round 2).
+//
+// `#[cfg(test)]`: compiled out of every shipped build. Thread-local so
+// a test arms the failure on its own thread only: the next `sync_dir`
+// call on that thread fails with `infinity/store` ("cannot commit
+// object") instead of syncing, and disarms itself, so exactly one sync
+// fails and the retry that follows syncs for real. A failed sync never
+// increments `SYNC_DIR_CALLS`, so the before/after delta across the
+// retry proves the retry synced. Both `sync_dir` arms (Unix and the
+// non-Unix no-op stub) consult this flag, so the failure injection
+// works on every platform the tests run on.
+#[cfg(test)]
+thread_local! {
+    static SYNC_DIR_FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arm a one-shot directory-sync failure on this thread (see
+/// `SYNC_DIR_FAIL_NEXT`).
+#[cfg(test)]
+fn fail_next_sync_dir() {
+    SYNC_DIR_FAIL_NEXT.with(|flag| flag.set(true));
+}
+
+/// Disarm a one-shot directory-sync failure on this thread, if one is
+/// armed. Tests call this defensively at the start of a failure
+/// injection so a flag left armed by an earlier test on this thread
+/// cannot fail an unrelated sync.
+#[cfg(test)]
+fn clear_next_sync_dir_failure() {
+    SYNC_DIR_FAIL_NEXT.with(|flag| flag.set(false));
+}
+
+/// Consume the armed one-shot failure, if any: `true` when this
+/// `sync_dir` call must fail instead of syncing.
+#[cfg(test)]
+fn take_next_sync_dir_failure() -> bool {
+    SYNC_DIR_FAIL_NEXT.with(|flag| flag.replace(false))
+}
+
 /// Read a regular file no larger than `limit`, refusing links and directories.
 ///
 /// The size is checked from metadata before any allocation, and the read is
@@ -1193,6 +1263,10 @@ fn create_new_file(path: &Path) -> std::io::Result<File> {
 /// other threads cannot pollute a test's delta.
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if take_next_sync_dir_failure() {
+        return Err(Error::Store("cannot commit object"));
+    }
     File::open(dir)
         .and_then(|file| file.sync_all())
         .map_err(|_| Error::Store("cannot commit object"))?;
@@ -1204,8 +1278,24 @@ fn sync_dir(dir: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn sync_dir(_dir: &Path) -> Result<()> {
     #[cfg(test)]
+    if take_next_sync_dir_failure() {
+        return Err(Error::Store("cannot commit object"));
+    }
+    #[cfg(test)]
     SYNC_DIR_CALLS.with(|count| count.set(count.get() + 1));
     Ok(())
+}
+
+/// The directory that holds `path`'s own entry: `path`'s parent, or
+/// the current directory for a bare relative name (R2-INF-STORE-03
+/// round 2). `create_store_dir` and the existing-root open arm share
+/// this so the parent that gets synced cannot drift between the two
+/// arms.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Create the store directory, including missing parents, and persist
@@ -1236,11 +1326,7 @@ fn create_store_dir(path: &Path) -> Result<()> {
     {
         fs::create_dir_all(path).map_err(|_| Error::Store("cannot create store directory"))?;
     }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    sync_dir(parent).map_err(|_| Error::Store("cannot create store directory"))
+    sync_dir(parent_dir(path)).map_err(|_| Error::Store("cannot create store directory"))
 }
 
 /// `<64 lowercase hex>.ainf`, the only name `len` counts.
@@ -2419,5 +2505,168 @@ mod dir_sync_tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let missing = directory.path().join("no-such-dir");
         sync_dir(&missing).expect("dir sync is a documented no-op off Unix");
+    }
+
+    /// R2-INF-STORE-03 round 2 (MEDIUM 1): a `put` whose directory
+    /// sync fails leaves the linked entry in place but unacknowledged.
+    /// The retry takes `put`'s identical-bytes arm, so it must sync
+    /// the store directory before acknowledging the object: a retry
+    /// that succeeds with a sync delta of zero acknowledges an entry
+    /// that may still vanish on power loss.
+    #[test]
+    fn retry_after_failed_directory_sync_syncs_on_put() {
+        let (_directory, store) = store();
+        let image = image();
+        let _serial = hold_hook_serial();
+        clear_next_sync_dir_failure();
+        fail_next_sync_dir();
+        let error = store
+            .put(&image)
+            .expect_err("a failed directory sync must fail the put");
+        assert_eq!(error.code(), "infinity/store");
+        assert_eq!(
+            store.len(),
+            1,
+            "the failed put left the linked entry in place"
+        );
+        let before = sync_dir_calls();
+        let hash = store
+            .put(&image)
+            .expect("the retry after a failed sync must succeed");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "the retry must sync the store directory exactly once"
+        );
+        store.get(&hash).expect("the retried object reads back");
+    }
+
+    /// R2-INF-STORE-03 round 2 (MEDIUM 1): the `.sig` envelope
+    /// funnels through `store_bytes` -> `commit` exactly like an
+    /// object, so a failed envelope sync must be repaired by the
+    /// retry too. The one-shot failure is armed by a `BeforeCommit`
+    /// hook on the second commit (the envelope's): the first commit
+    /// is the image's, and arming there would fail the image sync
+    /// instead. The retry then acknowledges the image through `put`'s
+    /// identical-bytes arm and the envelope through
+    /// `compare_existing`, so the sync delta across the retry must be
+    /// exactly two -- one per deduplicated entry.
+    #[test]
+    #[cfg(feature = "signatures")]
+    fn retry_after_failed_directory_sync_syncs_on_put_signed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_directory, store) = store();
+        let signed = SignedImage::sign_with_seed(image(), &[9u8; 32]).expect("sign");
+        let hash = signed
+            .content_hash_with_limits(store.limits())
+            .expect("signed image hash");
+        let _serial = hold_hook_serial();
+        clear_next_sync_dir_failure();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commits_hook = Arc::clone(&commits);
+        let hook = move |fired: StoreTestHookPoint| {
+            if fired == StoreTestHookPoint::BeforeCommit
+                && commits_hook.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                fail_next_sync_dir();
+            }
+        };
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(Box::new(hook));
+        }
+        let result = store.put_signed(&signed);
+        {
+            let mut guard = STORE_TEST_HOOK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = None;
+        }
+        let error = result.expect_err("a failed envelope sync must fail the signed put");
+        assert_eq!(error.code(), "infinity/store");
+        assert_eq!(
+            store.len(),
+            1,
+            "the failed signed put left the linked image entry in place"
+        );
+        assert!(
+            store
+                .get_signature(&hash)
+                .expect("inspect the envelope")
+                .is_some(),
+            "the failed signed put left the linked envelope entry in place"
+        );
+        let before = sync_dir_calls();
+        let retried = store
+            .put_signed(&signed)
+            .expect("the retry after a failed sync must succeed");
+        assert_eq!(retried, hash, "the retry acknowledges the same object");
+        assert_eq!(
+            sync_dir_calls() - before,
+            2,
+            "the retry must sync once for the deduplicated image and once for the deduplicated envelope"
+        );
+    }
+
+    /// R2-INF-STORE-03 round 2 (MEDIUM 1): the fallback-existing arm
+    /// resolves through `compare_existing`, so an identical occupant
+    /// must be acknowledged only after syncing the store directory:
+    /// without the sync the acknowledgement covers an entry that may
+    /// still vanish on power loss.
+    #[test]
+    fn fallback_existing_arm_syncs_the_store_directory() {
+        let (directory, store) = store();
+        let bytes = b"already stored bytes";
+        let dest = directory.path().join("object.ainf");
+        std::fs::write(&dest, bytes).expect("plant occupant");
+        let temp = directory.path().join(".fallback.tmp");
+        std::fs::write(&temp, bytes).expect("write scratch");
+        let _serial = hold_hook_serial();
+        let before = sync_dir_calls();
+        store
+            .commit_fallback(&temp, &dest, bytes)
+            .expect("an identical occupant is a deduplicated no-op");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "the fallback-existing arm must sync the store directory exactly once"
+        );
+        assert_eq!(std::fs::read(&dest).expect("read dest"), bytes);
+    }
+
+    /// R2-INF-STORE-03 round 2 (MEDIUM 2): `create_store_dir` leaves
+    /// the newly created root behind when syncing its parent fails, so
+    /// reopening that leftover root must sync the parent before the
+    /// handle is returned -- otherwise the root's own directory entry
+    /// stays non-durable while later puts only sync the root itself.
+    /// The reopen is required to fail while the parent sync fails, and
+    /// to sync its parent exactly once when it succeeds.
+    #[test]
+    fn reopening_a_root_left_by_a_failed_creation_syncs_its_parent() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("nested").join("store");
+        clear_next_sync_dir_failure();
+        fail_next_sync_dir();
+        let error = Store::open(&missing).expect_err("a failed parent sync must fail the creation");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            missing.is_dir(),
+            "the failed creation leaves the new root behind"
+        );
+        fail_next_sync_dir();
+        match Store::open(&missing) {
+            Ok(_) => panic!("reopening must not return a handle before the parent sync succeeds"),
+            Err(error) => assert_eq!(error.code(), "infinity/store"),
+        }
+        clear_next_sync_dir_failure();
+        let before = sync_dir_calls();
+        let _store = Store::open(&missing).expect("reopening after a failed creation must succeed");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "reopening an existing writable root must sync its parent exactly once"
+        );
     }
 }

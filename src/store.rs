@@ -624,6 +624,16 @@ impl Store {
     /// The scratch file already holds the complete, synced bytes, so one
     /// atomic rename publishes it and a reader never observes a partial
     /// object at the final name.
+    ///
+    /// After the link (or the fallback rename) the store directory is
+    /// synced (`sync_dir`), so the new entry survives an OS crash or
+    /// power loss (R2-INF-STORE-03): the file sync in `store_bytes`
+    /// persists the bytes, but only the directory sync persists the
+    /// entry that names them. A failed directory sync fails the `put`
+    /// with `infinity/store` instead of acknowledging an object that
+    /// may vanish. The already-existing arms sync nothing: a
+    /// deduplicated put created no entry, so there is nothing new to
+    /// persist.
     fn commit(&self, file: File, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         // CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F6: the bytes are written and
         // synced, but the root may have been swapped since the
@@ -646,8 +656,15 @@ impl Store {
         drop(file);
         match fs::hard_link(temp, dest) {
             Ok(()) => {
+                // R2-INF-STORE-03: the link created the object entry;
+                // sync the store directory so the entry survives an OS
+                // crash or power loss. The scratch file is removed
+                // whether the sync succeeded or not; a failed sync fails
+                // the `put` instead of acknowledging an object whose
+                // entry may vanish.
+                let synced = sync_dir(&self.root);
                 let _ = fs::remove_file(temp);
-                Ok(())
+                synced
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
@@ -692,6 +709,10 @@ impl Store {
     /// with `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`), so the old comment
     /// claiming the Windows rename refuses an existing destination was
     /// wrong (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+    ///
+    /// After a successful rename the store directory is synced
+    /// (`sync_dir`), so the new entry survives an OS crash or power loss
+    /// (R2-INF-STORE-03), exactly as on the hard-link path.
     fn commit_fallback(&self, temp: &Path, dest: &Path, bytes: &[u8]) -> Result<()> {
         if dest.exists() {
             let _ = fs::remove_file(temp);
@@ -710,7 +731,12 @@ impl Store {
             return Err(Error::Store("cannot commit object"));
         }
         match fs::rename(temp, dest) {
-            Ok(()) => Ok(()),
+            // R2-INF-STORE-03: the rename created the object entry;
+            // sync the store directory so the entry survives an OS crash
+            // or power loss, exactly as on the hard-link path. The
+            // rename consumed the scratch file, so there is nothing to
+            // clean up; a failed sync fails the `put`.
+            Ok(()) => sync_dir(&self.root),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(temp);
                 self.compare_existing(dest, bytes)
@@ -1053,6 +1079,27 @@ fn read_bounded_reads() -> u64 {
     READ_BOUNDED_READS.with(|count| count.get())
 }
 
+// Test-only count of successful directory syncs through `sync_dir`
+// (R2-INF-STORE-03).
+//
+// `#[cfg(test)]`: compiled out of every shipped build. Thread-local so
+// parallel lib tests on other threads cannot pollute a test's
+// before/after delta: `put` syncs synchronously on the calling thread,
+// so a delta of 0 across a `put` proves that `put` synced nothing.
+// Incremented only after the sync succeeded on Unix (in the no-op stub
+// off Unix) -- a failed sync does not count, and a control that syncs
+// (a fresh put, a fallback commit) increments it by exactly one.
+#[cfg(test)]
+thread_local! {
+    static SYNC_DIR_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only directory-sync count on this thread (see `SYNC_DIR_CALLS`).
+#[cfg(test)]
+fn sync_dir_calls() -> u64 {
+    SYNC_DIR_CALLS.with(|count| count.get())
+}
+
 /// Read a regular file no larger than `limit`, refusing links and directories.
 ///
 /// The size is checked from metadata before any allocation, and the read is
@@ -1117,6 +1164,64 @@ fn create_new_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Persist a directory entry created inside `dir` (R2-INF-STORE-03).
+///
+/// `File::sync_all` persists a file's data and metadata, but not the
+/// directory entry that names it: after `hard_link` (or the fallback
+/// `rename`) publishes an object, the entry itself must be synced, or
+/// an OS crash / power loss can lose the acknowledged object even
+/// though its bytes reached disk. Opening the directory and syncing it
+/// persists the entry.
+///
+/// On Unix `File::open` opens a directory and `sync_all` fsyncs it. On
+/// non-Unix std cannot open a directory as a file, so this is a
+/// documented no-op there (the same stub pattern as
+/// `check_root_ownership`): the `put` still succeeds, and durability
+/// of the entry is a platform limitation, not a failure.
+///
+/// A failed sync fails the `put` with `infinity/store`
+/// ("cannot commit object") instead of acknowledging an object whose
+/// entry may not survive a crash.
+///
+/// In test builds a successful sync increments the `SYNC_DIR_CALLS`
+/// thread-local counter (see `sync_dir_calls`), so the regression
+/// tests can prove the commit path syncs with a before/after delta: on
+/// Unix the count rises only after `sync_all` succeeded, so a delta
+/// proves the sync happened; off Unix it rises in the no-op stub, so a
+/// delta proves the commit path invoked the sync. The counter is
+/// thread-local (as `READ_BOUNDED_READS` is) so parallel lib tests on
+/// other threads cannot pollute a test's delta.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| Error::Store("cannot commit object"))?;
+    #[cfg(test)]
+    SYNC_DIR_CALLS.with(|count| count.set(count.get() + 1));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    SYNC_DIR_CALLS.with(|count| count.set(count.get() + 1));
+    Ok(())
+}
+
+/// Create the store directory, including missing parents, and persist
+/// the creation (R2-INF-STORE-03).
+///
+/// The store directory is itself an entry in its parent, so the parent
+/// is what gets synced: syncing the created directory itself would
+/// persist only its metadata, not its name in the parent. A bare
+/// relative name has an empty parent, which is the current directory.
+/// Only the store directory's own entry is synced: intermediate
+/// directories a recursive create had to make are not individually
+/// synced, so a crash could still lose a never-before-seen ancestor
+/// path -- the store root is what must survive at its path. A failed
+/// parent sync fails the creation with `infinity/store` ("cannot
+/// create store directory") instead of handing out a handle over a
+/// directory that may vanish.
 fn create_store_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1125,12 +1230,17 @@ fn create_store_dir(path: &Path) -> Result<()> {
         builder.recursive(true).mode(0o700);
         builder
             .create(path)
-            .map_err(|_| Error::Store("cannot create store directory"))
+            .map_err(|_| Error::Store("cannot create store directory"))?;
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(path).map_err(|_| Error::Store("cannot create store directory"))
+        fs::create_dir_all(path).map_err(|_| Error::Store("cannot create store directory"))?;
     }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    sync_dir(parent).map_err(|_| Error::Store("cannot create store directory"))
 }
 
 /// `<64 lowercase hex>.ainf`, the only name `len` counts.
@@ -2148,5 +2258,166 @@ mod ceiling_occupant_tests {
             1,
             "the counter must see the one occupant read"
         );
+    }
+}
+
+#[cfg(test)]
+mod dir_sync_tests {
+    use super::*;
+
+    /// A minimal valid canonical image, mirroring `tests/store_tests.rs`
+    /// and `ceiling_occupant_tests::image` above.
+    fn image() -> Vec<u8> {
+        let mut module = InfinityModule::new();
+        let name = module.push(crate::Inode::Str("stored".into()));
+        let secret = module.push(crate::Inode::Secret(crate::SecretBytes::from(
+            "store-canary",
+        )));
+        let root = module.push(crate::Inode::Table {
+            fields: vec![("name".into(), name), ("secret".into(), secret)],
+        });
+        module.set_root(Some(root));
+        encode_with_limits(&module, Limits::default()).expect("encode")
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(directory.path()).expect("store");
+        (directory, store)
+    }
+
+    /// Hold the hook serial while a measured write runs.
+    ///
+    /// The write path fires the process-global test hook
+    /// (`BeforeCommit`, `BeforeFallbackRename`) in test builds, so a
+    /// `put` or `commit_fallback` that runs while another hook test is
+    /// armed would fire that test's hook on this thread -- a swap hook
+    /// would move a foreign fixture and panic here -- and a concurrent
+    /// hook test would count this test's commit as its own firing. The
+    /// serial lock is what the hook tests hold for their whole arming
+    /// (see `run_fallback_with_plant`); holding it here keeps the
+    /// measurement clean both ways. The sync counter itself is
+    /// thread-local, so only the hook needs this. `Store::open` (the
+    /// create-directory test) traverses no hook point, so it takes no
+    /// lock, and neither do the direct `sync_dir` tests.
+    fn hold_hook_serial() -> std::sync::MutexGuard<'static, ()> {
+        STORE_TEST_HOOK_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// R2-INF-STORE-03: a fresh `put` must sync the store directory
+    /// exactly once. The hard-link commit creates the object entry, and
+    /// only the directory sync persists that entry: without it an
+    /// acknowledged `put` can vanish on an OS crash or power loss even
+    /// though the scratch file was synced.
+    #[test]
+    fn put_syncs_the_store_directory() {
+        let (_directory, store) = store();
+        let image = image();
+        let _serial = hold_hook_serial();
+        let before = sync_dir_calls();
+        store.put(&image).expect("put");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "a fresh put must sync the store directory exactly once"
+        );
+    }
+
+    /// R2-INF-STORE-03: the fallback commit must sync the store
+    /// directory too. The rename publishes the object entry, and the
+    /// same entry-persistence gap applies as on the hard-link path.
+    #[test]
+    fn fallback_commit_syncs_the_store_directory() {
+        let (directory, store) = store();
+        let bytes = b"fallback object bytes";
+        let temp = directory.path().join(".fallback.tmp");
+        std::fs::write(&temp, bytes).expect("write scratch");
+        let dest = directory.path().join("object.ainf");
+        let _serial = hold_hook_serial();
+        let before = sync_dir_calls();
+        store
+            .commit_fallback(&temp, &dest, bytes)
+            .expect("fallback commit");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "a fallback commit must sync the store directory exactly once"
+        );
+    }
+
+    /// R2-INF-STORE-03: creating the store directory must sync its
+    /// parent exactly once. The parent sync is what persists the new
+    /// directory's own entry: syncing the created directory itself
+    /// would persist only its metadata, not its name in the parent.
+    #[test]
+    fn creating_the_store_directory_syncs_its_parent() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("nested").join("store");
+        let before = sync_dir_calls();
+        Store::open(&missing).expect("open creates the store");
+        assert_eq!(
+            sync_dir_calls() - before,
+            1,
+            "creating the store directory must sync its parent exactly once"
+        );
+    }
+
+    /// R2-INF-STORE-03: the `.sig` envelope funnels through
+    /// `store_bytes` -> `commit` exactly like an object (`put_signed`
+    /// calls `store_bytes` with the envelope path), so one signed put
+    /// syncs the store directory twice -- once for the image, once for
+    /// the envelope -- and the envelope entry is durable too.
+    #[test]
+    #[cfg(feature = "signatures")]
+    fn put_signed_syncs_the_store_directory_twice() {
+        let (_directory, store) = store();
+        let signed = SignedImage::sign_with_seed(image(), &[9u8; 32]).expect("sign");
+        let _serial = hold_hook_serial();
+        let before = sync_dir_calls();
+        store.put_signed(&signed).expect("put signed");
+        assert_eq!(
+            sync_dir_calls() - before,
+            2,
+            "a signed put must sync the store directory twice: image and envelope"
+        );
+    }
+
+    /// R2-INF-STORE-03: `sync_dir` on an existing directory succeeds.
+    /// On Unix this opens the directory and fsyncs it for real; off
+    /// Unix it is the documented no-op, and the `put` still succeeds.
+    #[test]
+    fn sync_dir_accepts_an_existing_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        sync_dir(directory.path()).expect("an existing directory syncs");
+    }
+
+    /// R2-INF-STORE-03: on Unix a missing directory cannot be synced,
+    /// and the failure is `infinity/store` ("cannot commit object") so
+    /// the `put` fails instead of acknowledging an object whose entry
+    /// may not survive a crash.
+    #[test]
+    #[cfg(unix)]
+    fn sync_dir_refuses_a_missing_directory() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("no-such-dir");
+        let error = sync_dir(&missing).expect_err("a missing directory cannot sync");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            error.to_string().contains("cannot commit object"),
+            "unexpected sync_dir error: {error}"
+        );
+    }
+
+    /// R2-INF-STORE-03: off Unix the directory sync is a documented
+    /// no-op, so it never fails a `put` -- including for a path that
+    /// does not exist, where the Unix implementation errors.
+    #[test]
+    #[cfg(not(unix))]
+    fn sync_dir_is_a_noop_off_unix() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("no-such-dir");
+        sync_dir(&missing).expect("dir sync is a documented no-op off Unix");
     }
 }

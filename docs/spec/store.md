@@ -26,6 +26,14 @@ Store::len() / Store::try_len()
   envelope paths fail closed with `infinity/store` there instead: no
   atomic no-replace rename exists in stable std, so a rename could
   replace a raced envelope (CAND-R2-INF-CLI03-R3-F3-R1-L9-R1-F4).
+  The scratch file is fsynced before the link, and the store directory
+  is fsynced after the link (or after the fallback rename), so the
+  directory entry itself survives an OS crash or power loss; a failed
+  directory sync fails the `put` with `infinity/store` instead of
+  acknowledging an object that may vanish. On non-Unix the directory
+  sync is a documented no-op. Creating the store directory likewise
+  syncs its parent, which is what persists the new directory's own
+  entry (R2-INF-STORE-03).
   Every write re-checks the root after the scratch file is created and before
   any byte is written, and again before the commit: a root swapped in either
   window is refused and the write fails with `infinity/store`

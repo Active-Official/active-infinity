@@ -276,6 +276,89 @@ fn a_failed_incremental_end_keeps_its_pending_deltas() {
     );
 }
 
+/// R2-INF-STR-02: a delta generation whose `End` fails at apply (a `PutNode`
+/// whose target does not exist) used to poison the decoder: the bad ops stayed
+/// pending forever, every later `End` re-ran apply from the poisoned first op
+/// and failed the same way, and `finish()` refused with
+/// `StreamUnterminated`. The failed generation's pending ops are now
+/// discarded, so a fresh `Delta`+`End` proceeds on the same decoder and the
+/// base module is untouched. (A wrong-hash `End` still keeps its pending ops
+/// for a corrected retry — see
+/// `a_failed_incremental_end_keeps_its_pending_deltas`.)
+#[test]
+fn a_failed_apply_end_discards_its_pending_deltas() {
+    let base = base_module();
+    let frames = encode_stream(&base, 4096).expect("frames");
+    let n = frames.len() as u64;
+
+    // A valid fragment, but a target node that does not exist in the base.
+    // The encoder refuses to build this generation (`push_delta` applies the
+    // ops first), so the Delta frame is hand-built from the wire layout:
+    // op count, then one PutNode (tag 1, target u32, fragment length u32,
+    // fragment image).
+    let mut fragment = InfinityModule::new();
+    let leaf = fragment.push(Inode::Int(7));
+    fragment.set_root(Some(leaf));
+    let fragment_image = encode(&fragment).expect("fragment image");
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&1u32.to_le_bytes());
+    bad_payload.push(1); // PutNode
+    bad_payload.extend_from_slice(&9999u32.to_le_bytes()); // no such target
+    bad_payload.extend_from_slice(&(fragment_image.len() as u32).to_le_bytes());
+    bad_payload.extend_from_slice(&fragment_image);
+    let bad_delta = Frame::new(FrameKind::Delta, n, bad_payload);
+    // The End payload is never read: apply fails before the size/hash checks.
+    let bad_end = Frame::new(FrameKind::End, n + 1, vec![0u8; 40]);
+
+    let mut decoder = StreamDecoder::new();
+    for frame in &frames {
+        decoder.push(frame).expect("base frame");
+    }
+    decoder
+        .push(&bad_delta)
+        .expect("the bad delta frame decodes fine");
+    let error = decoder
+        .push(&bad_end)
+        .expect_err("apply must fail: target missing");
+    assert_eq!(error.code(), "infinity/stream-delta", "{error}");
+
+    // A fresh, valid generation on the SAME decoder must now succeed: the
+    // poisoned ops are gone, the base module is untouched, and finish()
+    // closes the stream.
+    let ops = vec![DeltaOp::SetBinding {
+        name: "recovered".to_string(),
+        node: NodeId(0),
+    }];
+    let mut encoder = StreamEncoder::new(&base, 4096).expect("encoder");
+    encoder.push_delta(&base, &ops).expect("delta");
+    let delta_frames = encoder.frames();
+    let good_delta = delta_frames[n as usize].clone();
+    let good_end = delta_frames[n as usize + 1].clone();
+    assert_eq!(good_delta.kind, FrameKind::Delta);
+    assert_eq!(good_end.kind, FrameKind::End);
+    // Re-sequence behind the failed End: push() rolled the expected sequence
+    // back to n + 1 when the End failed.
+    let good_delta = Frame::new(FrameKind::Delta, n + 1, good_delta.payload.clone());
+    let good_end = Frame::new(FrameKind::End, n + 2, good_end.payload.clone());
+    decoder
+        .push(&good_delta)
+        .expect("a fresh delta is accepted");
+    decoder
+        .push(&good_end)
+        .expect("the fresh End applies on the same decoder");
+    let streamed = decoder.finish().expect("finish");
+    let expected = apply_delta(&base, &ops).expect("apply");
+    assert_eq!(streamed.image, encode(&expected).expect("encode"));
+    assert!(
+        streamed
+            .module
+            .bindings()
+            .iter()
+            .any(|(name, _)| name == "recovered"),
+        "the recovered generation's binding is present"
+    );
+}
+
 #[test]
 fn a_dangling_annotation_expression_is_a_stream_delta() {
     let base = base_module();

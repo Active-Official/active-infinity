@@ -1709,8 +1709,26 @@ impl StreamDecoder {
                         .module
                         .as_ref()
                         .ok_or(Error::StreamState("no module to patch"))?;
-                    let updated = apply_delta_with_limits(base, &self.pending_deltas, self.limits)
-                        .map_err(delta_fault)?;
+                    let updated =
+                        match apply_delta_with_limits(base, &self.pending_deltas, self.limits) {
+                            Ok(updated) => updated,
+                            Err(error) => {
+                                // R2-INF-STR-02: a semantically failed generation
+                                // must not poison the decoder. The apply runs on
+                                // a clone, so the base module is untouched; drop
+                                // the failed generation's pending ops and their
+                                // byte accounting exactly as a proven generation
+                                // consumes them, so a fresh Delta+End can proceed
+                                // on this decoder. A wrong-hash End keeps its
+                                // pending ops for a corrected retry (below), so
+                                // only the apply failure rolls back. The
+                                // generation charge already taken stays taken.
+                                self.pending_deltas.clear();
+                                self.pending_delta_bytes = 0;
+                                self.pending_decoded_bytes = 0;
+                                return Err(delta_fault(error));
+                            }
+                        };
                     // A `PutNode` merge already prunes the replaced subtree
                     // and the imported root copy (INF-14), so the merged
                     // module holds no unreachable nodes from that op; the

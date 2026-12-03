@@ -180,13 +180,19 @@ impl Store {
                     // creation left behind, its parent sync never
                     // having succeeded. Sync the parent before the
                     // handle is returned, exactly as a fresh creation
-                    // does, so the root's own entry is durable. A
-                    // read-only open never syncs: opening it has no
+                    // does, so the root's own entry is durable. The
+                    // parent is the canonical root's parent (see
+                    // `parent_dir`), so a `.`/`..` alias syncs the
+                    // directory that actually holds the root's entry
+                    // (R2-INF-STORE-03 round 3). A read-only open
+                    // never syncs: opening it has no
                     // write side effect on the directory. The failure
                     // message matches `create_store_dir`'s parent-sync
                     // failure: the failing operation is the same.
-                    sync_dir(parent_dir(&root))
-                        .map_err(|_| Error::Store("cannot create store directory"))?;
+                    if let Some(parent) = parent_dir(&root)? {
+                        sync_dir(&parent)
+                            .map_err(|_| Error::Store("cannot create store directory"))?;
+                    }
                 }
                 identity
             }
@@ -1131,6 +1137,30 @@ fn sync_dir_calls() -> u64 {
     SYNC_DIR_CALLS.with(|count| count.get())
 }
 
+// Test-only record of the directories `sync_dir` actually synced
+// (R2-INF-STORE-03 round 3).
+//
+// `#[cfg(test)]`: compiled out of every shipped build. Thread-local
+// like `SYNC_DIR_CALLS`, and recorded at the same place (after a
+// successful sync, or in the no-op stub off Unix), so the two stay
+// in step. A counter proves a sync happened but not WHICH directory
+// was synced: the round-2 `parent_dir` helper synced the wrong
+// directory for `.`/`..` aliases while the counter still read 1.
+// The regression tests take a before/after slice of this record, so
+// no clearing is needed even when tests share a thread.
+#[cfg(test)]
+thread_local! {
+    static SYNC_DIR_PATHS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only paths `sync_dir` synced on this thread (see
+/// `SYNC_DIR_PATHS`).
+#[cfg(test)]
+fn sync_dir_paths() -> Vec<PathBuf> {
+    SYNC_DIR_PATHS.with(|paths| paths.borrow().clone())
+}
+
 // Test-only one-shot directory-sync failure (R2-INF-STORE-03 round 2).
 //
 // `#[cfg(test)]`: compiled out of every shipped build. Thread-local so
@@ -1272,6 +1302,8 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .map_err(|_| Error::Store("cannot commit object"))?;
     #[cfg(test)]
     SYNC_DIR_CALLS.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    SYNC_DIR_PATHS.with(|paths| paths.borrow_mut().push(dir.to_path_buf()));
     Ok(())
 }
 
@@ -1283,19 +1315,38 @@ fn sync_dir(_dir: &Path) -> Result<()> {
     }
     #[cfg(test)]
     SYNC_DIR_CALLS.with(|count| count.set(count.get() + 1));
+    #[cfg(test)]
+    SYNC_DIR_PATHS.with(|paths| paths.borrow_mut().push(_dir.to_path_buf()));
     Ok(())
 }
 
-/// The directory that holds `path`'s own entry: `path`'s parent, or
-/// the current directory for a bare relative name (R2-INF-STORE-03
-/// round 2). `create_store_dir` and the existing-root open arm share
-/// this so the parent that gets synced cannot drift between the two
-/// arms.
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
+/// The directory that holds `path`'s own entry, resolved through the
+/// filesystem (R2-INF-STORE-03 round 3). `create_store_dir` and the
+/// existing-root open arm share this so the parent that gets synced
+/// cannot drift between the two arms.
+///
+/// `path` is canonicalized first, so `.` and `..` aliases resolve to
+/// the directory they actually name. A lexical parent is wrong for
+/// them: `Path::new(".").parent()` is empty, so the round-2 helper
+/// synced the store itself for `Store::open(".")`, and
+/// `store/child/..` lexically parents to `child`, while the entry
+/// that must survive lives in the canonical root's parent.
+/// Canonicalizing also resolves symlinks in intermediate components,
+/// which is correct too: the entry physically lives in the resolved
+/// parent. A symlinked root itself needs no such care: `Store::open`
+/// refuses a symlink root (`validate_root_metadata`) before any
+/// handle is returned, so the canonical target's parent is never the
+/// durability basis for an acknowledged store. The caller must have
+/// created or verified `path` already -- both call sites have -- so
+/// a canonicalization failure is a creation/open failure
+/// (`infinity/store`, "cannot create store directory"), never a
+/// silent fallback to the wrong directory. A filesystem root has no
+/// parent entry to persist, so this returns `None` for it and the
+/// caller syncs nothing.
+fn parent_dir(path: &Path) -> Result<Option<PathBuf>> {
+    let canonical =
+        fs::canonicalize(path).map_err(|_| Error::Store("cannot create store directory"))?;
+    Ok(canonical.parent().map(Path::to_path_buf))
 }
 
 /// Create the store directory, including missing parents, and persist
@@ -1303,8 +1354,10 @@ fn parent_dir(path: &Path) -> &Path {
 ///
 /// The store directory is itself an entry in its parent, so the parent
 /// is what gets synced: syncing the created directory itself would
-/// persist only its metadata, not its name in the parent. A bare
-/// relative name has an empty parent, which is the current directory.
+/// persist only its metadata, not its name in the parent. The parent
+/// is the canonical root's parent (see `parent_dir`): a bare
+/// relative name resolves against the current directory, and `.`/`..`
+/// aliases resolve to the directory they actually name.
 /// Only the store directory's own entry is synced: intermediate
 /// directories a recursive create had to make are not individually
 /// synced, so a crash could still lose a never-before-seen ancestor
@@ -1326,7 +1379,10 @@ fn create_store_dir(path: &Path) -> Result<()> {
     {
         fs::create_dir_all(path).map_err(|_| Error::Store("cannot create store directory"))?;
     }
-    sync_dir(parent_dir(path)).map_err(|_| Error::Store("cannot create store directory"))
+    if let Some(parent) = parent_dir(path)? {
+        sync_dir(&parent).map_err(|_| Error::Store("cannot create store directory"))?;
+    }
+    Ok(())
 }
 
 /// `<64 lowercase hex>.ainf`, the only name `len` counts.
@@ -2667,6 +2723,122 @@ mod dir_sync_tests {
             sync_dir_calls() - before,
             1,
             "reopening an existing writable root must sync its parent exactly once"
+        );
+    }
+
+    /// R2-INF-STORE-03 round 3 (MEDIUM): the round-2 `parent_dir`
+    /// helper derived a lexical parent, so reopening a root through
+    /// `root/child/..` synced `child` instead of the directory that
+    /// actually holds the root's entry. The counter-only reopen test
+    /// cannot see that: it reads 1 either way. This test records
+    /// WHICH directory was synced and asserts it is the root's
+    /// actual parent -- not `child`.
+    #[test]
+    fn reopening_through_dotdot_syncs_the_actual_parent() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let missing = directory.path().join("nested").join("store");
+        clear_next_sync_dir_failure();
+        fail_next_sync_dir();
+        let error = Store::open(&missing).expect_err("a failed parent sync must fail the creation");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            missing.is_dir(),
+            "the failed creation leaves the new root behind"
+        );
+        let child = missing.join("child");
+        std::fs::create_dir(&child).expect("create the child the alias traverses");
+        let alias = child.join("..");
+        // The alias must reach the parent-sync arm: while the sync
+        // fails, the reopen fails.
+        fail_next_sync_dir();
+        match Store::open(&alias) {
+            Ok(_) => panic!(
+                "reopening through `..` must not return a handle before the parent sync succeeds"
+            ),
+            Err(error) => assert_eq!(error.code(), "infinity/store"),
+        }
+        clear_next_sync_dir_failure();
+        let before_calls = sync_dir_calls();
+        let before_paths = sync_dir_paths().len();
+        let _store = Store::open(&alias).expect("reopening through `..` must succeed");
+        assert_eq!(
+            sync_dir_calls() - before_calls,
+            1,
+            "reopening must sync its parent exactly once"
+        );
+        let synced = &sync_dir_paths()[before_paths..];
+        assert_eq!(synced.len(), 1, "exactly one directory sync");
+        let expected = std::fs::canonicalize(missing.parent().expect("the store has a parent"))
+            .expect("canonicalize the expected parent");
+        assert_eq!(
+            synced[0], expected,
+            "the reopen must sync the root's actual parent, not `child`"
+        );
+        let wrong = std::fs::canonicalize(&child).expect("canonicalize the child");
+        assert_ne!(synced[0], wrong, "the reopen must not sync `child`");
+    }
+
+    /// R2-INF-STORE-03 round 3 (MEDIUM): `Store::open(".")` from
+    /// inside the store directory must sync the directory that
+    /// holds the store's entry -- the store's parent -- not the
+    /// store itself. The round-2 lexical helper returned `"."`
+    /// for this case, syncing the store instead of its parent.
+    /// The working directory is process-global, so the change is
+    /// held only for the open calls and restored by the guard even
+    /// on panic; no test in this crate reads the working directory
+    /// (verified: no `current_dir` use in `src` or `tests`, and no
+    /// relative-path file opens there), and the window is two
+    /// `Store::open` calls.
+    #[test]
+    fn reopening_through_dot_syncs_the_actual_parent() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store_path = directory.path().join("store");
+        clear_next_sync_dir_failure();
+        fail_next_sync_dir();
+        let error =
+            Store::open(&store_path).expect_err("a failed parent sync must fail the creation");
+        assert_eq!(error.code(), "infinity/store");
+        assert!(
+            store_path.is_dir(),
+            "the failed creation leaves the new root behind"
+        );
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let cwd = std::env::current_dir().expect("read the working directory");
+        let _restore = RestoreCwd(cwd);
+        std::env::set_current_dir(&store_path).expect("enter the store directory");
+        fail_next_sync_dir();
+        match Store::open(".") {
+            Ok(_) => panic!(
+                "reopening through `.` must not return a handle before the parent sync succeeds"
+            ),
+            Err(error) => assert_eq!(error.code(), "infinity/store"),
+        }
+        clear_next_sync_dir_failure();
+        let before_calls = sync_dir_calls();
+        let before_paths = sync_dir_paths().len();
+        let _store = Store::open(".").expect("reopening through `.` must succeed");
+        assert_eq!(
+            sync_dir_calls() - before_calls,
+            1,
+            "reopening must sync its parent exactly once"
+        );
+        let synced = &sync_dir_paths()[before_paths..];
+        assert_eq!(synced.len(), 1, "exactly one directory sync");
+        let expected =
+            std::fs::canonicalize(directory.path()).expect("canonicalize the expected parent");
+        assert_eq!(
+            synced[0], expected,
+            "the reopen must sync the store's actual parent, not the store itself"
+        );
+        let wrong = std::fs::canonicalize(&store_path).expect("canonicalize the store");
+        assert_ne!(
+            synced[0], wrong,
+            "the reopen must not sync the store itself"
         );
     }
 }

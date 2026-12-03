@@ -39,7 +39,10 @@ Store::len() / Store::try_len()
   parent, which is what persists the new directory's own entry, and
   reopening an existing writable root syncs its parent too, so a root
   left behind by a failed creation is persisted before the handle is
-  returned (R2-INF-STORE-03 round 2).
+  returned (R2-INF-STORE-03 round 2). The parent is the canonical
+  root's parent, so a root opened through a `.` or `..` alias syncs
+  the directory that actually holds the root's entry
+  (R2-INF-STORE-03 round 3).
   Every write re-checks the root after the scratch file is created and before
   any byte is written, and again before the commit: a root swapped in either
   window is refused and the write fails with `infinity/store`

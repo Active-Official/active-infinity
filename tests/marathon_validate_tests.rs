@@ -674,6 +674,69 @@ fn a_reversed_min_max_constraint_is_refused() {
     assert!(error.to_string().contains("min bound"), "{error}");
 }
 
+/// R2-INF-VAL-01: enum-constraint items must be in canonical (sorted) order,
+/// mirroring the type-enum check (`unsorted_enum_members_are_refused`).
+/// The encoder sorts the items, so an unsorted image re-encodes to different
+/// bytes (and a different content hash) while decoding to the same module.
+#[test]
+fn unsorted_enum_constraint_items_are_refused() {
+    use active_infinity::{Constraint, Inode};
+
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Int(5));
+    let constrained = module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::Enum(vec!["alpha".to_string(), "beta".to_string()]),
+    });
+    module.set_root(Some(constrained));
+    let mut bytes = encode(&module).expect("encode");
+    // The two enum items are the only aux entries, in text order. Swapping
+    // their string ids makes the items [beta, alpha].
+    swap_aux_values(&mut bytes, 0, 1);
+    rehash_in_place(&mut bytes);
+    // The structural check must refuse the unsorted items. The default path
+    // already refuses via the INF-02 canonicality proof
+    // (`infinity/not-canonical`), so the regression pins the lenient path
+    // (`verify_canonical: false`), where the defect is live: pre-fix this
+    // validates `Ok((2, 2, 344))` and decodes to `Enum(["beta", "alpha"])`,
+    // which re-encodes to different bytes than the input.
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let error =
+        validate_with(&bytes, lenient).expect_err("an unsorted enum constraint is not canonical");
+    assert_eq!(error.code(), "infinity/node", "{error}");
+    assert!(error.to_string().contains("canonical order"), "{error}");
+    // The default path must now report the precise structural fault, not
+    // the generic canonicality-proof failure.
+    let error = validate(&bytes).expect_err("an unsorted enum constraint is refused");
+    assert_eq!(error.code(), "infinity/node", "{error}");
+    assert!(error.to_string().contains("canonical order"), "{error}");
+}
+
+/// R2-INF-VAL-01: duplicates are preserved by the encoder, so the sortedness
+/// check uses `>` (not `>=`): two identical items must still validate.
+#[test]
+fn duplicate_enum_constraint_items_still_validate() {
+    use active_infinity::{Constraint, Inode};
+
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Int(5));
+    let constrained = module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::Enum(vec!["alpha".to_string(), "alpha".to_string()]),
+    });
+    module.set_root(Some(constrained));
+    let bytes = encode(&module).expect("encode");
+    validate(&bytes).expect("duplicate enum items must validate");
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    validate_with(&bytes, lenient).expect("duplicate enum items must validate (lenient)");
+}
+
 /// A forged self-loop with out-of-range endpoints is a forged edge, not a
 /// graph property: a caller that alerts on `infinity/edge` must see it.
 #[test]

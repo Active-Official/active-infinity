@@ -359,6 +359,109 @@ fn a_failed_apply_end_discards_its_pending_deltas() {
     );
 }
 
+/// R2-INF-STR-02 round 2: the round-1 fix cleared the failed generation's
+/// pending ops and byte accounting in the apply-failure arm, but `push()`'s
+/// outer error rollback restored both byte counters to their failed-generation
+/// values, leaving no pending ops while retaining their accounting. A later
+/// valid `Delta` then failed with `infinity/limit` under tight limits, and
+/// refused frames preserved the stale snapshots, so the decoder could never
+/// take a live update without being recreated. The outer rollback now
+/// preserves the zeroed counters on the intentional-consumption path (the
+/// sequence/frame counters are still restored, and wrong-hash / ordinary
+/// frame failures still restore the full snapshot — see
+/// `a_failed_incremental_end_keeps_its_pending_deltas`).
+///
+/// The limits are tuned so the retry fits ONLY when BOTH counters are zero
+/// (measured 2026-12-03 against this tree: base image 416, bad `PutNode`
+/// payload 277, its decoded charge 136, `size_of::<DeltaOp>()` 144, retry
+/// `PutNode` payload 277, its decoded charge 136). With
+/// `max_total_bytes = 512`: the base fits (floor 416); the bad `Delta` fits
+/// (pre-check 144+277=421, post-check 136+277=413); the zeroed retry fits
+/// (pre 144, post 413); stale decoded bytes alone break the retry
+/// (pre-check 144+277+136=557, post-check 272+277=549); stale delta bytes
+/// alone break it (pre-check 144+277+277=698, post-check 136+554=690). The
+/// `pending_decoded_bytes` assertion covers the decoded counter directly;
+/// the retry covers `pending_delta_bytes`, which has no public accessor.
+#[test]
+fn a_failed_apply_end_zeroes_its_byte_accounting() {
+    let base = base_module();
+    let frames = encode_stream(&base, 4096).expect("frames");
+    let n = frames.len() as u64;
+
+    // Same bad generation as the round-1 test: a valid fragment, but a
+    // target node that does not exist in the base.
+    let mut fragment = InfinityModule::new();
+    let leaf = fragment.push(Inode::Int(7));
+    fragment.set_root(Some(leaf));
+    let fragment_image = encode(&fragment).expect("fragment image");
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&1u32.to_le_bytes());
+    bad_payload.push(1); // PutNode
+    bad_payload.extend_from_slice(&9999u32.to_le_bytes()); // no such target
+    bad_payload.extend_from_slice(&(fragment_image.len() as u32).to_le_bytes());
+    bad_payload.extend_from_slice(&fragment_image);
+    let bad_delta = Frame::new(FrameKind::Delta, n, bad_payload);
+    // The End payload is never read: apply fails before the size/hash checks.
+    let bad_end = Frame::new(FrameKind::End, n + 1, vec![0u8; 40]);
+
+    // The retry reuses the same fragment against a target that EXISTS, so
+    // the only difference from the bad generation is the target node.
+    let ops = vec![DeltaOp::PutNode {
+        target: NodeId(0),
+        fragment: Box::new(fragment),
+    }];
+    let mut encoder = StreamEncoder::new(&base, 4096).expect("encoder");
+    encoder.push_delta(&base, &ops).expect("delta");
+    let delta_frames = encoder.frames();
+    let good_delta = delta_frames[n as usize].clone();
+    let good_end = delta_frames[n as usize + 1].clone();
+    assert_eq!(good_delta.kind, FrameKind::Delta);
+    assert_eq!(good_end.kind, FrameKind::End);
+
+    let limits = active_infinity::Limits {
+        max_total_bytes: 512,
+        ..active_infinity::Limits::default()
+    };
+    let mut decoder = StreamDecoder::new().with_limits(limits);
+    for frame in &frames {
+        decoder.push(frame).expect("base frame");
+    }
+    decoder
+        .push(&bad_delta)
+        .expect("the bad delta frame decodes fine");
+    let error = decoder
+        .push(&bad_end)
+        .expect_err("apply must fail: target missing");
+    assert_eq!(error.code(), "infinity/stream-delta", "{error}");
+
+    // The reviewer's missing assertion: immediately after the failed apply,
+    // the decoded-byte accounting is zero — the failed generation consumed it.
+    assert_eq!(
+        decoder.pending_decoded_bytes(),
+        0,
+        "a failed apply left stale decoded-byte accounting behind"
+    );
+
+    // And a fresh, valid generation on the SAME decoder must now succeed
+    // under these limits: it fits only when BOTH byte counters are zero, so
+    // this also proves pending_delta_bytes (which has no public accessor).
+    // Re-sequence behind the failed End: push() rolled the expected sequence
+    // back to n + 1 when the End failed.
+    let good_delta = Frame::new(FrameKind::Delta, n + 1, good_delta.payload.clone());
+    let good_end = Frame::new(FrameKind::End, n + 2, good_end.payload.clone());
+    decoder
+        .push(&good_delta)
+        .expect("a fresh delta is accepted");
+    decoder
+        .push(&good_end)
+        .expect("the fresh End applies on the same decoder");
+    let streamed = decoder.finish().expect("finish");
+    assert!(
+        matches!(streamed.module.nodes()[0], Inode::Int(7)),
+        "the recovered generation replaced node 0 with the fragment root"
+    );
+}
+
 #[test]
 fn a_dangling_annotation_expression_is_a_stream_delta() {
     let base = base_module();

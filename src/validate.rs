@@ -1937,6 +1937,7 @@ impl<'a> Validated<'a> {
                     }
                     let mut seen_kinds = Vec::new();
                     let mut bounds: Option<(i64, i64)> = None;
+                    let mut previous_enum: Option<&str> = None;
                     for offset in rec.b..rec.b + rec.c {
                         if let Some(used) = aux_used.get_mut(offset as usize) {
                             if *used {
@@ -1967,8 +1968,24 @@ impl<'a> Validated<'a> {
                                     bounds = Some((min, bound));
                                 }
                             }
-                            crate::layout::AUX_CONSTRAINT_ENUM_ITEM
-                            | crate::layout::AUX_CONSTRAINT_PATTERN
+                            crate::layout::AUX_CONSTRAINT_ENUM_ITEM => {
+                                // Canonicalization sorts an enum constraint's
+                                // items by their text, so an unsorted pair
+                                // would validate and then re-encode to a
+                                // different image.
+                                let item = self.string(value)?;
+                                if let Some(previous) = previous_enum {
+                                    if previous > item {
+                                        return Err(Error::Node {
+                                            id: index,
+                                            reason:
+                                                "enum constraint items are not in canonical order",
+                                        });
+                                    }
+                                }
+                                previous_enum = Some(item);
+                            }
+                            crate::layout::AUX_CONSTRAINT_PATTERN
                             | crate::layout::AUX_CONSTRAINT_CUSTOM => string(value)?,
                             _ => {
                                 return Err(Error::Node {

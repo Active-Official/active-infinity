@@ -92,7 +92,7 @@ A **fragment** is a complete canonical `AINF` image. Its node 0 (its root, or it
 first node when rootless) is the payload:
 
 - `PutNode` merges the fragment's nodes into the module and replaces the
-  target's content with the fragment root's content.
+  target's content with the fragment payload's (node 0's) content.
 
 Tag `2` (`PushNode`) was specified but retired before release: appending a
 fragment without a name produces nodes no root reaches, which canonicalization

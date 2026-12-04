@@ -1134,6 +1134,10 @@ pub struct StreamDecoder {
     generation_work: u64,
     /// Decoded bytes held by pending `PutNode` fragments.
     pending_decoded_bytes: u64,
+    /// Set when an incremental `End` failed at apply (R2-INF-STR-02 round 2):
+    /// the failed generation intentionally consumed its pending ops and byte
+    /// accounting, and `push`'s error rollback must not restore them.
+    failed_generation_consumed: bool,
     /// Set when the work ceiling fired; every later frame is refused without
     /// doing the work again.
     generation_stopped: bool,
@@ -1177,6 +1181,7 @@ impl StreamDecoder {
             pending_delta_bytes: 0,
             generation_work: 0,
             pending_decoded_bytes: 0,
+            failed_generation_consumed: false,
             generation_stopped: false,
             frames: 0,
             partial: Vec::new(),
@@ -1357,11 +1362,15 @@ impl StreamDecoder {
     ///
     /// A frame that fails semantic validation leaves the decoder exactly as it
     /// was: the sequence counter, the frame counter and any partially decoded
-    /// deltas are restored, so the caller can fix the input and retry. A
-    /// sequence mismatch is an ordinary semantic fault, not a fatal one: it
-    /// rolls back like any other, and the corrected frame is accepted with
-    /// its original sequence number (INF-L11(e) — the old "fatal, reopen
-    /// the stream" wording contradicted the rollback above it).
+    /// deltas are restored, so the caller can fix the input and retry. The one
+    /// exception is a failed incremental generation (R2-INF-STR-02): its
+    /// pending ops and byte accounting were intentionally consumed, so the
+    /// rollback preserves the zeroed counters and restores only the
+    /// sequence/frame counters. A sequence mismatch is an ordinary semantic
+    /// fault, not a fatal one: it rolls back like any other, and the corrected
+    /// frame is accepted with its original sequence number (INF-L11(e) — the
+    /// old "fatal, reopen the stream" wording contradicted the rollback above
+    /// it).
     pub fn push(&mut self, frame: &Frame) -> Result<()> {
         if frame.sequence != self.expected {
             return Err(Error::StreamSequence {
@@ -1384,9 +1393,19 @@ impl StreamDecoder {
             Err(error) => {
                 self.expected = expected_before;
                 self.frames = frames_before;
-                self.pending_deltas.truncate(deltas_before);
-                self.pending_delta_bytes = bytes_before;
-                self.pending_decoded_bytes = decoded_before;
+                if self.failed_generation_consumed {
+                    // R2-INF-STR-02 round 2: the failed generation
+                    // intentionally consumed its pending ops and byte
+                    // accounting; preserve the zeroed counters and restore
+                    // only the sequence/frame counters above. A wrong-hash
+                    // `End` or any ordinary frame failure takes the snapshot
+                    // restoration below instead.
+                    self.failed_generation_consumed = false;
+                } else {
+                    self.pending_deltas.truncate(deltas_before);
+                    self.pending_delta_bytes = bytes_before;
+                    self.pending_decoded_bytes = decoded_before;
+                }
                 Err(error)
             }
         }
@@ -1726,6 +1745,12 @@ impl StreamDecoder {
                                 self.pending_deltas.clear();
                                 self.pending_delta_bytes = 0;
                                 self.pending_decoded_bytes = 0;
+                                // R2-INF-STR-02 round 2: tell `push`'s outer
+                                // rollback that this consumption was
+                                // intentional, so it preserves the zeroed
+                                // counters instead of restoring the
+                                // failed-generation snapshot.
+                                self.failed_generation_consumed = true;
                                 return Err(delta_fault(error));
                             }
                         };

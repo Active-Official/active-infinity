@@ -939,14 +939,18 @@ pub(crate) fn merge_fragment_with_limits(
     fragment: &InfinityModule,
     limits: crate::layout::Limits,
 ) -> Result<NodeId> {
-    // A rootless fragment is refused before anything is pushed: the merge
-    // is fail-atomic (INF-14 — the old code pushed the fragment first and
-    // only then discovered the missing root, leaving the arena mutated on
-    // the error path; the clone-then-swap callers contained it, but a
-    // direct caller did not).
+    // The fragment payload is its node 0: its root when it has one, its
+    // first node when rootless (spec section 3; `DeltaOp::PutNode`'s
+    // rustdoc says the same). A fragment with no nodes at all has no
+    // payload and is refused before anything is pushed, so the merge
+    // stays fail-atomic (INF-14 — the old code pushed the fragment first
+    // and only then discovered the missing root, leaving the arena
+    // mutated on the error path; the clone-then-swap callers contained
+    // it, but a direct caller did not).
     let fragment_root = fragment
         .root()
-        .ok_or(Error::StreamDelta("fragment has no root"))?;
+        .or_else(|| fragment.get(NodeId(0)).map(|_| NodeId(0)))
+        .ok_or(Error::StreamDelta("fragment has no nodes"))?;
     // Import only the nodes the graft can ever reach: the fragment root's
     // cone plus the cones of the fragment's annotation subjects and
     // constraint expressions (annotations are roots, so their subjects

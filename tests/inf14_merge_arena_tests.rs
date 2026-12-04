@@ -265,16 +265,17 @@ fn inf14_prune_drops_unannotated_replaced_nodes_and_keeps_annotated_ones() {
     validate(&image).expect("validate");
 }
 
-/// A fragment without a root is refused with `infinity/stream-delta`
-/// (marathon behaviour, unchanged) and the base is untouched: the root
-/// check now runs before anything is pushed, so the merge is fail-atomic
-/// even without the caller's clone-then-swap.
+/// A fragment with no nodes at all is refused with `infinity/stream-delta`
+/// and the base is untouched: the empty check runs before anything is
+/// pushed, so the merge is fail-atomic even without the caller's
+/// clone-then-swap (STR-03: a non-empty rootless fragment is no longer the
+/// refused shape - its node 0 is the payload, per spec section 3 - so the
+/// atomicity pin moves to the shape that is genuinely unusable).
 #[test]
-fn inf14_rootless_fragment_is_refused_without_mutating_the_base() {
+fn inf14_empty_fragment_is_refused_without_mutating_the_base() {
     let (base, target) = base();
-    let mut frag = InfinityModule::new();
-    let _leaf = frag.push(Inode::Int(7));
-    let error = apply_delta(&base, &[putnode(target, frag)]).expect_err("rootless fragment");
+    let frag = InfinityModule::new();
+    let error = apply_delta(&base, &[putnode(target, frag)]).expect_err("empty fragment");
     assert_eq!(error.code(), "infinity/stream-delta", "{error:?}");
     assert_eq!(base.node_count(), 2);
 }

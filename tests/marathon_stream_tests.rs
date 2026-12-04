@@ -127,15 +127,83 @@ fn a_refused_delta_restores_the_decoded_byte_charge() {
 }
 
 #[test]
-fn a_fragment_without_a_root_is_refused() {
+fn a_rootless_fragment_places_its_first_node() {
+    // Spec section 3: a fragment's node 0 (its root, or its first node when
+    // rootless) is the payload. A rootless fragment therefore places its
+    // first node; it is not refused: the target takes the node-0 content.
+    // The decoded base is root-first (canonical order), so the target is
+    // resolved by content, not assumed to be NodeId(0): NodeId(0) is the
+    // root table itself.
     let base = base_module();
+    let target = base
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Str(text) if text.as_str() == "gateway"))
+        .map(|index| NodeId(index as u32))
+        .expect("the base holds the gateway name node");
     let mut fragment = InfinityModule::new();
     let _leaf = fragment.push(Inode::Int(7));
+    let ops = vec![DeltaOp::PutNode {
+        target,
+        fragment: Box::new(fragment),
+    }];
+    let out = apply_delta(&base, &ops).expect("a rootless fragment places its first node");
+    // The target was the root table's "name" field (Str("gateway")); it now
+    // holds the fragment's node 0 (Int(7)), and the old content is gone.
+    let placed = out
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Int(7)))
+        .expect("the target holds the fragment's first node");
+    let placed = NodeId(placed as u32);
+    let port = out
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Int(8080)))
+        .map(|index| NodeId(index as u32))
+        .expect("the port node survives");
+    assert!(
+        matches!(
+            out.get(out.root().expect("root")),
+            Some(Inode::Table { fields })
+                if fields.iter().any(|(name, id)| name.as_str() == "name" && *id == placed)
+        ),
+        "the root table's name field points at the placed node"
+    );
+    assert!(
+        matches!(
+            out.get(out.root().expect("root")),
+            Some(Inode::Table { fields })
+                if fields.iter().any(|(name, id)| name.as_str() == "port" && *id == port)
+        ),
+        "the root table's port field is untouched"
+    );
+    assert!(
+        !out.nodes()
+            .iter()
+            .any(|node| matches!(node, Inode::Str(text) if text.as_str() == "gateway")),
+        "the old target content is gone, not duplicated"
+    );
+    assert_eq!(
+        out.node_count(),
+        3,
+        "the imported copy is pruned after the move"
+    );
+    let image = encode(&out).expect("encode");
+    active_infinity::validate(&image).expect("validate");
+}
+
+#[test]
+fn an_empty_fragment_is_refused() {
+    // A fragment with no nodes at all has no payload (no node 0 to fall back
+    // to) and is still refused at the merge boundary.
+    let base = base_module();
+    let fragment = InfinityModule::new();
     let ops = vec![DeltaOp::PutNode {
         target: NodeId(0),
         fragment: Box::new(fragment),
     }];
-    let error = apply_delta(&base, &ops).expect_err("a rootless fragment cannot be placed");
+    let error = apply_delta(&base, &ops).expect_err("an empty fragment cannot be placed");
     assert_eq!(error.code(), "infinity/stream-delta", "{error:?}");
 }
 

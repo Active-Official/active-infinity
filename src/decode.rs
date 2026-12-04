@@ -868,6 +868,11 @@ pub fn decode_provenance(bytes: &[u8]) -> Result<Option<Provenance>> {
 /// Binding tuples are charged the same way (CAND-R2-INF-DEC-03-R3-F3-R1-L4):
 /// an image whose binding table pushes the total over the budget is refused
 /// here even though this accessor never materialises a binding tuple.
+///
+/// The returned provenance is redacted against the module's secrets
+/// (R2-INF-VAL-03), on the default and the lenient path alike: a secret
+/// literal in a provenance string is replaced by the `***SECRET***`
+/// marker, the same marker `prepare` substitutes at encode time.
 pub fn decode_provenance_with(bytes: &[u8], opts: DecodeOpts) -> Result<Option<Provenance>> {
     // One validation pass: `Validated::new` already runs the full wire check, so a
     // preceding `validate` would double the work on untrusted bytes.

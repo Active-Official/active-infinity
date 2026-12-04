@@ -388,6 +388,114 @@ fn a_dangling_provenance_string_is_a_provenance_fault() {
     assert_eq!(error.code(), "infinity/provenance", "{error:?}");
 }
 
+/// R2-INF-VAL-03: `decode_provenance` must not return an unredacted secret
+/// from a non-canonical image on the lenient path.
+///
+/// A provenance entry's value is a string id, so surgery can repoint it at
+/// any string in the public heap -- including a string that contains a
+/// secret literal. The default path already refuses the forged image (the
+/// INF-02 canonicality proof), but the lenient path used to hand the
+/// carrier text back verbatim, exposing the secret through a metadata
+/// accessor. The fix redacts `Validated::provenance()` against the
+/// module's secrets, so the lenient path returns the `***SECRET***`
+/// marker instead of the secret.
+///
+/// The carrier contains the secret as a substring ("xxTOPSECRET-VALUExx"):
+/// a `Str` that EQUALS the whole secret no longer encodes (CANON-02
+/// `reject_secrets_in_labels` refuses a whole secret stored as a public
+/// string-heap entry), so the audit's whole-secret probe shape cannot be
+/// used here.
+#[test]
+fn lenient_provenance_must_not_return_a_secret_verbatim() {
+    use active_infinity::decode::{decode_provenance, decode_provenance_with};
+    use active_infinity::{ProvEntry, ProvValue, Provenance, Validated};
+
+    const SECRET: &str = "TOPSECRET-VALUE";
+    const CARRIER: &str = "xxTOPSECRET-VALUExx";
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SECRET.into()));
+    let carrier = module.push(Inode::Str(CARRIER.to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("carrier".to_string(), carrier),
+            ("secret".to_string(), secret),
+        ],
+    });
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: Some("marathon".to_string()),
+        timestamp_ms: 1,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: vec![ProvEntry {
+            key: "run".to_string(),
+            value: ProvValue::Text("hello".to_string()),
+        }],
+    }));
+    let mut bytes = encode(&module).expect("encode");
+    // The unforged image is canonical: the default path reads its
+    // provenance unchanged, which pins that the fix does not redact
+    // honest provenance.
+    let clean = decode_provenance(&bytes)
+        .expect("default decode_provenance of the unforged image")
+        .expect("provenance present");
+    assert_eq!(clean.producer.as_deref(), Some("marathon"));
+    assert_eq!(clean.entries.len(), 1);
+    assert!(
+        matches!(&clean.entries[0].value, ProvValue::Text(text) if text.as_str() == "hello"),
+        "honest provenance must round-trip unchanged: {:?}",
+        clean.entries[0].value
+    );
+    // The carrier's string id: scan the string heap of the unforged image.
+    let validated = Validated::new(&bytes, lenient).expect("lenient validate");
+    let strings = validated.span(Section::Strings).count;
+    let mut carrier_id = None;
+    for id in 0..strings {
+        if validated.string(id).expect("string") == CARRIER {
+            carrier_id = Some(id);
+            break;
+        }
+    }
+    let carrier_id = carrier_id.expect("carrier string id");
+    // Surgery: entry 0's value string id lives at prov_off + 96 + 8
+    // (96-byte header; kind +0, key +4, value a +8, reserved b +12).
+    let prov_off = Header::parse(&bytes)
+        .expect("header")
+        .span(Section::Provenance)
+        .offset as usize;
+    bytes[prov_off + 96 + 8..prov_off + 96 + 12].copy_from_slice(&carrier_id.to_le_bytes());
+    rewrite_hash(&mut bytes);
+    // The default path still refuses the forged image (INF-02): pin it so
+    // a future change cannot silently reopen the default path.
+    let error = decode_provenance(&bytes)
+        .expect_err("default decode_provenance must refuse the forged image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error:?}");
+    // The lenient path must not expose the secret: the entry is redacted
+    // to the `***SECRET***` marker (R2-INF-VAL-03 fix).
+    let forged = decode_provenance_with(&bytes, lenient)
+        .expect("lenient decode_provenance of the forged image")
+        .expect("provenance present");
+    assert_eq!(forged.entries.len(), 1);
+    let text = match &forged.entries[0].value {
+        ProvValue::Text(text) => text,
+        other => panic!("entry 0 must stay Text, got {other:?}"),
+    };
+    assert!(
+        !text.contains(SECRET),
+        "lenient provenance exposed the secret verbatim: {text:?}"
+    );
+    assert!(
+        text.contains("***SECRET***"),
+        "the carrier must redact to the marker, got {text:?}"
+    );
+}
+
 #[test]
 fn an_empty_module_with_a_dangling_root_is_refused() {
     // Zero nodes and a root word that names node 0: the image used to validate and

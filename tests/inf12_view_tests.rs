@@ -22,7 +22,13 @@
 //! (`InfinityView::with_opts` with `verify_canonical: false`) stays
 //! available for trusted/migration callers — the same deliberate,
 //! auditable opt-out INF-02 documents for `decode` — and is pinned here
-//! so the fix does not silently remove it.
+//! so the fix does not silently remove it. VAL-03 (row 492, option (b))
+//! retired one aspect of that opt-out: the lenient view no longer returns
+//! raw provenance — `Validated::provenance()` now redacts against the
+//! module's secrets for every caller, including the lenient path, because
+//! a secret leak is a security defect. The opt-out itself (getting a view
+//! over a non-canonical image) is preserved; only the raw-provenance
+//! aspect is gone.
 //!
 //! The surgery is W4's, unchanged: a 12-char `*`-prefixed secret
 //! (`*s3cr3t-val*`, exactly `len("***SECRET***")`) so the restored copy
@@ -159,15 +165,24 @@ fn inf12_view_new_refuses_secret_provenance_image() {
 }
 
 #[test]
-fn inf12_lenient_view_opt_out_still_reads_raw_provenance() {
+fn inf12_lenient_view_opt_out_still_works_but_provenance_is_redacted() {
     let (_, patched) = secret_provenance_images();
-    // Pin: the explicit lenient path is unchanged by the fix. A caller that
-    // deliberately opts out of the canonical proof (`with_opts` with
-    // `verify_canonical: false`) still gets a view, and that view still
-    // reports the stored entries verbatim — the caller owns redaction there
-    // and must use `interop::provenance_json` for output that leaves the
-    // process. This is the deliberate, auditable opt-out INF-02 documents
-    // for `decode`, not a second default.
+    // Pin (VAL-03, row 492, option (b)): the explicit lenient path still
+    // works — a caller that deliberately opts out of the canonical proof
+    // (`with_opts` with `verify_canonical: false`) still gets a view over
+    // a non-canonical image — but that view no longer reports the stored
+    // entries verbatim. The old behaviour was raw provenance on the
+    // lenient path ("the caller owns redaction there"); it changed because
+    // `Validated::provenance()` now redacts against the module's secrets
+    // for every caller, including the lenient path: a secret leak through
+    // provenance is a security defect, not a feature to preserve, and
+    // opting out of the canonical proof does not mean opting out of
+    // redaction — those are separate concerns. Migration/repair need
+    // provenance data, not raw secrets (secrets are available from the
+    // secret heap if needed), and "caller owns redaction" is a weak
+    // guarantee — if any caller forgets, the secret leaks — so the
+    // redaction happens at the source. The opt-out itself is preserved;
+    // only the raw-provenance aspect is retired.
     let lenient = DecodeOpts {
         verify_canonical: false,
         ..DecodeOpts::default()
@@ -175,8 +190,15 @@ fn inf12_lenient_view_opt_out_still_reads_raw_provenance() {
     let view = InfinityView::with_opts(&patched, lenient).expect("lenient view");
     let entries = view.provenance_entries().expect("provenance entries");
     assert!(
-        entries_leak_secret(&entries),
-        "the explicit lenient view still exposes the stored secret verbatim"
+        !entries_leak_secret(&entries),
+        "the explicit lenient view must not expose the secret through provenance_entries"
     );
-    println!("INF-12 lenient with_opts view provenance_entries() returns secret verbatim: true");
+    assert!(
+        entries.iter().any(|(_, entry)| match &entry.value {
+            ProvValue::Text(text) => text.contains(SECRET_MARKER),
+            _ => false,
+        }),
+        "the lenient view must report the redaction marker, got {entries:?}"
+    );
+    println!("INF-12 lenient with_opts view provenance_entries() redacts the secret, marker present: true");
 }

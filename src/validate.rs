@@ -743,6 +743,17 @@ impl<'a> Validated<'a> {
     }
 
     /// Parse the provenance block.
+    ///
+    /// The returned text is redacted against the module's secrets
+    /// (R2-INF-VAL-03): a provenance entry's value is a string id, so on a
+    /// merely-validated (non-canonical) image it can point at any string in
+    /// the public heap -- including a string that contains a secret
+    /// literal. The default path already refuses such an image (INF-02),
+    /// but a leniently validated image reaches this accessor, so the
+    /// redaction happens here, for every caller, using the same
+    /// `***SECRET***` marker `prepare` substitutes at encode time. A
+    /// canonical image is unaffected: its provenance was already redacted
+    /// at encode time, so the redaction is a no-op there.
     pub fn provenance(&self) -> Result<Option<Provenance>> {
         let len = self.header.span(Section::Provenance).count as usize;
         if len == 0 {
@@ -852,14 +863,59 @@ impl<'a> Validated<'a> {
         if PROV_HEADER_SIZE + count as usize * PROV_ENTRY_SIZE != block.len() {
             return Err(Error::Provenance("trailing bytes in provenance block"));
         }
-        Ok(Some(Provenance {
+        let provenance = Provenance {
             producer,
             timestamp_ms,
             model,
             tool,
             parent,
             entries,
-        }))
+        };
+        Ok(Some(self.redact_provenance(provenance)?))
+    }
+
+    /// Redact provenance text against the module's secrets (R2-INF-VAL-03).
+    ///
+    /// Mirrors the encode-time `redact_provenance` in `canonical.rs`:
+    /// producer, model, tool, entry keys and `Text` values are passed
+    /// through `crate::canonical::redact_text`, so a secret literal -- or a
+    /// string that contains one -- is replaced by the `***SECRET***`
+    /// marker. Hash, `Int` and `Flag` values carry no text and are left
+    /// alone, as is the parent hash.
+    ///
+    /// Secrets are raw bytes: one that is not valid UTF-8 is skipped, which
+    /// is sound because a byte sequence that is not valid UTF-8 cannot
+    /// occur inside valid UTF-8 provenance text. A secret that cannot be
+    /// read is a broken `Validated` invariant, so it fails closed instead
+    /// of being silently skipped.
+    fn redact_provenance(&self, mut provenance: Provenance) -> Result<Provenance> {
+        let count = self.header.span(Section::Secrets).count;
+        if count == 0 {
+            return Ok(provenance);
+        }
+        let mut secrets = Vec::new();
+        for id in 0..count {
+            let bytes = self.secret(id)?;
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                if !text.is_empty() {
+                    secrets.push(text.to_string());
+                }
+            }
+        }
+        if secrets.is_empty() {
+            return Ok(provenance);
+        }
+        let redact = |text: &str| crate::canonical::redact_text(text, &secrets);
+        provenance.producer = provenance.producer.map(|text| redact(&text));
+        provenance.model = provenance.model.map(|text| redact(&text));
+        provenance.tool = provenance.tool.map(|text| redact(&text));
+        for entry in &mut provenance.entries {
+            entry.key = redact(&entry.key);
+            if let ProvValue::Text(text) = &entry.value {
+                entry.value = ProvValue::Text(redact(text));
+            }
+        }
+        Ok(provenance)
     }
 
     /// Bytes `provenance()` would clone as owned strings, without cloning

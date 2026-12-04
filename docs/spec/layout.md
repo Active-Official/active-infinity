@@ -794,6 +794,20 @@ canonical image reproduces it byte for byte:
    edge table exactly (`infinity/edge`).
 8. **Lay out.** Sections in §2 order, zero padding, then hash.
 
+Byte-level, not text-level (R2-INF-CANON-04). Canonicality is defined over
+the exact UTF-8 bytes of every string: strings are compared, sorted and
+hashed as bytes, and nothing anywhere in the pipeline normalises text --
+no NFC/NFD handling in `normalize()`, the string heap, or the interop
+boundary (`from_active_source`). Two modules whose only difference is the
+Unicode normalisation form of a string -- NFC `é` (U+00E9) vs NFD `e` +
+U+0301, canonically equivalent under Unicode -- therefore encode to
+different bytes and different content hashes, and each form round-trips
+in its own form. Text-level identity (dedup, caching, cross-platform
+identity where input arrives in different normalisation forms, e.g.
+macOS filenames or user input) does not hold unless the producer
+normalises to one form before encoding; that normalisation is the
+producer's job, not the encoder's.
+
 Consequences, all tested:
 
 - logically equal modules have identical bytes and identical hashes;
@@ -803,6 +817,9 @@ Consequences, all tested:
   exception — it is non-canonical and re-encoding is refused (§1.2);
 - every node in a valid image is reachable from a root (`infinity/node`,
   reason `unreachable node`).
+- two modules differing only in the Unicode normalisation form of a
+  string (NFC vs NFD) have different bytes and different content hashes;
+  each form round-trips in its own form (R2-INF-CANON-04).
 
 ### 6.1 Proving canonical form
 

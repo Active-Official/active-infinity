@@ -78,8 +78,8 @@ impl<'a> InfinityView<'a> {
     /// of a secret through this constructor. A caller that must read a
     /// trusted non-canonical image (migration, repair) opts out
     /// explicitly with [`InfinityView::with_opts`] and
-    /// `verify_canonical: false` — and then owns redaction (see
-    /// `provenance_entries()`).
+    /// `verify_canonical: false` — and then still gets redacted
+    /// provenance, because `provenance()` redacts on read (R2-INF-VAL-03).
     pub fn new(buf: &'a [u8], limits: crate::layout::Limits) -> Result<Self> {
         let opts = DecodeOpts {
             limits,
@@ -161,15 +161,17 @@ impl<'a> InfinityView<'a> {
         Ok(out)
     }
 
-    /// The stored provenance block, verbatim: this is the raw accessor.
+    /// The stored provenance block, redacted against the module's secrets.
     ///
     /// For a view built by [`InfinityView::new`] the image is canonical,
     /// so the block was redacted against the module's secrets at encode
     /// time. For a leniently built view ([`InfinityView::with_opts`] with
     /// `verify_canonical: false`, or [`InfinityView::from_validated`]
-    /// over leniently validated bytes) it may carry unredacted
-    /// provenance — use `interop::provenance_json` for output that leaves
-    /// the process.
+    /// over leniently validated bytes) the block may still carry a secret
+    /// literal, so `Validated::provenance` redacts it on read
+    /// (R2-INF-VAL-03): a secret -- or a string containing one -- is
+    /// replaced by the `***SECRET***` marker, the same marker `prepare`
+    /// substitutes at encode time.
     pub fn provenance(&self) -> Result<Option<Provenance>> {
         self.validated.provenance()
     }
@@ -338,9 +340,9 @@ impl<'a> InfinityView<'a> {
     /// view (INF-12). A view built leniently —
     /// [`InfinityView::with_opts`] with `verify_canonical: false`, or
     /// [`InfinityView::from_validated`] over leniently validated bytes —
-    /// returns the stored entries as they are, and a caller that builds
-    /// such a view must use `interop::provenance_json` for output that
-    /// leaves the process.
+    /// returns the entries redacted on read instead (R2-INF-VAL-03): a
+    /// secret literal is replaced by the `***SECRET***` marker, so no
+    /// caller has to redact them by hand.
     pub fn provenance_entries(&self) -> Result<Vec<(String, ProvEntry)>> {
         Ok(self
             .validated

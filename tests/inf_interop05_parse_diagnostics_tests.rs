@@ -145,8 +145,10 @@ fn eval_type_error_carries_line_column_and_message() {
                 "the bridge drops source spans, so no position survives; got {error}"
             );
             assert_eq!(*column, 0, "got {error}");
+            // Local active-core names operand kinds, not literal values,
+            // in type errors; the bridge carries the message verbatim.
             assert_eq!(
-                message, "type error: unsupported binary op Add on \"text\" and 1",
+                message, "type error: unsupported binary op Add on string and number",
                 "got {error}"
             );
         }

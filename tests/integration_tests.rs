@@ -124,11 +124,17 @@ fn units_annotations_and_secrets_survive_the_binary_form() {
     let bytes = encode(&module).unwrap();
     let decoded = decode(&bytes).unwrap();
 
-    // Units: read_timeout is a Duration quantity in milliseconds.
+    // Units: local active-core parses `1500ms` as a DurationMs literal
+    // (not a Milliseconds quantity), and `25%` as a Percent quantity;
+    // both survive the binary form.
+    assert!(decoded
+        .nodes()
+        .iter()
+        .any(|node| matches!(node, Inode::DurationMs(1500))));
     assert!(decoded.nodes().iter().any(|node| matches!(
         node,
         Inode::Quantity {
-            unit: active_infinity::UnitTag::Milliseconds,
+            unit: active_infinity::UnitTag::Percent,
             ..
         }
     )));

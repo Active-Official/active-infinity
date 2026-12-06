@@ -22,8 +22,9 @@
 //! public surface: a secret-bearing module is still refused by
 //! `to_active_core` with exactly the same error as before the fix, in
 //! every position a secret can sit, and the refusal never carries the
-//! plaintext. The sibling `Blob` / `ContentAddressed` refusals and the
-//! plain-module control pin the arms around the fix.
+//! plaintext. The sibling `Blob` / `ContentAddressed` arms (which now
+//! lower 1:1, active-core having grown both kinds) and the plain-module
+//! control pin the arms around the fix.
 
 #![cfg(feature = "active-core")]
 
@@ -119,10 +120,10 @@ fn unreachable_secret_is_refused() {
     assert_secret_refusal(&module, "an unreachable secret node");
 }
 
-/// Control: the sibling `Blob` arm still refuses with its own message,
-/// unchanged by the fix.
+/// Control: the sibling `Blob` arm lowers 1:1 now that active-core has
+/// a blob value; the secret refusal must not swallow it.
 #[test]
-fn blob_module_is_still_refused_by_the_sibling_arm() {
+fn blob_module_lowers_through_the_sibling_arm() {
     let hash = *blake3::hash(b"interop04-blob").as_bytes();
     let module = table_module(vec![(
         "data",
@@ -134,19 +135,39 @@ fn blob_module_is_still_refused_by_the_sibling_arm() {
             payload: Some(b"interop04-blob".to_vec()),
         },
     )]);
-    let error = to_active_core(&module).expect_err("a blob module must be refused");
-    assert_eq!(error.code(), "infinity/encode", "{error}");
-    assert_eq!(
-        error.to_string(),
-        "cannot encode module: active-core 1.4.0 has no blob value; keep the module in Infinity",
-        "the Blob arm must keep its own message; got {error}"
-    );
+    let core = to_active_core(&module).expect("a blob module must lower");
+    let lowered = core
+        .arena
+        .iter()
+        .find(|node| {
+            matches!(
+                node,
+                active_core::Node::Literal(active_core::Value::Blob { .. })
+            )
+        })
+        .expect("the blob node must lower to a core blob value");
+    match lowered {
+        active_core::Node::Literal(active_core::Value::Blob {
+            hash: lowered_hash,
+            size,
+            tainted,
+            media_type,
+            payload,
+        }) => {
+            assert_eq!(*lowered_hash, hash);
+            assert_eq!(*size, 13);
+            assert!(!tainted);
+            assert_eq!(media_type, "application/octet-stream");
+            assert_eq!(payload.as_deref(), Some(b"interop04-blob".as_slice()));
+        }
+        other => panic!("expected a blob literal, got {other:?}"),
+    }
 }
 
-/// Control: the sibling `ContentAddressed` arm still refuses with its own
-/// message, unchanged by the fix.
+/// Control: the sibling `ContentAddressed` arm lowers 1:1 now that
+/// active-core has the node kind; the secret refusal must not swallow it.
 #[test]
-fn content_addressed_module_is_still_refused_by_the_sibling_arm() {
+fn content_addressed_module_lowers_through_the_sibling_arm() {
     let mut module = InfinityModule::new();
     let media_type = module.push(Inode::Str("text/plain".to_string()));
     let data = module.push(Inode::Str("hello".to_string()));
@@ -155,12 +176,12 @@ fn content_addressed_module_is_still_refused_by_the_sibling_arm() {
         elements: vec![addressed],
     });
     module.set_root(Some(root));
-    let error = to_active_core(&module).expect_err("a content-addressed module must be refused");
-    assert_eq!(error.code(), "infinity/encode", "{error}");
-    assert_eq!(
-        error.to_string(),
-        "cannot encode module: active-core 1.4.0 has no ContentAddressed node kind",
-        "the ContentAddressed arm must keep its own message; got {error}"
+    let core = to_active_core(&module).expect("a content-addressed module must lower");
+    assert!(
+        core.arena
+            .iter()
+            .any(|node| matches!(node, active_core::Node::ContentAddressed { .. })),
+        "the ContentAddressed node must lower to the core node kind"
     );
 }
 

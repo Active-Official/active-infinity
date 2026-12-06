@@ -4,11 +4,12 @@
 //!
 //! 1. **`active-core` bridge** (`from_active_core` / `to_active_core`): parse
 //!    text Active with `active_core`, hand the IR to Infinity, and bring it
-//!    back for evaluation. The bridge is deliberately one-directional in what
-//!    it guarantees: every `active-core` 1.4.0 node kind is representable in
-//!    Infinity, while Infinity's blob identity has no `active-core` 1.4.0
-//!    counterpart and is reported as an explicit error instead of being
-//!    silently degraded (ADR-0002).
+//!    back for evaluation. Blob identity and the bare `Blob` schema type
+//!    convert 1:1 in both directions; constructs with no counterpart on
+//!    the other side (OneOf schema types, array comprehensions, schema
+//!    table metadata, semantic schema-field arguments Infinity cannot
+//!    carry, secret material leaving Infinity) are reported as explicit
+//!    errors instead of being silently degraded (ADR-0002).
 //! 2. **Redacted projections** (`to_redacted_json`): human and legacy
 //!    consumption. Secrets are replaced by the marker at every depth, and any
 //!    plain string equal to a secret literal is redacted too, so a copy of a
@@ -185,10 +186,9 @@ mod bridge {
         // them. Silently dropping them used to bridge a module whose
         // `server.port` evaluated to 9090 natively and 1 through the bridge
         // while every call returned `Ok`. Refuse with the same `Encode`
-        // the bridge already returns for blobs, secrets and
-        // `ContentAddressed` nodes, which likewise have no counterpart on
-        // the other side; the message names the dropped construct so the
-        // refusal is diagnosable at the exact boundary where the
+        // the bridge already returns for secrets and other constructs
+        // with no counterpart on the other side; the message names the
+        // dropped construct so the refusal is diagnosable at the exact boundary where the
         // information is lost. Checked first, in the audit's order, before
         // any lowering: a module carrying more than one refused construct
         // reports the first.
@@ -388,31 +388,76 @@ mod bridge {
                     to: to.clone(),
                 },
             }),
-            CoreNode::SchemaField { field } => Inode::SchemaField(SchemaFieldSpec {
-                typ: lower_type(&field.typ)?,
-                min: lower_opt(module, field.min, out, map, visiting, depth)?,
-                max: lower_opt(module, field.max, out, map, visiting, depth)?,
-                min_len: lower_opt(module, field.min_len, out, map, visiting, depth)?,
-                max_len: lower_opt(module, field.max_len, out, map, visiting, depth)?,
-                pattern: lower_opt(module, field.pattern, out, map, visiting, depth)?,
-                default: lower_opt(module, field.default, out, map, visiting, depth)?,
-                deprecated: field.deprecated.clone(),
-            }),
-            CoreNode::SchemaTable { fields, closed } => Inode::SchemaTable {
-                fields: fields
-                    .iter()
-                    .map(|(name, id)| {
-                        Ok((
-                            name.clone(),
-                            lower_ref(module, *id, out, map, visiting, depth)?,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                closed: *closed,
-            },
+            CoreNode::SchemaField { field } => {
+                // Fail closed on the schema arguments `SchemaFieldSpec`
+                // cannot carry whose loss would change validation or
+                // compatibility semantics (format, requires, removed_in,
+                // the Blob constraints, and OneOf branches): dropping
+                // them silently would bridge a schema that validates
+                // differently on the other side (R2-INF-IOP-05
+                // precedent). `description` / `enum_descriptions` are
+                // documentation only and are dropped, like provenance
+                // in the loss table (INF-INTEROP-06).
+                if let Some(message) = schema_field_refusal(field) {
+                    return Err(Error::Encode(message));
+                }
+                Inode::SchemaField(SchemaFieldSpec {
+                    typ: lower_type(&field.typ)?,
+                    min: lower_opt(module, field.min, out, map, visiting, depth)?,
+                    max: lower_opt(module, field.max, out, map, visiting, depth)?,
+                    min_len: lower_opt(module, field.min_len, out, map, visiting, depth)?,
+                    max_len: lower_opt(module, field.max_len, out, map, visiting, depth)?,
+                    pattern: lower_opt(module, field.pattern, out, map, visiting, depth)?,
+                    default: lower_opt(module, field.default, out, map, visiting, depth)?,
+                    deprecated: field.deprecated.clone(),
+                })
+            }
+            CoreNode::SchemaTable {
+                fields,
+                closed,
+                meta,
+            } => {
+                // Schema evolution metadata (version / min_reader /
+                // min_writer) has no `Inode::SchemaTable` storage, and
+                // dropping it would silently widen who may read the
+                // schema. Refuse a non-default meta; an absent meta
+                // lowers exactly.
+                if meta.version.is_some() || meta.min_reader.is_some() || meta.min_writer.is_some()
+                {
+                    return Err(Error::Encode(
+                        "the active-core bridge does not carry schema table metadata (version/min_reader/min_writer); keep the module in active-core",
+                    ));
+                }
+                Inode::SchemaTable {
+                    fields: fields
+                        .iter()
+                        .map(|(name, id)| {
+                            Ok((
+                                name.clone(),
+                                lower_ref(module, *id, out, map, visiting, depth)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    closed: *closed,
+                }
+            }
             CoreNode::SchemaArray { element } => Inode::SchemaArray {
                 element: lower_ref(module, *element, out, map, visiting, depth)?,
             },
+            CoreNode::ContentAddressed { media_type, data } => Inode::ContentAddressed {
+                media_type: lower_ref(module, *media_type, out, map, visiting, depth)?,
+                data: lower_ref(module, *data, out, map, visiting, depth)?,
+            },
+            CoreNode::Comprehension { .. } => {
+                // A comprehension is authored form only: active-core's
+                // desugar pass replaces it with materialised elements
+                // before evaluation, and Infinity has no comprehension
+                // node. Bridging the un-desugared form would change
+                // the evaluated value, so refuse it by name.
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry array comprehensions; desugar the module in active-core first",
+                ));
+            }
             CoreNode::Semantic { tag, inner } => Inode::Semantic {
                 tag: match tag {
                     active_core::ir::SemanticTag::Prompt => SemanticTag::Prompt,
@@ -428,21 +473,48 @@ mod bridge {
 
     /// Values lower into nodes; arrays and tables become composed nodes so the
     /// canonical form has a single representation for every shape.
-    fn lower_value(value: &CoreValue) -> Inode {
-        match value {
+    fn lower_value(value: &CoreValue) -> Result<Inode> {
+        let node = match value {
             CoreValue::Null => Inode::Null,
             CoreValue::Bool(flag) => Inode::Bool(*flag),
             CoreValue::Int(number) => Inode::Int(*number),
             CoreValue::Float(number) => Inode::Float(*number),
             CoreValue::String(text) => Inode::Str(text.clone()),
             CoreValue::DurationMs(ms) => Inode::DurationMs(*ms),
-            CoreValue::Secret(text) => Inode::Secret(crate::ir::SecretBytes::from(text.clone())),
+            // `Zeroizing<String>` scrubs the core copy on drop; copy the
+            // bytes into `SecretBytes` (itself zeroizing) without an
+            // intermediate plain `String` clone.
+            CoreValue::Secret(text) => Inode::Secret(crate::ir::SecretBytes::from(text.as_str())),
+            CoreValue::Blob {
+                hash,
+                size,
+                tainted,
+                media_type,
+                payload,
+            } => {
+                // A tainted blob never carries a payload in either IR;
+                // a hand-built core value that does is refused rather
+                // than bridged into an image the codec would reject.
+                if *tainted && payload.is_some() {
+                    return Err(Error::Encode(
+                        "the active-core bridge does not carry a tainted blob with a payload",
+                    ));
+                }
+                Inode::Blob {
+                    hash: *hash,
+                    size: *size,
+                    tainted: *tainted,
+                    media_type: media_type.clone(),
+                    payload: payload.clone(),
+                }
+            }
             // Quantity, arrays and tables need child nodes and are handled in
             // `push_value`, which owns the recursion.
             CoreValue::Quantity(..) | CoreValue::Array(_) | CoreValue::Table(_) => {
                 unreachable!("composed values are lowered by push_value")
             }
-        }
+        };
+        Ok(node)
     }
 
     fn push_value(
@@ -482,7 +554,7 @@ mod bridge {
                 }
                 Inode::Table { fields }
             }
-            other => lower_value(other),
+            other => lower_value(other)?,
         };
         Ok(out.push(node))
     }
@@ -565,6 +637,29 @@ mod bridge {
         Ok(converted)
     }
 
+    /// The refusal for a core `SchemaField` carrying a semantic argument
+    /// `SchemaFieldSpec` cannot represent, naming the first such argument
+    /// in declaration order. Documentation-only arguments (`description`,
+    /// `enum_descriptions`) do not refuse; they are dropped as a
+    /// documented loss.
+    fn schema_field_refusal(field: &active_core::SchemaField) -> Option<&'static str> {
+        if field.format.is_some() {
+            Some("the active-core bridge does not carry schema field format; keep the module in active-core")
+        } else if field.requires.is_some() {
+            Some("the active-core bridge does not carry schema field requires; keep the module in active-core")
+        } else if field.removed_in.is_some() {
+            Some("the active-core bridge does not carry schema field removed_in; keep the module in active-core")
+        } else if field.blob_media_type.is_some() {
+            Some("the active-core bridge does not carry Blob media_type constraints; keep the module in active-core")
+        } else if field.blob_max_size.is_some() {
+            Some("the active-core bridge does not carry Blob max_size constraints; keep the module in active-core")
+        } else if !field.one_of.is_empty() {
+            Some("the active-core bridge does not carry OneOf schema types; keep the module in active-core")
+        } else {
+            None
+        }
+    }
+
     fn lower_type(typ: &CoreType) -> Result<TypeSpec> {
         let spec = match typ {
             CoreType::Null => TypeSpec::Null,
@@ -578,17 +673,31 @@ mod bridge {
             CoreType::Enum(items) => TypeSpec::Enum(items.clone()),
             CoreType::Secret => TypeSpec::Secret,
             CoreType::Any => TypeSpec::Any,
+            // Infinity has carried a Blob schema type (code 11) since
+            // before active-core grew one; the bare type converts 1:1.
+            // Its media_type / max_size constraints live on the
+            // SchemaField and are refused there, where they would be
+            // lost.
+            CoreType::Blob => TypeSpec::Blob,
+            // OneOf branches live on `SchemaField.one_of` as schema
+            // nodes; `TypeSpec` has no disjunction, and approximating
+            // one branch (or `Any`) would change validation. Refuse.
+            CoreType::OneOf => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry OneOf schema types; keep the module in active-core",
+                ));
+            }
         };
         Ok(spec)
     }
 
     /// Convert an Infinity module back into an `active-core` module.
     ///
-    /// Blob identity has no `active-core` 1.4.0 representation, and a secret has
-    /// no structural form on the other side: a module that carries a blob or a
-    /// secret node is refused with a stable error rather than silently dropping
-    /// the fingerprint or exporting the plaintext. A module that fails
-    /// structural validation is refused with the validation error before any
+    /// Blob identity converts 1:1, but a secret has no structural form on
+    /// the other side: a module that carries a secret node is refused with
+    /// a stable error rather than exporting the plaintext, and a tainted
+    /// blob carrying a payload is refused as invalid in both IRs. A module
+    /// that fails structural validation is refused with the validation error before any
     /// node lowers — including a named unit that spells a built-in name,
     /// which would otherwise lower to `CoreUnit::Custom` with the built-in
     /// spelling (INF-UNIT-03 §4.7).
@@ -690,8 +799,7 @@ mod bridge {
                 // (INF-INTEROP-04). The `has_secret` gate in `to_active_core`
                 // refuses secret-bearing modules first, so this arm is
                 // unreachable today -- but it must refuse on its own if the
-                // gate ever moves: defence in depth, matching the `Blob` and
-                // `ContentAddressed` arms below. Same message as the gate, so
+                // gate ever moves: defence in depth. Same message as the gate, so
                 // the error is identical whichever tripwire fires.
                 return Err(Error::Encode(
                     "the active-core bridge does not export secret material; keep the module in Infinity",
@@ -757,7 +865,19 @@ mod bridge {
                     max_len: spec.max_len.map(|id| active_core::NodeId(id.0)),
                     pattern: spec.pattern.map(|id| active_core::NodeId(id.0)),
                     default: spec.default.map(|id| active_core::NodeId(id.0)),
+                    // `SchemaFieldSpec` carries none of these arguments;
+                    // absent is exact, not an approximation. The reverse
+                    // direction refuses a core field that carries the
+                    // semantic ones (see `schema_field_refusal`).
+                    format: None,
+                    description: None,
+                    enum_descriptions: None,
+                    requires: None,
+                    removed_in: None,
+                    blob_media_type: None,
+                    blob_max_size: None,
                     deprecated: spec.deprecated.clone(),
+                    one_of: Vec::new(),
                     span: None,
                 },
             },
@@ -767,6 +887,7 @@ mod bridge {
                     .map(|(name, id)| (name.clone(), active_core::NodeId(id.0)))
                     .collect(),
                 closed: *closed,
+                meta: active_core::SchemaMeta::default(),
             },
             Inode::SchemaArray { element } => CoreNode::SchemaArray {
                 element: active_core::NodeId(element.0),
@@ -779,18 +900,32 @@ mod bridge {
                 },
                 inner: active_core::NodeId(inner.0),
             },
-            Inode::ContentAddressed { .. } => {
-                return Err(Error::Encode(
-                    "active-core 1.4.0 has no ContentAddressed node kind",
-                ))
-            }
-            Inode::Blob { .. } => {
-                // Documented limitation (ADR-0002): `active-core` 1.4.0 has no
-                // blob value, so the bridge refuses instead of degrading the
-                // identity into an ordinary table. Keep the module in Infinity.
-                return Err(Error::Encode(
-                    "active-core 1.4.0 has no blob value; keep the module in Infinity",
-                ));
+            Inode::ContentAddressed { media_type, data } => CoreNode::ContentAddressed {
+                media_type: active_core::NodeId(media_type.0),
+                data: active_core::NodeId(data.0),
+            },
+            Inode::Blob {
+                hash,
+                size,
+                tainted,
+                media_type,
+                payload,
+            } => {
+                // A tainted blob never carries a payload in either IR;
+                // refuse a hand-built module that does rather than
+                // handing core a value its own invariant forbids.
+                if *tainted && payload.is_some() {
+                    return Err(Error::Encode(
+                        "the active-core bridge does not carry a tainted blob with a payload",
+                    ));
+                }
+                CoreNode::Literal(CoreValue::Blob {
+                    hash: *hash,
+                    size: *size,
+                    tainted: *tainted,
+                    media_type: media_type.clone(),
+                    payload: payload.clone(),
+                })
             }
         };
         Ok(converted)
@@ -839,11 +974,9 @@ mod bridge {
             TypeSpec::Enum(items) => CoreType::Enum(items.clone()),
             TypeSpec::Secret => CoreType::Secret,
             TypeSpec::Any => CoreType::Any,
-            TypeSpec::Blob => {
-                // Documented limitation (ADR-0002): the published `active-core`
-                // has no `Blob` schema type; refuse rather than approximate.
-                return Err(Error::Encode("active-core 1.4.0 has no Blob type"));
-            }
+            // The bare Blob type converts 1:1; Infinity carries no
+            // media_type / max_size constraint to fill in.
+            TypeSpec::Blob => CoreType::Blob,
         };
         Ok(spec)
     }
@@ -905,7 +1038,7 @@ mod bridge {
         })
     }
 
-    fn active_error_code(code: &'static str) -> &'static str {
+    fn active_error_code(code: &str) -> &'static str {
         match code {
             "S001" => "active/S001-cycle",
             "S002" => "active/S002-missing-root",
@@ -921,7 +1054,21 @@ mod bridge {
             "T003" => "active/T003-schema-enum",
             "T004" => "active/T004-schema-missing",
             "E019" => "active/E019-patch",
+            "E027" => "active/E027-profile",
+            "E029" => "active/E029-parse-budget",
+            "E047" => "active/E047-pure-refused",
+            "E048" => "active/E048-sandbox-refused",
+            "E049" => "active/E049-capability-denied",
+            "E050" => "active/E050-expansion",
+            "E051" => "active/E051-expansion",
             "S004" => "active/S004-secret-leak",
+            "T005" => "active/T005-schema-unexpected-key",
+            "T006" => "active/T006-constraint",
+            "B001" => "active/B001-blob-form",
+            "B002" => "active/B002-blob-too-large",
+            "B003" => "active/B003-blob-tainted-materialise",
+            "B004" => "active/B004-blob-media-mismatch",
+            "B005" => "active/B005-blob-no-payload",
             "X001" => "active/X001-node-budget",
             "X002" => "active/X002-wall-clock",
             "X003" => "active/X003-depth",
@@ -981,7 +1128,21 @@ mod bridge {
                 ("T003", "active/T003-schema-enum"),
                 ("T004", "active/T004-schema-missing"),
                 ("E019", "active/E019-patch"),
+                ("E027", "active/E027-profile"),
+                ("E029", "active/E029-parse-budget"),
+                ("E047", "active/E047-pure-refused"),
+                ("E048", "active/E048-sandbox-refused"),
+                ("E049", "active/E049-capability-denied"),
+                ("E050", "active/E050-expansion"),
+                ("E051", "active/E051-expansion"),
                 ("S004", "active/S004-secret-leak"),
+                ("T005", "active/T005-schema-unexpected-key"),
+                ("T006", "active/T006-constraint"),
+                ("B001", "active/B001-blob-form"),
+                ("B002", "active/B002-blob-too-large"),
+                ("B003", "active/B003-blob-tainted-materialise"),
+                ("B004", "active/B004-blob-media-mismatch"),
+                ("B005", "active/B005-blob-no-payload"),
                 ("X001", "active/X001-node-budget"),
                 ("X002", "active/X002-wall-clock"),
                 ("X003", "active/X003-depth"),
@@ -2925,9 +3086,14 @@ mod projection {
     ///
     /// These are loud errors, never silent drops: a secret-bearing module
     /// is refused by `to_active_core` (`active-core` models a secret as a
-    /// plain string); a module carrying a `Blob` or `ContentAddressed`
-    /// node is refused by `to_active_core` (no `active-core` 1.4.0
-    /// counterpart; `TypeSpec::Blob` likewise); a `CoreModule` carrying
+    /// plain string); a tainted `Blob` carrying a payload is refused in
+    /// both directions (invalid in both IRs); a `CoreModule` carrying a
+    /// OneOf schema type, an array comprehension, schema table metadata,
+    /// or a semantic schema-field argument Infinity cannot carry
+    /// (`format`, `requires`, `removed_in`, Blob `media_type`/`max_size`)
+    /// is refused by `from_active_core`, while documentation-only
+    /// `description` / `enum_descriptions` arguments are dropped; a
+    /// `CoreModule` carrying
     /// patch directives, profiles, the schema pointer or a non-empty
     /// schemas map is refused by `from_active_core` (R2-INF-IOP-05:
     /// Infinity has nowhere to carry them, and dropping them would change

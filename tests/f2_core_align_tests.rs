@@ -307,3 +307,151 @@ fn schema_field_convert_fills_absent_arguments() {
         other => panic!("expected a core schema field, got {other:?}"),
     }
 }
+
+/// A core module whose root is a blob value with the given form.
+fn core_blob(hash: [u8; 32], size: u64, tainted: bool, payload: Option<Vec<u8>>) -> CoreModule {
+    core_root(CoreNode::Literal(CoreValue::Blob {
+        hash,
+        size,
+        tainted,
+        media_type: "text/plain".to_string(),
+        payload,
+    }))
+}
+
+/// An Infinity module whose root is a blob node with the given form.
+fn infinity_blob(
+    hash: [u8; 32],
+    size: u64,
+    tainted: bool,
+    payload: Option<Vec<u8>>,
+) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Blob {
+        hash,
+        size,
+        tainted,
+        media_type: "text/plain".to_string(),
+        payload,
+    });
+    module.set_root(Some(root));
+    module
+}
+
+#[test]
+fn blob_payload_form_is_verified_from_active_core() {
+    // The codec verifies a materialised payload against its declared
+    // size and hash at encode (`canonical.rs`); the bridge must refuse
+    // the same inconsistent form at its own boundary instead of
+    // lowering a hand-built core value into a module the codec would
+    // reject (or, worse, whose payload does not match its identity).
+    let hash = *blake3::hash(b"align-blob").as_bytes();
+
+    // Wrong hash, isolated: the size agrees with the payload length,
+    // so only the hash check can refuse this.
+    let wrong_hash = core_blob(hash, 10, false, Some(b"evil-blob!".to_vec()));
+    let message = refusal(&wrong_hash);
+    assert!(message.contains("blob payload hash mismatch"), "{message}");
+
+    // Wrong size, isolated: the payload hashes to the declared hash,
+    // so only the size check can refuse this.
+    let wrong_size = core_blob(hash, 5, false, Some(b"align-blob".to_vec()));
+    let message = refusal(&wrong_size);
+    assert!(
+        message.contains("blob payload length disagrees with size"),
+        "{message}"
+    );
+
+    // An empty payload is still a payload: it must hash to the
+    // declared hash (here it does not), exactly as at encode.
+    let empty_wrong_hash = core_blob(hash, 0, false, Some(Vec::new()));
+    let message = refusal(&empty_wrong_hash);
+    assert!(message.contains("blob payload hash mismatch"), "{message}");
+}
+
+#[test]
+fn blob_payload_form_is_verified_to_active_core() {
+    // The same verification on the way back: `validate_structure` has
+    // no `Inode::Blob` arm, so without this check a hand-built module
+    // could hand core a payload that does not match its identity.
+    let hash = *blake3::hash(b"align-blob").as_bytes();
+
+    let wrong_hash = infinity_blob(hash, 10, false, Some(b"evil-blob!".to_vec()));
+    let message = to_active_core(&wrong_hash)
+        .expect_err("a payload that does not hash to the declared hash must be refused")
+        .to_string();
+    assert!(message.contains("blob payload hash mismatch"), "{message}");
+
+    let wrong_size = infinity_blob(hash, 5, false, Some(b"align-blob".to_vec()));
+    let message = to_active_core(&wrong_size)
+        .expect_err("a payload whose length disagrees with size must be refused")
+        .to_string();
+    assert!(
+        message.contains("blob payload length disagrees with size"),
+        "{message}"
+    );
+
+    let empty_wrong_hash = infinity_blob(hash, 0, false, Some(Vec::new()));
+    let message = to_active_core(&empty_wrong_hash)
+        .expect_err("an empty payload must still hash to the declared hash")
+        .to_string();
+    assert!(message.contains("blob payload hash mismatch"), "{message}");
+}
+
+#[test]
+fn blob_without_payload_converts_both_ways() {
+    // No payload, nothing to verify: a tainted blob (which must never
+    // carry bytes) and a detached untainted blob both convert 1:1 in
+    // both directions, with identity preserved. This pins the check
+    // to payload-bearing blobs only.
+    let hash = *blake3::hash(b"align-blob").as_bytes();
+    for tainted in [true, false] {
+        let core = core_blob(hash, 10, tainted, None);
+        let lowered = from_active_core(&core).expect("payload-less blob lowers");
+        let root = lowered.root().expect("root");
+        match lowered.get(root) {
+            Some(Inode::Blob {
+                hash: lowered_hash,
+                size,
+                tainted: lowered_tainted,
+                media_type,
+                payload,
+            }) => {
+                assert_eq!(*lowered_hash, hash);
+                assert_eq!(*size, 10);
+                assert_eq!(*lowered_tainted, tainted);
+                assert_eq!(media_type, "text/plain");
+                assert!(payload.is_none());
+            }
+            other => panic!("expected a blob node, got {other:?}"),
+        }
+        let back = to_active_core(&lowered).expect("payload-less blob converts back");
+        match &back.arena[0] {
+            CoreNode::Literal(CoreValue::Blob {
+                hash: back_hash,
+                size,
+                tainted: back_tainted,
+                media_type,
+                payload,
+            }) => {
+                assert_eq!(*back_hash, hash);
+                assert_eq!(*size, 10);
+                assert_eq!(*back_tainted, tainted);
+                assert_eq!(media_type, "text/plain");
+                assert!(payload.is_none());
+            }
+            other => panic!("expected a core blob value, got {other:?}"),
+        }
+
+        // Starting from a hand-built Infinity module, the same form
+        // converts to core and back.
+        let module = infinity_blob(hash, 10, tainted, None);
+        let core = to_active_core(&module).expect("payload-less blob converts to core");
+        let lowered = from_active_core(&core).expect("and lowers back");
+        let root = lowered.root().expect("root");
+        assert!(matches!(
+            lowered.get(root),
+            Some(Inode::Blob { payload: None, .. })
+        ));
+    }
+}

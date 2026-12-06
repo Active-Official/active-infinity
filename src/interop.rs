@@ -176,6 +176,38 @@ mod bridge {
     /// Deepest reference chain the bridge will follow.
     const MAX_BRIDGE_DEPTH: u32 = 256;
 
+    /// Verify a blob's materialised form at the bridge boundary, in
+    /// either direction. A tainted blob never carries a payload in
+    /// either IR. When a payload is present it must agree with the
+    /// declared identity -- `size` is its length and `hash` is its
+    /// Blake3 -- with the same refusals the codec raises at encode
+    /// (`canonical.rs`): without this check a hand-built value whose
+    /// payload does not match its hash/size would cross the bridge
+    /// and only fail (or worse, be trusted by identity) later. A
+    /// payload-less blob (tainted or detached) has nothing to verify
+    /// and converts 1:1.
+    fn check_blob_form(
+        hash: &[u8; 32],
+        size: u64,
+        tainted: bool,
+        payload: Option<&Vec<u8>>,
+    ) -> Result<()> {
+        if tainted && payload.is_some() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry a tainted blob with a payload",
+            ));
+        }
+        if let Some(bytes) = payload {
+            if bytes.len() as u64 != size {
+                return Err(Error::Encode("blob payload length disagrees with size"));
+            }
+            if blake3::hash(bytes).as_bytes() != hash {
+                return Err(Error::Encode("blob payload hash mismatch"));
+            }
+        }
+        Ok(())
+    }
+
     /// Convert a parsed `active-core` module into an Infinity module.
     pub fn from_active_core(module: &CoreModule) -> Result<InfinityModule> {
         // Fail-closed on the constructs Infinity cannot carry (R2-INF-IOP-05):
@@ -492,14 +524,12 @@ mod bridge {
                 media_type,
                 payload,
             } => {
-                // A tainted blob never carries a payload in either IR;
-                // a hand-built core value that does is refused rather
-                // than bridged into an image the codec would reject.
-                if *tainted && payload.is_some() {
-                    return Err(Error::Encode(
-                        "the active-core bridge does not carry a tainted blob with a payload",
-                    ));
-                }
+                // Refuse a hand-built core value whose blob form is
+                // inconsistent (tainted with a payload, or a payload
+                // disagreeing with its declared size/hash) rather
+                // than bridging it into a module the codec would
+                // reject.
+                check_blob_form(hash, *size, *tainted, payload.as_ref())?;
                 Inode::Blob {
                     hash: *hash,
                     size: *size,
@@ -695,8 +725,10 @@ mod bridge {
     ///
     /// Blob identity converts 1:1, but a secret has no structural form on
     /// the other side: a module that carries a secret node is refused with
-    /// a stable error rather than exporting the plaintext, and a tainted
-    /// blob carrying a payload is refused as invalid in both IRs. A module
+    /// a stable error rather than exporting the plaintext, a tainted
+    /// blob carrying a payload is refused as invalid in both IRs, and a
+    /// materialised blob payload that disagrees with its declared size
+    /// or hash is refused with the codec's own errors. A module
     /// that fails structural validation is refused with the validation error before any
     /// node lowers — including a named unit that spells a built-in name,
     /// which would otherwise lower to `CoreUnit::Custom` with the built-in
@@ -911,14 +943,13 @@ mod bridge {
                 media_type,
                 payload,
             } => {
-                // A tainted blob never carries a payload in either IR;
-                // refuse a hand-built module that does rather than
-                // handing core a value its own invariant forbids.
-                if *tainted && payload.is_some() {
-                    return Err(Error::Encode(
-                        "the active-core bridge does not carry a tainted blob with a payload",
-                    ));
-                }
+                // Refuse a hand-built module whose blob form is
+                // inconsistent (tainted with a payload, or a payload
+                // disagreeing with its declared size/hash) rather
+                // than handing core a value its own invariant forbids.
+                // `validate_structure` has no `Inode::Blob` arm, so
+                // this boundary is where the form is verified.
+                check_blob_form(hash, *size, *tainted, payload.as_ref())?;
                 CoreNode::Literal(CoreValue::Blob {
                     hash: *hash,
                     size: *size,

@@ -129,7 +129,7 @@ fn blob_module_lowers_through_the_sibling_arm() {
         "data",
         Inode::Blob {
             hash,
-            size: 13,
+            size: 14,
             tainted: false,
             media_type: "application/octet-stream".to_string(),
             payload: Some(b"interop04-blob".to_vec()),
@@ -155,7 +155,7 @@ fn blob_module_lowers_through_the_sibling_arm() {
             payload,
         }) => {
             assert_eq!(*lowered_hash, hash);
-            assert_eq!(*size, 13);
+            assert_eq!(*size, 14);
             assert!(!tainted);
             assert_eq!(media_type, "application/octet-stream");
             assert_eq!(payload.as_deref(), Some(b"interop04-blob".as_slice()));

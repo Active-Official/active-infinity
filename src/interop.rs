@@ -314,17 +314,22 @@ mod bridge {
                     to: to.clone(),
                 },
             }),
-            CoreNode::SchemaField { field } => Inode::SchemaField(SchemaFieldSpec {
-                typ: lower_type(&field.typ)?,
-                min: lower_opt(module, field.min, out, map, visiting, depth)?,
-                max: lower_opt(module, field.max, out, map, visiting, depth)?,
-                min_len: lower_opt(module, field.min_len, out, map, visiting, depth)?,
-                max_len: lower_opt(module, field.max_len, out, map, visiting, depth)?,
-                pattern: lower_opt(module, field.pattern, out, map, visiting, depth)?,
-                default: lower_opt(module, field.default, out, map, visiting, depth)?,
-                deprecated: field.deprecated.clone(),
-            }),
-            CoreNode::SchemaTable { fields, closed } => Inode::SchemaTable {
+            CoreNode::SchemaField { field } => {
+                if let Some(message) = schema_field_refusal(field) {
+                    return Err(Error::Encode(message));
+                }
+                Inode::SchemaField(SchemaFieldSpec {
+                    typ: lower_type(&field.typ)?,
+                    min: lower_opt(module, field.min, out, map, visiting, depth)?,
+                    max: lower_opt(module, field.max, out, map, visiting, depth)?,
+                    min_len: lower_opt(module, field.min_len, out, map, visiting, depth)?,
+                    max_len: lower_opt(module, field.max_len, out, map, visiting, depth)?,
+                    pattern: lower_opt(module, field.pattern, out, map, visiting, depth)?,
+                    default: lower_opt(module, field.default, out, map, visiting, depth)?,
+                    deprecated: field.deprecated.clone(),
+                })
+            }
+            CoreNode::SchemaTable { fields, closed, .. } => Inode::SchemaTable {
                 fields: fields
                     .iter()
                     .map(|(name, id)| {
@@ -339,6 +344,15 @@ mod bridge {
             CoreNode::SchemaArray { element } => Inode::SchemaArray {
                 element: lower_ref(module, *element, out, map, visiting, depth)?,
             },
+            CoreNode::ContentAddressed { media_type, data } => Inode::ContentAddressed {
+                media_type: lower_ref(module, *media_type, out, map, visiting, depth)?,
+                data: lower_ref(module, *data, out, map, visiting, depth)?,
+            },
+            CoreNode::Comprehension { .. } => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry array comprehensions; keep the module in active-core",
+                ));
+            }
             CoreNode::Semantic { tag, inner } => Inode::Semantic {
                 tag: match tag {
                     active_core::ir::SemanticTag::Prompt => SemanticTag::Prompt,
@@ -352,23 +366,65 @@ mod bridge {
         Ok(id)
     }
 
+    /// Blob payload invariants hold at both bridge boundaries: a tainted
+    /// blob never carries bytes, and a present payload must agree with its
+    /// declared size and Blake3 identity.
+    fn check_blob_form(
+        hash: &[u8; 32],
+        size: u64,
+        tainted: bool,
+        payload: Option<&Vec<u8>>,
+    ) -> Result<()> {
+        if tainted && payload.is_some() {
+            return Err(Error::Encode(
+                "the active-core bridge does not carry a tainted blob with a payload",
+            ));
+        }
+        if let Some(bytes) = payload {
+            if bytes.len() as u64 != size {
+                return Err(Error::Encode("blob payload length disagrees with size"));
+            }
+            if blake3::hash(bytes).as_bytes() != hash {
+                return Err(Error::Encode("blob payload hash mismatch"));
+            }
+        }
+        Ok(())
+    }
+
     /// Values lower into nodes; arrays and tables become composed nodes so the
     /// canonical form has a single representation for every shape.
-    fn lower_value(value: &CoreValue) -> Inode {
-        match value {
+    fn lower_value(value: &CoreValue) -> Result<Inode> {
+        let node = match value {
             CoreValue::Null => Inode::Null,
             CoreValue::Bool(flag) => Inode::Bool(*flag),
             CoreValue::Int(number) => Inode::Int(*number),
             CoreValue::Float(number) => Inode::Float(*number),
             CoreValue::String(text) => Inode::Str(text.clone()),
             CoreValue::DurationMs(ms) => Inode::DurationMs(*ms),
-            CoreValue::Secret(text) => Inode::Secret(crate::ir::SecretBytes::from(text.clone())),
+            CoreValue::Secret(text) => Inode::Secret(crate::ir::SecretBytes::from(text.as_str())),
+            CoreValue::Blob {
+                hash,
+                size,
+                tainted,
+                media_type,
+                payload,
+            } => {
+                check_blob_form(hash, *size, *tainted, payload.as_ref())?;
+                Inode::Blob {
+                    hash: *hash,
+                    size: *size,
+                    tainted: *tainted,
+                    media_type: media_type.clone(),
+                    payload: payload.clone(),
+                }
+            }
             // Quantity, arrays and tables need child nodes and are handled in
             // `push_value`, which owns the recursion.
             CoreValue::Quantity(..) | CoreValue::Array(_) | CoreValue::Table(_) => {
                 unreachable!("composed values are lowered by push_value")
             }
-        }
+        };
+        Ok(node)
     }
 
     fn push_value(
@@ -408,7 +464,7 @@ mod bridge {
                 }
                 Inode::Table { fields }
             }
-            other => lower_value(other),
+            other => lower_value(other)?,
         };
         Ok(out.push(node))
     }
@@ -491,6 +547,26 @@ mod bridge {
         Ok(converted)
     }
 
+    /// Schema arguments `SchemaFieldSpec` cannot carry whose loss would
+    /// change validation or compatibility semantics are refused; the
+    /// documentation-only `description` / `enum_descriptions` are dropped
+    /// like provenance.
+    fn schema_field_refusal(field: &active_core::SchemaField) -> Option<&'static str> {
+        if field.format.is_some() {
+            Some("the active-core bridge does not carry schema field format; keep the module in active-core")
+        } else if field.requires.is_some() {
+            Some("the active-core bridge does not carry schema field requires; keep the module in active-core")
+        } else if field.removed_in.is_some() {
+            Some("the active-core bridge does not carry schema field removed_in; keep the module in active-core")
+        } else if field.blob_media_type.is_some() || field.blob_max_size.is_some() {
+            Some("the active-core bridge does not carry blob schema constraints; keep the module in active-core")
+        } else if !field.one_of.is_empty() {
+            Some("the active-core bridge does not carry OneOf schema types; keep the module in active-core")
+        } else {
+            None
+        }
+    }
+
     fn lower_type(typ: &CoreType) -> Result<TypeSpec> {
         let spec = match typ {
             CoreType::Null => TypeSpec::Null,
@@ -504,6 +580,12 @@ mod bridge {
             CoreType::Enum(items) => TypeSpec::Enum(items.clone()),
             CoreType::Secret => TypeSpec::Secret,
             CoreType::Any => TypeSpec::Any,
+            CoreType::Blob => TypeSpec::Blob,
+            CoreType::OneOf => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry OneOf schema types; keep the module in active-core",
+                ));
+            }
         };
         Ok(spec)
     }
@@ -671,8 +753,16 @@ mod bridge {
                     min_len: spec.min_len.map(|id| active_core::NodeId(id.0)),
                     max_len: spec.max_len.map(|id| active_core::NodeId(id.0)),
                     pattern: spec.pattern.map(|id| active_core::NodeId(id.0)),
+                    format: None,
+                    description: None,
+                    enum_descriptions: None,
+                    requires: None,
                     default: spec.default.map(|id| active_core::NodeId(id.0)),
+                    removed_in: None,
+                    blob_media_type: None,
+                    blob_max_size: None,
                     deprecated: spec.deprecated.clone(),
+                    one_of: Vec::new(),
                     span: None,
                 },
             },
@@ -682,6 +772,7 @@ mod bridge {
                     .map(|(name, id)| (name.clone(), active_core::NodeId(id.0)))
                     .collect(),
                 closed: *closed,
+                meta: active_core::SchemaMeta::default(),
             },
             Inode::SchemaArray { element } => CoreNode::SchemaArray {
                 element: active_core::NodeId(element.0),
@@ -694,18 +785,25 @@ mod bridge {
                 },
                 inner: active_core::NodeId(inner.0),
             },
-            Inode::ContentAddressed { .. } => {
-                return Err(Error::Encode(
-                    "active-core 1.4.0 has no ContentAddressed node kind",
-                ))
-            }
-            Inode::Blob { .. } => {
-                // Documented limitation (ADR-0002): `active-core` 1.4.0 has no
-                // blob value, so the bridge refuses instead of degrading the
-                // identity into an ordinary table. Keep the module in Infinity.
-                return Err(Error::Encode(
-                    "active-core 1.4.0 has no blob value; keep the module in Infinity",
-                ));
+            Inode::ContentAddressed { media_type, data } => CoreNode::ContentAddressed {
+                media_type: active_core::NodeId(media_type.0),
+                data: active_core::NodeId(data.0),
+            },
+            Inode::Blob {
+                hash,
+                size,
+                tainted,
+                media_type,
+                payload,
+            } => {
+                check_blob_form(hash, *size, *tainted, payload.as_ref())?;
+                CoreNode::Literal(CoreValue::Blob {
+                    hash: *hash,
+                    size: *size,
+                    tainted: *tainted,
+                    media_type: media_type.clone(),
+                    payload: payload.clone(),
+                })
             }
         };
         Ok(converted)
@@ -754,11 +852,7 @@ mod bridge {
             TypeSpec::Enum(items) => CoreType::Enum(items.clone()),
             TypeSpec::Secret => CoreType::Secret,
             TypeSpec::Any => CoreType::Any,
-            TypeSpec::Blob => {
-                // Documented limitation (ADR-0002): the published `active-core`
-                // has no `Blob` schema type; refuse rather than approximate.
-                return Err(Error::Encode("active-core 1.4.0 has no Blob type"));
-            }
+            TypeSpec::Blob => CoreType::Blob,
         };
         Ok(spec)
     }
@@ -820,7 +914,7 @@ mod bridge {
         })
     }
 
-    fn active_error_code(code: &'static str) -> &'static str {
+    fn active_error_code(code: &str) -> &'static str {
         match code {
             "S001" => "active/S001-cycle",
             "S002" => "active/S002-missing-root",

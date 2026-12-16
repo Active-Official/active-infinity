@@ -124,14 +124,12 @@ fn units_annotations_and_secrets_survive_the_binary_form() {
     let bytes = encode(&module).unwrap();
     let decoded = decode(&bytes).unwrap();
 
-    // Units: read_timeout is a Duration quantity in milliseconds.
-    assert!(decoded.nodes().iter().any(|node| matches!(
-        node,
-        Inode::Quantity {
-            unit: active_infinity::UnitTag::Milliseconds,
-            ..
-        }
-    )));
+    // Units: the timeout binding is a DurationMs literal (the patched
+    // active-core represents `1500ms` as DurationMs, not a Quantity).
+    assert!(decoded
+        .nodes()
+        .iter()
+        .any(|node| matches!(node, Inode::DurationMs(1500))));
     // Annotations: intent + immutability on the root table.
     assert!(decoded
         .annotations()

@@ -27,7 +27,7 @@
 
 #![cfg(feature = "active-core")]
 
-use active_infinity::interop::to_active_core;
+use active_infinity::interop::{from_active_core, to_active_core};
 use active_infinity::{InfinityModule, Inode, SecretBytes};
 
 const CANARY: &str = "hunter2-canary-interop04";
@@ -119,34 +119,128 @@ fn unreachable_secret_is_refused() {
     assert_secret_refusal(&module, "an unreachable secret node");
 }
 
-/// Control: the sibling `Blob` arm still refuses with its own message,
-/// unchanged by the fix.
+/// The active-core compat leg maps a blob identity through the bridge and
+/// lowers it back unchanged (no longer a refusal).
 #[test]
-fn blob_module_is_still_refused_by_the_sibling_arm() {
+fn blob_module_maps_through_the_bridge() {
     let hash = *blake3::hash(b"interop04-blob").as_bytes();
     let module = table_module(vec![(
         "data",
         Inode::Blob {
             hash,
-            size: 13,
+            size: 14,
             tainted: false,
             media_type: "application/octet-stream".to_string(),
             payload: Some(b"interop04-blob".to_vec()),
         },
     )]);
-    let error = to_active_core(&module).expect_err("a blob module must be refused");
-    assert_eq!(error.code(), "infinity/encode", "{error}");
+    let core = to_active_core(&module).expect("a blob module maps");
+    let back = active_infinity::interop::from_active_core(&core).expect("a blob lowers back");
+    let blobs: Vec<&Inode> = back
+        .nodes()
+        .iter()
+        .filter(|node| matches!(node, Inode::Blob { .. }))
+        .collect();
+    assert_eq!(blobs.len(), 1, "one blob identity survives the round trip");
+    match blobs[0] {
+        Inode::Blob {
+            hash: got_hash,
+            size,
+            tainted,
+            media_type,
+            payload,
+        } => {
+            assert_eq!(*got_hash, hash);
+            assert_eq!(*size, 14);
+            assert!(!*tainted);
+            assert_eq!(media_type, "application/octet-stream");
+            assert_eq!(payload.as_deref(), Some(b"interop04-blob".as_slice()));
+        }
+        other => panic!("expected a blob, got {other:?}"),
+    }
+}
+
+#[test]
+fn tainted_blob_with_payload_is_refused_by_to_active_core() {
+    let hash = *blake3::hash(b"payload").as_bytes();
+    let module = table_module(vec![(
+        "data",
+        Inode::Blob {
+            hash,
+            size: 7,
+            tainted: true,
+            media_type: "text/plain".to_string(),
+            payload: Some(b"payload".to_vec()),
+        },
+    )]);
+    let error = to_active_core(&module).expect_err("a tainted blob payload must be refused");
     assert_eq!(
         error.to_string(),
-        "cannot encode module: active-core 1.4.0 has no blob value; keep the module in Infinity",
-        "the Blob arm must keep its own message; got {error}"
+        "cannot encode module: the active-core bridge does not carry a tainted blob with a payload"
     );
 }
 
-/// Control: the sibling `ContentAddressed` arm still refuses with its own
-/// message, unchanged by the fix.
 #[test]
-fn content_addressed_module_is_still_refused_by_the_sibling_arm() {
+fn tainted_blob_with_payload_is_refused_by_from_active_core() {
+    let mut module = active_core::Module::new("blob-tainted");
+    let id = module.add_node(active_core::Node::Literal(active_core::Value::Blob {
+        hash: [0u8; 32],
+        size: 1,
+        tainted: true,
+        media_type: "text/plain".to_string(),
+        payload: Some(vec![1]),
+    }));
+    module.root = Some(id);
+    let error = from_active_core(&module).expect_err("a tainted blob payload must be refused");
+    assert_eq!(
+        error.to_string(),
+        "cannot encode module: the active-core bridge does not carry a tainted blob with a payload"
+    );
+}
+
+#[test]
+fn blob_payload_length_mismatch_is_refused() {
+    let hash = *blake3::hash(b"short").as_bytes();
+    let module = table_module(vec![(
+        "data",
+        Inode::Blob {
+            hash,
+            size: 99,
+            tainted: false,
+            media_type: "text/plain".to_string(),
+            payload: Some(b"short".to_vec()),
+        },
+    )]);
+    let error = to_active_core(&module).expect_err("a mismatched payload length must be refused");
+    assert_eq!(
+        error.to_string(),
+        "cannot encode module: blob payload length disagrees with size"
+    );
+}
+
+#[test]
+fn blob_payload_hash_mismatch_is_refused() {
+    let module = table_module(vec![(
+        "data",
+        Inode::Blob {
+            hash: [0u8; 32],
+            size: 5,
+            tainted: false,
+            media_type: "text/plain".to_string(),
+            payload: Some(b"short".to_vec()),
+        },
+    )]);
+    let error = to_active_core(&module).expect_err("a mismatched payload hash must be refused");
+    assert_eq!(
+        error.to_string(),
+        "cannot encode module: blob payload hash mismatch"
+    );
+}
+
+/// The active-core compat leg maps a content-addressed node through the
+/// bridge and lowers it back (no longer a refusal).
+#[test]
+fn content_addressed_module_maps_through_the_bridge() {
     let mut module = InfinityModule::new();
     let media_type = module.push(Inode::Str("text/plain".to_string()));
     let data = module.push(Inode::Str("hello".to_string()));
@@ -155,13 +249,12 @@ fn content_addressed_module_is_still_refused_by_the_sibling_arm() {
         elements: vec![addressed],
     });
     module.set_root(Some(root));
-    let error = to_active_core(&module).expect_err("a content-addressed module must be refused");
-    assert_eq!(error.code(), "infinity/encode", "{error}");
-    assert_eq!(
-        error.to_string(),
-        "cannot encode module: active-core 1.4.0 has no ContentAddressed node kind",
-        "the ContentAddressed arm must keep its own message; got {error}"
-    );
+    let core = to_active_core(&module).expect("a content-addressed module maps");
+    let back = active_infinity::interop::from_active_core(&core).expect("lowers back");
+    assert!(back
+        .nodes()
+        .iter()
+        .any(|node| matches!(node, Inode::ContentAddressed { .. })));
 }
 
 /// Control: a plain module with no secret, blob, or content-addressed node

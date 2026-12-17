@@ -773,6 +773,8 @@ mod bridge {
                     .collect(),
                 closed: *closed,
                 meta: active_core::SchemaMeta::default(),
+                // L-P22: the wire schema carries no per-table contracts.
+                contracts: Vec::new(),
             },
             Inode::SchemaArray { element } => CoreNode::SchemaArray {
                 element: active_core::NodeId(element.0),

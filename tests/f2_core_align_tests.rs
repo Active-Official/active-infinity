@@ -152,6 +152,7 @@ fn schema_table_meta_is_refused_and_absent_meta_lowers() {
             fields: Default::default(),
             closed: true,
             meta,
+            contracts: Vec::new(),
         })
     };
     let lowered = from_active_core(&table(active_core::SchemaMeta::default()))

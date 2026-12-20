@@ -448,16 +448,21 @@ mod bridge {
                 fields,
                 closed,
                 meta,
+                contracts,
             } => {
                 // Schema evolution metadata (version / min_reader /
-                // min_writer) has no `Inode::SchemaTable` storage, and
-                // dropping it would silently widen who may read the
-                // schema. Refuse a non-default meta; an absent meta
-                // lowers exactly.
+                // min_writer) and per-table contracts have no
+                // `Inode::SchemaTable` storage, and dropping them would
+                // silently widen who may read or enforce the schema.
                 if meta.version.is_some() || meta.min_reader.is_some() || meta.min_writer.is_some()
                 {
                     return Err(Error::Encode(
                         "the active-core bridge does not carry schema table metadata (version/min_reader/min_writer); keep the module in active-core",
+                    ));
+                }
+                if !contracts.is_empty() {
+                    return Err(Error::Encode(
+                        "the active-core bridge does not carry per-table contracts; keep the module in active-core",
                     ));
                 }
                 Inode::SchemaTable {
@@ -488,6 +493,11 @@ mod bridge {
                 // the evaluated value, so refuse it by name.
                 return Err(Error::Encode(
                     "the active-core bridge does not carry array comprehensions; desugar the module in active-core first",
+                ));
+            }
+            CoreNode::Match { .. } => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry exhaustive matches; keep the module in active-core",
                 ));
             }
             CoreNode::Semantic { tag, inner } => Inode::Semantic {
@@ -920,6 +930,8 @@ mod bridge {
                     .collect(),
                 closed: *closed,
                 meta: active_core::SchemaMeta::default(),
+                // L-P22: the wire schema carries no per-table contracts.
+                contracts: Vec::new(),
             },
             Inode::SchemaArray { element } => CoreNode::SchemaArray {
                 element: active_core::NodeId(element.0),

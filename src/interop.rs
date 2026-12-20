@@ -353,6 +353,11 @@ mod bridge {
                     "the active-core bridge does not carry array comprehensions; keep the module in active-core",
                 ));
             }
+            CoreNode::Match { .. } => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry exhaustive matches; keep the module in active-core",
+                ));
+            }
             CoreNode::Semantic { tag, inner } => Inode::Semantic {
                 tag: match tag {
                     active_core::ir::SemanticTag::Prompt => SemanticTag::Prompt,

@@ -61,10 +61,10 @@ Older corpus bytes live in git history (`git show
 the vectors were never moved to one.
 
 AINF 1.0 is the latest released wire version (shipped in Active Infinity
-2.4.2); 1.1 and 1.2 are unreleased development formats. A store holding an image
-whose named unit spells a built-in is reported by `Store::get` as "absent
-or unreadable" — the store collapses validation faults into that single
-error — not as "invalid but present"; such an image has no migration path
+2.4.2); 1.1 and 1.2 are unreleased development formats. A store holding an image whose named unit spells a built-in is reported
+by `Store::get` as "absent or unreadable" — the store collapses validation
+faults into that single error — not as "invalid but present"; such an image
+has no migration path
 and must be rebuilt from source with the unit renamed (see the store
 migration section in `docs/release-runbook.md`). A store holding an image
 whose annotation closes a cycle with the content graph is reported the

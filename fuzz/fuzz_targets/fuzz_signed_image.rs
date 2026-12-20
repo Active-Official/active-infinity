@@ -12,7 +12,10 @@ fuzz_target!(|data: &[u8]| {
         Ok(signed) => {
             // A parsed envelope already verified; asking again must not differ.
             assert!(signed.verify().is_ok(), "a parsed envelope must verify");
-            assert!(signed.content_hash().is_ok(), "a parsed envelope has a hash");
+            assert!(
+                signed.content_hash().is_ok(),
+                "a parsed envelope has a hash"
+            );
         }
         Err(error) => assert!(
             error.code() == "infinity/signature" || error.code() == "infinity/limit",

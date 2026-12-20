@@ -4,6 +4,100 @@
 
 ### Changed (hash-affecting — re-encode required)
 
+- **The dialect is now version 2; the format is now 1.2 (R2-INF-CANON-01, INF-UNIT-03 §4.7).**
+  The dialect-2 canonical-form rules (`DIALECT_CANONICAL_TEXT`) replace the
+  stale `+secret-digests` clause with the framed tie-break the fix actually
+  implements: tied subjects order by the framed render plus the
+  length-prefixed redacted annotation parts plus the subtree-annotation
+  digest plus the sharing-structure digest plus the
+  incoming-annotation-reference digest, with no path carrying more than
+  128 annotation edges. Two tied-secret modules that encoded differently
+  before this bump now share one content hash. The 1.2 dialect is
+  `0xd88b_ecc2_cd76_e657`; the 1.1 dialect (`0x23f9_4360_a471_a63e`) and the
+  1.0 dialect (`0x7782_d0ea_5e28_b75d`) stay accepted. A 1.1 image is
+  structurally valid but not canonical under 1.2: migrate by decoding
+  leniently (`DecodeOpts { verify_canonical: false, .. }`), re-encoding, and
+  storing the 1.2 image, which has a new content hash — except five classes
+  that have no migration path. All five classes require editing the source
+  — a plain rebuild fails, because the current encoder refuses each of
+  these shapes too: interleaved annotation chains over 128 edges (refused
+  by both decode modes with `infinity/limit`, kind `annotation depth`;
+  shorten the chain to 128 edges or fewer), images with a named unit that
+  spells a built-in name (refused as `infinity/unit-ref`, see below;
+  rename the unit), and images whose annotation `Constraint { expr }`
+  closes a cycle with the content graph (refused by both decode modes with
+  `infinity/cycle`; remove or re-point the annotation), images whose
+  combined content-plus-annotation depth is over 4096 (refused by both
+  decode modes with `infinity/depth`; shorten the chain, move the
+  annotation to a shallower subject, or move the secret locator out of the
+  deepest node; an image at exactly 4096 whose re-encode grows a promoted
+  secret child is in the same class — a SecretRef to a literal-only
+  Interpolate at the deepest node gains a promoted Secret child, making
+  the encoded depth 4097), and images whose annotation key work exceeds 80
+  MiB (refused by both decode modes with `infinity/limit`, kind
+  `annotation key work`; consolidate or remove constraint annotations, or
+  reduce the number of tied subjects, then rebuild).
+  A signed (enveloped) 1.1 image cannot be migrated by re-encoding alone:
+  the signature covers the 1.1 bytes, so re-encoding invalidates it --
+  re-sign the 1.2 image instead. The 1.2 preimage also commits to the
+  built-in unit-name table (`DIALECT_UNIT_NAMES_TEXT`, §5.2 of the layout
+  spec), so renaming a built-in spelling changes the dialect instead of
+  shipping silently; the follow-up re-pin moved the golden from
+  `0xe4a4_7eb6_8ae8_5acb` to `0xd88b_ecc2_cd76_e657`.
+  The descriptor text (`DIALECT_CANONICAL_TEXT`) still lists only the
+  four older components: adding the incoming-annotation-reference
+  digest (and the symmetric-group canonicalisation of surviving ties)
+  to the descriptor and moving the golden is a follow-up (rework 12
+  finding F3, MEDIUM), not part of this change.
+
+- **The blob-table canonical-form rule is restored to the pre-fix key and
+  the dialect descriptor now names it (R2-INF-ENC-01 rework 2, option A).**
+  A payload-less blob entry is keyed by `(hash, declared size, false)` and
+  sorts by `(hash, size)` -- the 206545b rule -- instead of collapsing all
+  payload-less entries of one hash to a single entry keyed by
+  `(hash, 0, false)`. Adjacent emitted records that are byte-identical
+  (same hash, same offset, length 0) merge into one, so the encoder still
+  never emits the duplicate records the validator refuses. A module with a
+  payload blob and two detached blobs of one hash (declared sizes 1 and
+  1000, payload length 3) again encodes to the three-entry table
+  `[(H,0,0),(H,0,3),(H,3,0)]` and is a decode/encode fixed point; the
+  rework-1 order collapsed it to two entries and refused the pre-fix image
+  as `infinity/not-canonical`. The descriptor (`DIALECT_CANONICAL_TEXT`)
+  gains the clauses
+  `blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence`
+  and the golden moves from `0xd88b_ecc2_cd76_e657` to
+  `0x680a_e891_0dd6_d098`. Format 1.2 is unreleased, so no shipped image is
+  re-addressed by this move; the 1.1-to-1.2 migration story above is
+  unchanged, and for the three-entry shape a lenient re-encode preserves
+  the 1.1 blob-table bytes. (The descriptor still does not name the
+  incoming-annotation-reference digest; that remains the rework 12 finding
+  F3 follow-up.)
+
+- **The incoming-annotation-reference digest is now framed with u64
+  lengths on every target (CAND-CANON01-RW12-F1-R1, HIGH).** The
+  digest length-prefixed each pair's source and key with
+  `usize::to_le_bytes()`: 4 bytes on i686/wasm32, 8 on x86_64, so two
+  tied subjects could sort differently across targets and one logical
+  module had two canonical addresses (and two content hashes), against
+  `docs/spec/layout.md` section 1.3 ("stable across ... machines"). The
+  lengths are now `(len as u64).to_le_bytes()`, matching the
+  signature-parts framing, so the digest is identical on 32-bit and
+  64-bit builds. Byte-identical on 64-bit: every image a 64-bit
+  encoder produced keeps its bytes and hash, and no dialect bump ships
+  with this change. A 32-bit encoder's images of tied modules with
+  incoming annotation references re-encode to the 64-bit bytes:
+  migrate by decoding leniently and re-encoding, as for the dialect-2
+  re-addressing above.
+
+- **A named unit that spells a built-in name is refused (INF-UNIT-03 §4.7).**
+  `Named("seconds")` and the built-in `Seconds` share a `name()` spelling,
+  so a stored name could be read as the built-in. The wire validator now
+  refuses such an image as `infinity/unit-ref`, and the encoder refuses to
+  produce one. A stored 1.0 or 1.1 image that carries such a unit is refused
+  and has no migration path: rename the unit and rebuild the module. The
+  conformance vector `invalid/named_builtin_collision.ainf` pins the
+  refusal.
+
 - **The dialect is versioned; the format is now 1.1 (INF-03, BND-F1, R2-VER-03).**
   `dialect_hash()` no longer covers `FORMAT_MINOR`: it covers the format major,
   a new explicit `DIALECT_VERSION` (currently 1) and the canonical-form rules
@@ -54,13 +148,19 @@
   therefore `validate_structure(..., 0)` — is now
   `Error::InvalidArgument` ("max_depth must be non-zero"), the same
   message `Limits::check` uses, so one value can never mean two things;
-  `prepare()` passes `Limits::default().max_depth` (4096), so encode
-  refuses what decode refuses, with `infinity/depth` naming the ceiling.
+  On the default path, `prepare()` passes `Limits::default().max_depth`
+  (4096), so encode refuses what the default decoder refuses, with
+  `infinity/depth` naming the ceiling. Under `encode_with_limits`,
+  `prepare_with_limits` passes the caller's `max_depth` instead, so the
+  ceiling is the caller's.
   The `from_active_core` lowering path takes the same ceiling (its own
   256-deep bridge cap still trips first), and `project_root` spells its
-  4096 as the same named default instead of a literal. A module at
-  depth 4096 still encodes, validates and decodes; depth 4097 is the
-  first refusal. Not hash-affecting for any module that decoded before:
+  4096 as the same named default instead of a literal. On the default
+  path, a module at depth 4096 still encodes, validates and decodes;
+  depth 4097 is the first refusal. Under `encode_with_limits`, a module
+  whose post-promotion depth is within the caller's ceiling but deeper
+  than 4096 can still encode even though the default decoder refuses it.
+  Not hash-affecting for any module that decoded before:
   only modules past the ceiling change behaviour, and those never
   round-tripped at default limits.
 
@@ -76,8 +176,10 @@
   secrets folded to the same constant), so the ordering keeps its
   injectivity up to a Blake3 collision — the same assumption the format
   already makes. There is no depth cap on the key any more; depth is
-  bounded upstream by `prepare()` at `Limits::default().max_depth`
-  (4096). The render is iterative (an explicit action stack) instead of
+  bounded upstream, on the default path, by `prepare()` at
+  `Limits::default().max_depth` (4096); under `encode_with_limits`,
+  `prepare_with_limits` bounds it by the caller's `max_depth` instead.
+  The render is iterative (an explicit action stack) instead of
   recursive, so a legal 4096-deep chain renders without touching the call
   stack — this also removes the debug stack-overflow abort on annotated
   chains deeper than ~150 (INF-15's mechanism; INF-15 stays open until
@@ -403,6 +505,12 @@
 
 ### Added
 
+- `decode_provenance_with` and `decode_annotations_with` take the caller's
+  `DecodeOpts` (R2-INF-DEC-03). `decode_provenance` and `decode_annotations`
+  silently validated under the default limits, so a caller that decodes
+  strictly could not refuse an over-limit image through these cheap metadata
+  reads; the no-opts versions now delegate to the `_with` variants with
+  `DecodeOpts::default()`, so their behaviour is unchanged.
 - `Store::try_len` reports a store directory that cannot be read instead of
   counting it as empty.
 - `canonical::remap_node` is public. Projecting a module into a smaller arena
@@ -410,6 +518,24 @@
   rewrite is exhaustive over `Inode`; duplicating it outside the codec is how a
   projection ends up with a dangling reference. `restrict`-style callers in
   Active RPC switch to it with the next dependency bump.
+- `encode_with_limits` encodes a module under the caller's `Limits`
+  (R2-INF-ENC-02). `encode` enforces the default profile; the new
+  entry point passes the caller's profile through `prepare` -- the
+  input-arena ceilings, the post-promotion depth, and every prepared
+  count and byte total (`check_prepared_limits`) -- and the emitted
+  tables, so an image it returns decodes under `decode_with` with the
+  same `limits`: the decoded-budget mirror is closed
+  (CAND-R2-INF-ENC-02-R3-MIRROR-01, row 1307), so
+  `check_prepared_decoded_budget` charges the Array-children `NodeId`,
+  Interpolate-part `InterpPart`, and SchemaField type-enum member
+  `String` slots exactly as `decode` does. The same mirror backs
+  `encode` under the default profile. A module past any
+  ceiling is refused at encode with `Error::Limit` naming the kind (or
+  `Error::Depth` for depth) instead of producing an image the decoder
+  refuses. Previously `prepare`
+  enforced only the input node count, the input depth, and the
+  post-promotion depth, so an over-limit module encoded `Ok` and was
+  refused by default `decode()`.
 
 ### Changed
 

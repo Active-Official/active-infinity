@@ -134,7 +134,19 @@ fn drop_zeroizes_spare_capacity() {
 /// heap, so removing it must not change a single output byte. Golden values
 /// recorded pre-fix at HEAD `94527c1` (fail-before probe run):
 /// len 344, content hash
-/// `113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c`.
+/// `113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c`,
+/// re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump, Option A +
+/// Option (a)) and again at the dialect-bump follow-up (F5: the preimage
+/// now commits to the built-in unit-name table, golden
+/// 0xd88b_ecc2_cd76_e657): the image length is unchanged and rewriting the
+/// follow-up image's dialect bytes back to the bump golden and re-hashing
+/// reproduces the bump golden exactly, so only the dialect-dependent
+/// header moved. Re-pinned again at R2-INF-ENC-01 rework 2 (dialect golden
+/// 0xd88b_ecc2_cd76_e657 -> 0x680a_e891_0dd6_d098, blob-key rule restored):
+/// the new image is still 344 bytes, and rewriting its dialect bytes back
+/// to 0xd88b_ecc2_cd76_e657 and re-hashing reproduces 49cb21cc... exactly
+/// (proven by the temporary enc01r2_inf08_proof test, deleted after the
+/// proof ran green), so again only the dialect-dependent header moved.
 #[test]
 fn secret_module_golden_hash() {
     let module = secret_module();
@@ -143,7 +155,7 @@ fn secret_module_golden_hash() {
     let hash = content_hash(&bytes).unwrap();
     let rendered = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     assert_eq!(
-        rendered, "113d003854fbee2c54f1995e996920202492b6b66bf38ce9123f6c1188cc934c",
+        rendered, "e2a101480af329a3b2333c9a416ca569a421aebbd98fd87a3c1c2c327250c4c2",
         "encoded bytes changed"
     );
     let decoded = active_infinity::decode(&bytes).unwrap();

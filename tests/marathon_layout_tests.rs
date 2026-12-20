@@ -156,6 +156,29 @@ fn the_dialect_preimage_lists_the_aux_tags_it_claims() {
         format!("node-kinds:0..={}", active_infinity::layout::NODE_KIND_MAX),
         "the preimage names the highest node kind"
     );
+    // And the unit-name spellings: the preimage fragment must list every
+    // built-in by discriminant, in order, exactly as `UnitTag::name()`
+    // spells it (R2-INF-CANON-01 dialect-bump follow-up F5).
+    let listed = active_infinity::layout::DIALECT_UNIT_NAMES_TEXT
+        .strip_prefix("units:")
+        .expect("the preimage names the unit spellings");
+    let names: Vec<(u32, &str)> = listed
+        .split(';')
+        .map(|entry| {
+            let (id, name) = entry.split_once('=').expect("id=name entry");
+            (id.parse().expect("decimal id"), name)
+        })
+        .collect();
+    assert_eq!(names.len(), 67, "the preimage lists all 67 built-in units");
+    for (id, name) in names {
+        let unit = active_infinity::UnitTag::from_discriminant(id)
+            .unwrap_or_else(|| panic!("preimage id {id} must be a built-in discriminant"));
+        assert_eq!(
+            unit.name(),
+            name,
+            "preimage id {id} must spell the unit {name} spells in code"
+        );
+    }
 }
 
 #[test]

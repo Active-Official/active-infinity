@@ -162,6 +162,66 @@ fn projection_budget_fails_fast_on_a_shared_dag() {
     );
 }
 
+/// N interpolated secrets (N distinct fragment sources, one literal part
+/// each) plus N labels, none of which contains any fragment -- the shape
+/// the audit measured at ~42 s for 32k x 32k on the base (release).
+fn fragment_heavy_module(n: usize) -> InfinityModule {
+    use active_infinity::InterpPart;
+    let mut module = InfinityModule::new();
+    let mut elements = Vec::with_capacity(n);
+    let mut fields = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = module.push(Inode::Str(format!("v{i:05}")));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![
+                InterpPart::Literal(format!("frag-{i:05}-xx")),
+                InterpPart::Expr(name),
+            ],
+        });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        elements.push(secret_ref);
+        let label_node = module.push(Inode::Int(i as i64));
+        fields.push((format!("lbl-{i:05}-qqqq"), label_node));
+    }
+    let secrets = module.push(Inode::Array { elements });
+    let table = module.push(Inode::Table { fields });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("secrets".to_string(), secrets),
+            ("labels".to_string(), table),
+        ],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+#[test]
+fn fragment_scan_is_budgeted() {
+    // CAND-CANON03-NF-R1-F1: the fragment veto used to cost labels x
+    // fragments of substring scans with no budget -- a 16k x 16k module
+    // spent ~17 s in `encode` on the base (release; ~3 min in debug).
+    // The veto now shares one cumulative scan budget, so the same shape
+    // is refused with `infinity/limit` (kind "fragment scan") after a
+    // fraction of a second of scanning. The error assertion is what
+    // catches a missing budget in either mode (unbudgeted, the encode
+    // succeeds); the time bound pins the fast failure in debug, where
+    // the unbudgeted shape costs minutes, with margin for a slow
+    // runner -- it is deliberately generous, not a benchmark.
+    let module = fragment_heavy_module(16_000);
+    let start = Instant::now();
+    let error = encode(&module).expect_err("the fragment scan must hit its budget");
+    assert_eq!(error.code(), "infinity/limit", "{error:?}");
+    assert!(
+        error.to_string().contains("fragment scan"),
+        "the refusal must name the fragment scan: {error}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "the budget fired after {:?}",
+        start.elapsed()
+    );
+}
+
 #[test]
 fn stream_reassembly_rejects_truncation_in_bounded_time() {
     use active_infinity::stream::{decode_stream, StreamEncoder};
@@ -178,4 +238,125 @@ fn stream_reassembly_rejects_truncation_in_bounded_time() {
         "200 truncated stream decodes took {:?}",
         start.elapsed()
     );
+}
+
+#[test]
+fn heap_pass_with_many_distinct_fragments_still_encodes() {
+    // CAND-R2-INF-CANON03-NF-R1-F1-R1-F1: one interpolation with
+    // 32,000 distinct 3-byte literals and no stored labels. The heap
+    // pass sees an empty string heap, so nothing can veto -- but the
+    // pre-fix dedup/multiplicity loops still cost O(k^2) (the L6
+    // review measured 5.4 s for this shape at the unit level). The
+    // encode + decode round trip must succeed in bounded time, and
+    // the new one-unit-per-fragment grouping charge (32,000 units)
+    // must not refuse a legitimate module. The 30 s bound is
+    // generous, not a benchmark; the unit tests pin the fix itself.
+    use active_infinity::InterpPart;
+    let mut module = InfinityModule::new();
+    let parts: Vec<InterpPart> = (0..32_000)
+        .map(|i| {
+            InterpPart::Literal(
+                String::from_utf8(vec![
+                    32u8 + ((i >> 10) as u8),
+                    32u8 + (((i >> 5) & 31) as u8),
+                    32u8 + ((i & 31) as u8),
+                ])
+                .unwrap(),
+            )
+        })
+        .collect();
+    let interp = module.push(Inode::Interpolate { parts });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let root = module.push(Inode::Array {
+        elements: vec![secret_ref],
+    });
+    module.set_root(Some(root));
+    let start = Instant::now();
+    let image = encode(&module).expect("32k distinct fragments still encode");
+    let decoded = active_infinity::decode(&image).expect("round trip decodes");
+    assert_eq!(
+        active_infinity::encode(&decoded).expect("re-encode"),
+        image,
+        "decode must re-encode to the same image"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "32k-fragment round trip took {:?}",
+        start.elapsed()
+    );
+}
+
+/// N interpolated secrets (one 1-byte literal each) plus N labels --
+/// the below-floor shape: every fragment is below every floor, so
+/// pre-fix each label iterated all fragments twice with zero budget
+/// charge (CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1).
+fn below_floor_fragment_heavy_module(n: usize) -> InfinityModule {
+    use active_infinity::InterpPart;
+    let mut module = InfinityModule::new();
+    let mut elements = Vec::with_capacity(n);
+    let mut fields = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = module.push(Inode::Str(format!("v{i:05}")));
+        let interp = module.push(Inode::Interpolate {
+            parts: vec![InterpPart::Literal("a".to_string()), InterpPart::Expr(name)],
+        });
+        let secret_ref = module.push(Inode::SecretRef { locator: interp });
+        elements.push(secret_ref);
+        let label_node = module.push(Inode::Int(i as i64));
+        fields.push((format!("lbl-{i:05}-qqqq"), label_node));
+    }
+    let secrets = module.push(Inode::Array { elements });
+    let table = module.push(Inode::Table { fields });
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("secrets".to_string(), secrets),
+            ("labels".to_string(), table),
+        ],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+#[test]
+fn below_floor_fragments_are_charged_end_to_end() {
+    // CAND-R2-INF-CANON03-NF-R1-F1-R1-L6-R1-F1: the reviewer's probe
+    // (release) measured k=5,000/N=5,000 at 37.5 ms and k=20,000/
+    // N=50,000 at 1.62 s with `encode` returning Ok -- the veto
+    // never refused because below-floor iteration was never charged.
+    // At the row's k=20k / 20k-label scale the encode must now
+    // refuse with `infinity/limit` (kind "fragment scan") after a
+    // fraction of a second of veto work: each label charges
+    // 20,000 x 14 bytes in each of the two passes, so the 256 MiB
+    // budget is spent after a few hundred labels. The time bound
+    // pins the fast failure in debug, where the unbudgeted shape
+    // costs the full 2 x k x N len checks, with margin for a slow
+    // runner -- it is deliberately generous, not a benchmark.
+    let module = below_floor_fragment_heavy_module(20_000);
+    let start = Instant::now();
+    // NOTE: assert on a bool, never `expect_err` on the encode
+    // result -- on failure that would Debug-print the whole 5.5 MB
+    // image as decimal bytes into the test output (leg p1b grew to
+    // 18,508,027 bytes that way before this was fixed).
+    let result = encode(&module);
+    assert!(
+        result.is_err(),
+        "the below-floor scan must hit its budget (encode returned Ok)"
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), "infinity/limit", "{error:?}");
+    assert!(
+        error.to_string().contains("fragment scan"),
+        "the refusal must name the fragment scan: {error}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "the budget fired after {:?}",
+        start.elapsed()
+    );
+    // Control (no over-refusal): a small below-floor module still
+    // encodes, validates, and decodes.
+    let small = below_floor_fragment_heavy_module(100);
+    let image = encode(&small).expect("100 one-byte fragments still encode");
+    assert!(validate(&image).is_ok());
+    assert!(active_infinity::decode(&image).is_ok());
 }

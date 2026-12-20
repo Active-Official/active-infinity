@@ -7,28 +7,36 @@
 //! as a binding name is still a copy, and a redacting consumer must not read it.
 
 use active_infinity::{
-    decode, encode, interop, validate_canonical, InfinityModule, Inode, InterpPart,
+    content_hash, decode, encode, error::Error, hash_image, interop, validate_canonical,
+    InfinityModule, Inode, InterpPart,
 };
 
 const SECRET: &str = "hunter2-canary";
 
 /// A module whose value plane copies the secret in every text position.
+///
+/// R2-INF-CANON-02 rework 2 F4: every copy CONTAINS the secret rather than
+/// equaling it, so the module still encodes and the pre-redaction image
+/// exists -- `redact_image` is again exercised on an image that carries a
+/// secret. A whole-secret copy in any of these positions would refuse the
+/// encode; the equality-refusal cases live in
+/// `tests/r2_inf_canon_02_tests.rs`.
 fn copied_everywhere() -> InfinityModule {
     let mut module = InfinityModule::new();
     let secret = module.push(Inode::Secret(SECRET.into()));
-    let copy = module.push(Inode::Str(SECRET.to_string()));
+    let copy = module.push(Inode::Str(format!("copy-{SECRET}")));
     let partial = module.push(Inode::Str(format!("prefix-{SECRET}-suffix")));
-    let ident = module.push(Inode::Ident(SECRET.to_string()));
+    let ident = module.push(Inode::Ident(format!("ident-{SECRET}")));
     let env = module.push(Inode::Env {
-        name: SECRET.to_string(),
+        name: format!("env-{SECRET}"),
         default: Some(secret),
     });
     let interpolated = module.push(Inode::Interpolate {
-        parts: vec![InterpPart::Literal(SECRET.to_string())],
+        parts: vec![InterpPart::Literal(format!("interp-{SECRET}"))],
     });
     let app = module.push(Inode::Table {
         fields: vec![
-            (SECRET.to_string(), copy),
+            (format!("field-{SECRET}"), copy),
             ("partial".to_string(), partial),
             ("ident".to_string(), ident),
             ("env".to_string(), env),
@@ -39,7 +47,7 @@ fn copied_everywhere() -> InfinityModule {
         fields: vec![("app".to_string(), app), ("secret".to_string(), secret)],
     });
     module.set_root(Some(root));
-    module.bind(SECRET, app);
+    module.bind(format!("bind-{SECRET}"), app);
     module
 }
 
@@ -69,6 +77,10 @@ fn texts(image: &[u8]) -> Vec<String> {
 
 #[test]
 fn a_redacted_image_holds_no_text_that_contains_the_secret() {
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again (its
+    // copies contain the secret rather than equal it), so `redact_image`
+    // is fed the pre-redaction image that carries a secret -- not an
+    // already-redacted one.
     let image = encode(&copied_everywhere()).expect("encode");
     let redacted = interop::redact_image(&image).expect("redact");
     let leaked: Vec<String> = texts(&redacted)
@@ -79,16 +91,26 @@ fn a_redacted_image_holds_no_text_that_contains_the_secret() {
         leaked.is_empty(),
         "redacted image still carries: {leaked:?}"
     );
+    // No text redacts to exactly the marker now: every copy contains the
+    // secret with a distinct prefix, so each redacts to
+    // `<prefix>-***SECRET***`. The marker's presence inside the texts is
+    // the equivalent pin (a whole-secret `Str` value, the one surface that
+    // redacted to exactly the marker, can no longer encode).
     assert!(
         texts(&redacted)
             .iter()
-            .any(|text| text == interop::SECRET_MARKER),
+            .any(|text| text.contains(interop::SECRET_MARKER)),
         "the marker replaces the copies"
     );
 }
 
 #[test]
 fn a_redacted_image_is_canonical_and_validates() {
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again, so the
+    // redacted image is produced from the pre-redaction image by
+    // `redact_image` (not from the redacted module); it must still
+    // validate, still be a fixed point, still hash, and `redact_image`
+    // must leave it unchanged.
     let image = encode(&copied_everywhere()).expect("encode");
     let redacted = interop::redact_image(&image).expect("redact");
     validate_canonical(&redacted, Default::default()).expect("canonical");
@@ -96,10 +118,16 @@ fn a_redacted_image_is_canonical_and_validates() {
         encode(&decode(&redacted).expect("decode")).expect("re-encode"),
         redacted
     );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
+    assert_eq!(content_hash(&redacted).expect("hash").len(), 32);
 }
 
 #[test]
 fn a_module_redacted_in_memory_matches_the_byte_form() {
+    // R2-INF-CANON-02 rework 2 F4: the raw module encodes again, so the
+    // byte form is the redaction of the raw image -- the in-memory and
+    // byte paths must agree on a module that carries a secret, not on an
+    // already-redacted one.
     let module = copied_everywhere();
     let in_memory = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
     let image = encode(&module).expect("encode");
@@ -116,6 +144,68 @@ fn an_image_without_a_secret_is_returned_unchanged() {
     module.set_root(Some(root));
     let image = encode(&module).expect("encode");
     assert_eq!(interop::redact_image(&image).expect("redact"), image);
+}
+
+#[test]
+fn redact_image_recovers_a_secret_ref_image_with_a_literal_locator() {
+    // R2-INF-CANON-02 rework 3 F1: a `secret("locator-literal-42")`
+    // module -- the SecretRef's locator subtree is reachable only
+    // through the ref -- used to fail `redact_image` with
+    // `infinity/node`: the redaction replaced the ref with the
+    // placeholder and orphaned the subtree, and the encode refuses
+    // unreachable nodes. The orphans are pruned before the encode.
+    let mut module = InfinityModule::new();
+    let literal = module.push(Inode::Str("locator-literal-42".to_string()));
+    let secret_ref = module.push(Inode::SecretRef { locator: literal });
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let redacted_module = interop::redact_module(&module).expect("redact in memory");
+    let image = encode(&module).expect("encode");
+    let redacted = interop::redact_image(&image).expect("redact");
+    assert_eq!(
+        encode(&redacted_module).expect("encode the redacted module"),
+        redacted,
+        "the in-memory and byte paths must agree"
+    );
+    validate_canonical(&redacted, Default::default()).expect("canonical");
+    assert!(
+        texts(&redacted)
+            .iter()
+            .all(|text| !text.contains("locator-literal-42")),
+        "the locator literal must not survive the redaction"
+    );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
+}
+
+#[test]
+fn redact_image_recovers_a_secret_ref_image_with_an_interpolated_locator() {
+    // R2-INF-CANON-02 rework 3 F1, interpolated shape: the locator is an
+    // interpolation, so the orphaned subtree is the interpolation and its
+    // literal parts, not a single string.
+    let mut module = InfinityModule::new();
+    let locator = module.push(Inode::Interpolate {
+        parts: vec![
+            InterpPart::Literal("locator-".to_string()),
+            InterpPart::Literal("literal-42".to_string()),
+        ],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator });
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), secret_ref)],
+    });
+    module.set_root(Some(root));
+    let image = encode(&module).expect("encode");
+    let redacted = interop::redact_image(&image).expect("redact");
+    validate_canonical(&redacted, Default::default()).expect("canonical");
+    assert!(
+        texts(&redacted)
+            .iter()
+            .all(|text| !text.contains("literal-42")),
+        "the interpolated locator literal must not survive the redaction"
+    );
+    assert_eq!(interop::redact_image(&redacted).expect("redact"), redacted);
 }
 
 #[test]
@@ -150,6 +240,31 @@ fn a_field_name_that_contains_a_secret_is_replaced_not_collapsed() {
     assert!(
         names.iter().all(|name| !name.contains("inner")),
         "{names:?}"
+    );
+}
+
+#[test]
+fn a_bit_4_image_is_refused_by_redact_image() {
+    // R2-INF-LAY-02: there is no `streamed` flag anymore (R2-INF-CANON-02
+    // rework 3 F4 used to preserve it, so a secret-free streamed image came
+    // back byte-identical). A bit-4 image is now refused by `redact_image`
+    // at the header parse, before any redaction runs. This is the
+    // redaction-suite pin for new-suite case (e); it duplicates (e)'s
+    // mechanism on the SECRET-canary module shape rather than the tiny one.
+    let mut module = InfinityModule::new();
+    let text = module.push(Inode::Str(SECRET.to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![("value".to_string(), text)],
+    });
+    module.set_root(Some(root));
+    let mut image = encode(&module).expect("encode");
+    image[8] |= 0x10;
+    let hash = hash_image(&image).expect("hash");
+    image[16..48].copy_from_slice(&hash);
+    let error = interop::redact_image(&image).expect_err("a bit-4 image must be refused");
+    assert!(
+        matches!(error, Error::UnknownFlags(0x10)),
+        "expected UnknownFlags(0x10), got {error:?}"
     );
 }
 
@@ -247,7 +362,10 @@ fn a_copy_in_a_constraint_enum_or_patch_path_is_redacted() {
     });
     module.set_root(Some(root));
 
-    let redacted = interop::redact_image(&encode(&module).expect("encode")).expect("redact");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // constraint strings and patch path copy the whole secret), so the
+    // redacted image is produced from the redacted module.
+    let redacted = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
     // Every text surface the codec interns, not only the value plane.
     let module = decode(&redacted).expect("decode");
     for index in 0..module.node_count() {
@@ -305,7 +423,10 @@ fn a_unit_name_that_copies_a_secret_is_redacted() {
         ],
     });
     module.set_root(Some(root));
-    let image = interop::redact_image(&encode(&module).expect("encode")).expect("redact");
+    // R2-INF-CANON-02, Option A: the raw module no longer encodes (its
+    // unit name copies the whole secret), so the redacted image is
+    // produced from the redacted module.
+    let image = encode(&interop::redact_module(&module).expect("redact")).expect("encode");
     let decoded = decode(&image).expect("decode");
     for index in 0..decoded.node_count() {
         if let Some(Inode::Quantity {

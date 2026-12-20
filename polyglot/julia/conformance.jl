@@ -31,9 +31,10 @@ end
 
 function main()
     cases = manifest_cases()
-    # INF-POLY-03: pin the exact count -- the manifest lists 5 valid
+    # INF-POLY-03: pin the exact count -- the manifest lists 6 valid
     # vectors. A slack `>= 4` let a dropped vector pass silently.
-    length(cases) == 5 || error("the manifest must list exactly five valid cases")
+    # R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+    length(cases) == 6 || error("the manifest must list exactly six valid cases")
     checked = 0
     for (name, path, expected) in cases
         data = read(joinpath(ROOT, path))
@@ -93,7 +94,9 @@ function main()
     # the rest go through validate_canonical. invalid_stream vectors are
     # CLI-only: no stream decode exists in the FFI.
     invalid_cases = manifest_invalid_cases()
-    length(invalid_cases) == 35 || error("the manifest must list exactly 35 invalid cases")
+    # R2-INF-CF-02: invalid is 36, not 35 (the 36th case predates this
+    # commit -- it was added by 9616408 without updating this lane).
+    length(invalid_cases) == 36 || error("the manifest must list exactly 36 invalid cases")
     invalid_checked = 0
     for (name, path, options, expected) in invalid_cases
         data = read(joinpath(ROOT, path))
@@ -117,10 +120,10 @@ function main()
         invalid_checked += 1
     end
     # INF-FFI-02 removed the limits-dependent skips (limit, too_deep now go
-    # through validate_with_limits, so all 35 are checked and nothing is
+    # through validate_with_limits, so all 36 are checked and nothing is
     # skipped); the migration dropped the `invalid_skipped` counter but left
     # these two assertions referencing it.
-    invalid_checked == 35 || error("the manifest invalid vectors were not exercised")
+    invalid_checked == 36 || error("the manifest invalid vectors were not exercised")
 
     source = "port = 8080\nname = \"julia\"\n"
     first = from_active(source, "julia.active")

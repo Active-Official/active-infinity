@@ -7,6 +7,7 @@ Run from the repository root after building the shared library:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 import sys
@@ -20,6 +21,28 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 def main() -> int:
     manifest = json.loads((ROOT / "conformance" / "manifest.json").read_text())
+    # R2-INF-CF-03: every manifest case is pinned by its file bytes --
+    # size and sha256 -- including the invalid_stream cases, which no
+    # decoder lane can check (the FFI has no stream decode, so they are
+    # CLI-only). Before this, a corrupted sha256/size pin was invisible
+    # to this test and to every other CI consumer of the manifest: the
+    # Rust suite pins manifest<->index agreement (the CF-01 gate) and
+    # the CLI enforces the pins in `conformance run`, but this lane
+    # never looked at them. The per-kind counts are pinned literally
+    # (INF-POLY-03): a slack `>=` let a dropped vector pass silently.
+    pinned = 0
+    for case in manifest["cases"]:
+        data = (ROOT / case["path"]).read_bytes()
+        assert len(data) == case["size"], case["name"]
+        assert hashlib.sha256(data).hexdigest() == case["sha256"], case["name"]
+        pinned += 1
+    assert pinned == len(manifest["cases"])
+    kinds = {
+        kind: len([case for case in manifest["cases"] if case["kind"] == kind])
+        for kind in ("valid", "invalid", "invalid_stream")
+    }
+    # R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+    assert kinds == {"valid": 6, "invalid": 36, "invalid_stream": 12}, kinds
     checked = 0
     for case in manifest["cases"]:
         if case["kind"] != "valid":
@@ -123,7 +146,7 @@ def main() -> int:
     else:  # pragma: no cover
         raise AssertionError("malformed input was accepted")
 
-    print(f"Python conformance PASS ({checked} vectors, ABI {ai.ABI_VERSION})")
+    print(f"Python conformance PASS ({checked} vectors, {pinned} manifest pins, ABI {ai.ABI_VERSION})")
     return 0
 
 

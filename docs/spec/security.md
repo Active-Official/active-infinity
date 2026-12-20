@@ -27,7 +27,10 @@ that would violate one stops and needs an ADR.
 ## 1. Assets
 
 1. **Secret material** in a module: values, secret locators, blob payloads
-   marked tainted, and the fact of whether two secrets are equal.
+   marked tainted, and the fact of whether two secrets are equal. The one
+   exception is a locator literal the module root also publishes: it is
+   deliberately public (`layout.md` §1.2, sixth class), and the
+   projections redact it to the marker.
 2. **The agent's process**: memory, CPU time, stack and disk.
 3. **Module integrity**: a module must not be accepted with altered content.
 4. **Graph integrity**: a module's dependency answers must reflect its nodes.
@@ -58,6 +61,7 @@ that would violate one stops and needs an ADR.
 | Cross-version confusion | dialect hash refused before parsing; version fields | `Header::parse` |
 | Secret leakage through `Debug` | hand-written redacting `Debug`; `SecretBytes` has no value-bearing formatting | `ir.rs` |
 | Secret leakage through equality | `SecretBytes::eq` always false; module equality blinds payloads | `ir.rs` |
+| Secret ordering digest | the framed tie-break key carries `blake3(secret)` at its position; it is not published, and the image already commits to the secret bytes, so the content hash is already a verifier **for a caller who already holds the image** -- a caller who does not hold it learns nothing from the hash alone. The key is *ordered*, so it is a *comparison* oracle, not just order-revealing: a mutating surface that lets a caller annotate an existing secret-bearing subject, add a sibling with a chosen secret, and observe the canonical bytes or merely the content hash/receipt exports `H(target) < H(guess)`, which recovers the 256-bit digest by bisection in ~256 probes -- after which the digest is an offline verifier for a low-entropy secret. No in-crate service exists; any embedder that returns a hash for a secret-bearing mutation is an oracle export. The same premise covers the timing channel (`String::cmp` over hex digests leaks prefix length). Do not treat canonical ordering as secret-independent, and do not weaken canonicality to fix it. The subtree-annotation digest extends the same surface to annotation expressions (rework 5 finding #2): each constraint part binds the expression node's annotation digest, so a secret inside an expression's content reaches the key through the framed render of that content -- annotations are redacted, so no secret material enters through them, and the same comparison oracle reaches one annotation edge further out through the expression's framed render | `canonical::content_key_framed`, `canonical::break_key_ties`, `canonical::subtree_annotation_digest` |
 | Secret leakage through exports | marker replacement; strings equal to a secret redacted; locator promotion at canonicalization | `interop::projection`, `canonical::promote_secret_locators` |
 | Secret leakage through errors | messages carry codes and positions only, never payload bytes | `error.rs` |
 | Misuse of a partial buffer | views constructible only from `Validated`; borrow prevents mutation | `view.rs` |

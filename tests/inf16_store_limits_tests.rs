@@ -25,7 +25,10 @@
 //! pre-fix the default store accepted it and `open_with_limits` did not
 //! exist (compile error E0599).
 
-use active_infinity::{encode, InfinityModule, Inode, Limits, Store};
+use active_infinity::{
+    encode, encode_with_limits, InfinityModule, Inode, Limits, ProvEntry, ProvValue, Provenance,
+    Store,
+};
 
 /// A 1 MiB total ceiling, every other ceiling at its default: the strict
 /// deployment's object cap, isolated from every other limit.
@@ -273,4 +276,46 @@ fn limited_get_signature_is_refused_for_an_envelope_above_its_ceiling() {
         .get_verified(&hash, None)
         .expect_err("limited get_verified must refuse it");
     assert_eq!(error.code(), "infinity/store");
+}
+
+/// R2-INF-ENC-02 review round 2, finding 2 (MEDIUM): `Store::put_module`
+/// encoded with `encode()` (defaults) on a handle whose limits may be
+/// raised, so a store opened with `max_prov_bytes = 1 MiB` could not
+/// `put_module` what its own `put` would accept. A 5000-entry
+/// provenance module (80,096 prov bytes) must store under the raised
+/// handle and read back as the raised-limit encoding. Pre-fix
+/// `put_module` fails with `Limit { kind: "provenance", limit: 65536 }`.
+#[test]
+fn raised_handle_put_module_admits_a_raised_provenance_ceiling() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let limits = Limits {
+        max_prov_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let store = Store::open_with_limits(directory.path(), limits).expect("store");
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    let entries: Vec<ProvEntry> = (0..5000)
+        .map(|i| ProvEntry {
+            key: format!("k{i:05}"),
+            value: ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    module.set_provenance(Some(Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    let hash = store
+        .put_module(&module)
+        .expect("raised handle must put_module the 5000-entry module");
+    let image = store.get(&hash).expect("get");
+    assert_eq!(
+        image,
+        encode_with_limits(&module, limits).expect("raised encode")
+    );
 }

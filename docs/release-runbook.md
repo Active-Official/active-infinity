@@ -61,6 +61,67 @@ Signing, attestation and the Sigstore spike: `docs/release-attestation.md`.
 6. **Record.** Append the version, the two remote SHAs and the date to
    `STATUS.md`.
 
+## Store migration across a dialect bump
+
+A dialect bump re-addresses every stored image: the old bytes are not
+canonical under the new dialect, and a store holding them cannot migrate
+them on its own — `Store::get` proves canonical form, so after the upgrade
+it reports a stored 1.0 image as "absent or unreadable", and `Store::put`
+refuses the old bytes for the same reason. Export before upgrading:
+
+1. List the objects: each is a `<hex>.ainf` file in the store root
+   (default `.active-store`).
+2. Export every object with the OLD binary, before upgrading:
+   ```text
+   active-infinity-cli store get <hash> --output <path>
+   ```
+   (`<hash>` is the file name without `.ainf`.) Exporting with the old
+   binary works because the old bytes are canonical under the old dialect.
+3. Upgrade the binary, then re-encode each exported image and store it:
+   ```text
+   active-infinity-cli store put <image.ainf>
+   ```
+   Re-encoding is the library migration path — lenient decode
+   (`DecodeOpts { verify_canonical: false, ..Default::default() }`) then
+   `encode` — or, where the source text exists, `encode <source.active>
+   --output <image.ainf>` from source. The CLI has no migrate command;
+   do not `store put` the exported old bytes, the new binary refuses them.
+
+Images whose named unit spells a built-in have no migration path: the new
+validator refuses them (`infinity/unit-ref`), and the store reports them
+as "absent or unreadable". Rebuild those from source with the unit renamed,
+and re-sign the object if it is enveloped, instead of exporting them.
+
+Images whose annotation `Constraint { expr }` closes a cycle with the
+content graph likewise have no migration path: the new validator refuses
+them (`infinity/cycle`), and the store reports them as "absent or
+unreadable". Edit the annotation and rebuild from the edited source —
+remove or re-point the annotation that closes the cycle — instead of
+exporting them.
+
+Images with interleaved annotation chains over 128 edges likewise have
+no migration path: the new validator refuses them (`infinity/limit`, kind
+`annotation depth`), and the store reports them as "absent or unreadable".
+Shorten the chain to 128 edges or fewer and rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
+
+Images whose combined content-plus-annotation depth is over 4096 likewise
+have no migration path: the new validator refuses them
+(`infinity/depth`), and the store reports them as "absent or unreadable".
+Shorten the chain, move the annotation to a shallower subject, or move the
+secret locator out of the deepest node, and rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
+An image at exactly 4096 whose re-encode grows a promoted secret child is in the
+same class: a SecretRef to a literal-only Interpolate at the deepest node gains a
+promoted Secret child, making the encoded depth 4097.
+
+Images whose annotation key work exceeds 80 MiB likewise have
+no migration path: the new validator refuses them
+(`infinity/limit`, kind `annotation key work`), and the store reports them as "absent or unreadable".
+Consolidate or remove constraint annotations, or reduce the number of tied
+subjects, then rebuild from the edited source
+— the new encoder refuses the same shape — instead of exporting them.
+
 ## Rollback
 
 - A published version cannot be replaced: `cargo yank --version X.Y.Z` stops new

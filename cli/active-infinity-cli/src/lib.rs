@@ -43,13 +43,113 @@ const MAX_CONFORMANCE_BYTES: u64 = 1 << 30;
 /// Total bytes one bench invocation may process (iterations x input size).
 const MAX_BENCH_BYTES: u64 = 8 << 30;
 
+/// Write `bytes` to stdout, treating a closed pipe as a quiet success.
+///
+/// `println!` panics on a write error (R2-INF-CLI-04): Rust ignores SIGPIPE,
+/// so a consumer that closes the pipe early (`decode x | head -c 20`) ended
+/// with exit 101 and a panic naming `library/std/src/io/stdio.rs`, not the
+/// documented exit codes 0/1/2/3. A closed stdout means the reader is gone and
+/// there is nothing left to report, so the write succeeds and the process
+/// exits 0. Any other write error is still reported. The SIGPIPE-handler
+/// alternative is not used: this codebase forbids unsafe code (AGENTS.md,
+/// `#![forbid(unsafe_code)]`), and the handler would need `unsafe` plus a
+/// `libc` dependency and a `#[cfg(unix)]` gate; the helper is portable.
+///
+/// One helper serves both stdout writers (R2-INF-CLI-04 rework 2, F1):
+/// `print_line` and `write_output`'s stdout branch. The EPIPE policy lived
+/// in two places and the `write_output` copy had no fail-closed pin, so a
+/// fail-open there passed every test. The write and the flush are both
+/// inside the helper: a non-newline write that is only buffered would be
+/// flushed by std at exit with the error discarded -- a fail-open by
+/// construction.
+fn write_stdout(bytes: &[u8]) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Write one line to stdout; see `write_stdout` for the closed-pipe policy.
+fn print_line(line: &str) -> Result<(), String> {
+    write_stdout(format!("{line}\n").as_bytes())
+}
+
+/// Write an advisory note to stderr, best-effort: a failed write is swallowed.
+///
+/// `eprintln!` panics if the write fails (R2-INF-CLI-02-F3 rework 1,
+/// CAND-R2-INF-CLI02-F3-R1-F1): with stderr passed as a read-only handle, the
+/// unpinned `store get --verify` note panicked, so exit 3 was unreachable and
+/// the image was not delivered (exit 101, 0 bytes on stdout). An advisory
+/// note must not change the outcome, so the write error is discarded here --
+/// the exit code still says what happened (3 unpinned, 0 pinned, 1 failed).
+/// Every stderr note in the CLI goes through this helper: the `store get`
+/// notes and the binary's error line in `main.rs` (R2-INF-CLI-02-F3 rework 1)
+/// plus the encode / dict-train / bench notes and the three signing warnings
+/// (CAND-R2-INF-CLI02-R1-F5, this fix). No `eprintln!` remains in the CLI.
+/// A note is one line: a caller-supplied value interpolated into a note
+/// must go through `escape_note_arg` first, or a newline in a path splits
+/// the note and can forge a `note:` line on the same stream
+/// (CAND-R2-INF-CLI02-R1-F5-R1-L6).
+pub fn note_stderr(line: &str) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+
+/// Escape control characters in a caller-supplied value before it is
+/// interpolated into a stderr note (CAND-R2-INF-CLI02-R1-F5-R1-L6).
+///
+/// A Unix filename may contain a newline and ESC, and a Windows filename
+/// may contain DEL, so interpolating a raw path into a note lets the path
+/// split the note into two lines -- the second can be a forged `note:` line
+/// (the `wrote` and `benched` notes both did this pre-fix). Every C0 control,
+/// DEL, and C1 control is escaped: LF/CR/TAB get their short forms, the rest
+/// get `\u{xx}` (via `char::escape_unicode`). Every other character --
+/// including the backslash in a Windows path and any quotes -- is left
+/// byte-identical, so a note about a normal path reads exactly as before
+/// (the L4 pin `stderr_notes_are_pinned_on_a_normal_handle` is unchanged
+/// by this fix). Only path-derived note arguments go through here; the
+/// `error:` line in `main.rs` is deliberately NOT escaped (usage errors
+/// intentionally contain newlines).
+fn escape_note_arg(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => escaped.extend(c.escape_unicode()),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
+/// Marker error string for an unpinned `store get --verify` (R2-INF-CLI-02-F3).
+///
+/// `run()` returns `Err(UNPINNED_VERIFY)` for it: the image has already
+/// been delivered and the advisory note is already on stderr (best-effort:
+/// `note_stderr` swallows a failed write, so an unwritable stderr never
+/// changes the exit code). The string
+/// itself is never printed -- the binary maps it to exit code 3, so a
+/// release gate checking only `$?` can tell unpinned verification from a
+/// pinned-key check (exit 0). It is an `Err` rather than a widened success
+/// type because the outcome type is `Result<(), String>` and the binary is
+/// the only place that maps outcomes to exit codes; widening the success
+/// type would churn every `Ok(())` in the CLI for one outcome.
+pub const UNPINNED_VERIFY: &str = "unpinned-verify: signer not pinned";
+
 /// Parse and run one CLI invocation.
 ///
 /// Public so the argument parser can be fuzzed in-process
 /// (`fuzz/fuzz_targets/fuzz_cli_args.rs`, INF-POLY-05); the binary is a
 /// thin wrapper that maps the result to an exit code. The outcome is
 /// `Ok(())` on success and an error string on failure (`usage:`-prefixed
-/// for argument errors).
+/// for argument errors). One success is reported through `Err` instead:
+/// an unpinned `store get --verify` delivers the image and prints the
+/// advisory note, then returns `Err(UNPINNED_VERIFY)`; the binary maps
+/// that marker to exit code 3 (see `UNPINNED_VERIFY`), so a gate checking
+/// `$?` can tell it from a pinned verification (exit 0).
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         return Err(usage());
@@ -62,7 +162,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let bytes = read(&positional[0])?;
             let meta = validate_with(&bytes, DecodeOpts::default())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("ok nodes={} bytes={}", meta.nodes, bytes.len());
+            print_line(&format!("ok nodes={} bytes={}", meta.nodes, bytes.len()))?;
             Ok(())
         }
         // INF-POLY-03: the shell binding surfaces `validate_canonical`
@@ -76,7 +176,11 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             let bytes = read(&positional[0])?;
             let meta = validate_canonical(&bytes, Limits::default())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("ok canonical nodes={} bytes={}", meta.nodes, bytes.len());
+            print_line(&format!(
+                "ok canonical nodes={} bytes={}",
+                meta.nodes,
+                bytes.len()
+            ))?;
             Ok(())
         }
         "hash" => {
@@ -84,10 +188,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             check_flags(&flags, &[], "usage: hash <image.ainf>")?;
             check_positional(&positional, 1, "usage: hash <image.ainf>")?;
             let bytes = read(&positional[0])?;
-            println!(
-                "{}",
-                content_hash_hex(&bytes).map_err(|error| format!("{}: {}", error.code(), error))?
-            );
+            print_line(
+                &content_hash_hex(&bytes)
+                    .map_err(|error| format!("{}: {}", error.code(), error))?,
+            )?;
             Ok(())
         }
         "decode" => {
@@ -101,7 +205,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
             let projection = active_infinity::interop::to_redacted_json(&module)
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
-            println!("{projection}");
+            print_line(&projection)?;
             Ok(())
         }
         "encode" => {
@@ -123,9 +227,13 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
             let image = encode(&module).map_err(|error| format!("{}: {}", error.code(), error))?;
             ensure_distinct(&positional[0], flags.get("--output").map(String::as_str))?;
-            write_output(flags.get("--output").map(String::as_str), &image)?;
+            write_output(flags.get("--output").map(String::as_str), &image, None)?;
             if let Some(output) = flags.get("--output") {
-                eprintln!("wrote {output} ({} bytes)", image.len());
+                note_stderr(&format!(
+                    "wrote {} ({} bytes)",
+                    escape_note_arg(output),
+                    image.len()
+                ));
             }
             Ok(())
         }
@@ -137,27 +245,27 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "conformance" => conformance(&args),
         "help" | "--help" | "-h" => {
             check_positional(&args[1..], 0, "usage: help")?;
-            println!("{}", help_text());
+            print_line(&help_text())?;
             Ok(())
         }
         "version" | "--version" | "-V" => {
             check_positional(&args[1..], 0, "usage: version")?;
-            println!(
+            print_line(&format!(
                 "active-infinity-cli {} (active-infinity {})",
                 env!("CARGO_PKG_VERSION"),
                 active_infinity::VERSION
-            );
+            ))?;
             Ok(())
         }
         "doctor" => {
             check_positional(&args[1..], 0, "usage: doctor")?;
-            println!(
+            print_line(&format!(
                 "active-infinity-cli {} (active-infinity {})",
                 env!("CARGO_PKG_VERSION"),
                 VERSION
-            );
-            println!("features: json active-core zstd signatures");
-            println!("exit codes: 0 success, 1 failure, 2 usage");
+            ))?;
+            print_line("features: json active-core zstd signatures")?;
+            print_line("exit codes: 0 success, 1 failure, 2 usage, 3 unpinned verification")?;
             Ok(())
         }
         other => Err(format!("usage: unknown command {other:?}\n{}", usage())),
@@ -193,7 +301,7 @@ fn stream_command(args: &[String]) -> Result<(), String> {
     let streamed = decoder
         .finish()
         .map_err(|error| format!("{}: {}", error.code(), error))?;
-    println!(
+    print_line(&format!(
         "ok bytes={} hash={}",
         streamed.image.len(),
         content_hash_hex(&streamed.image).map_err(|error| format!(
@@ -201,7 +309,7 @@ fn stream_command(args: &[String]) -> Result<(), String> {
             error.code(),
             error
         ))?
-    );
+    ))?;
     Ok(())
 }
 
@@ -254,7 +362,7 @@ fn store_command(args: &[String]) -> Result<(), String> {
                     .put(&image)
                     .map_err(|error| format!("{}: {error}", error.code()))?,
             };
-            println!("{}", hex(&hash));
+            print_line(&hex(&hash))?;
             Ok(())
         }
         "get" => {
@@ -269,37 +377,90 @@ fn store_command(args: &[String]) -> Result<(), String> {
                 .map(|key| parse_public_key(key))
                 .transpose()?;
             let verifying = flags.contains_key("--verify");
+            // R2-INF-CLI-02-F3: exactly the unpinned path -- verifying
+            // without a pinned key -- whose success exits 3 (see the tail
+            // of this arm), so a gate checking only `$?` can tell it from
+            // a pinned verification.
+            let unpinned_verify = verifying && trusted.is_none();
             if trusted.is_some() && !verifying {
                 return Err("usage: --key needs --verify".to_string());
             }
-            let store = Store::open(store_root(&flags)?)
+            // R2-INF-CLI-03: refuse an --output inside the store root before
+            // the store is even opened: `write_output`'s atomic rename would
+            // replace a stored object or signature envelope with the retrieved
+            // image, so a mistyped read would silently destroy store evidence.
+            // Checking here also means a refusal creates no store directory.
+            let root = store_root(&flags)?;
+            ensure_output_outside_store(&root, flags.get("--output").map(String::as_str))?;
+            // Borrowed, not moved: the root is still needed below, where
+            // the `get` call site passes it to `store_get_output` for the
+            // rework-1 containment re-check.
+            let store = Store::open(root.as_str())
                 .map_err(|error| format!("{}: {}", error.code(), error))?;
             let image = if verifying {
                 match trusted {
                     Some(public) => store
                         .get_verified_with_key(&hash, &public)
                         .map_err(|error| format!("{}: {error}", error.code()))?,
-                    None => store
-                        .get_verified(&hash, None)
-                        .map_err(|error| format!("{}: {error}", error.code()))?,
+                    None => {
+                        // Unpinned verification proves only that the envelope
+                        // is self-consistent with its own key, not who signed
+                        // it (R2-INF-CLI-02). The note on stderr says so, and
+                        // the exit code says so too (R2-INF-CLI-02-F3): an
+                        // unpinned verification exits 3, not 0, so a release
+                        // gate checking only `$?` cannot mistake it for a
+                        // pinned-key authenticity check. The note goes to
+                        // stderr so the image on stdout stays clean. The note
+                        // is best-effort (`note_stderr`, R2-INF-CLI-02-F3 rework 1):
+                        // an unwritable stderr must not turn a delivered image
+                        // into a panic.
+                        let image = store
+                            .get_verified(&hash, None)
+                            .map_err(|error| format!("{}: {error}", error.code()))?;
+                        note_stderr("note: verified self-consistent signature; signer NOT pinned — pass --key to pin the signer");
+                        image
+                    }
                 }
             } else {
                 // A signature that cannot be read is still evidence that one
                 // exists: fail open only after saying so.
                 match store.get_signature(&hash) {
                     Ok(Some(_)) => {
-                        eprintln!("note: this object has a signature; pass --verify to require it");
+                        note_stderr("note: this object has a signature; pass --verify to require it");
                     }
                     Ok(None) => {}
-                    Err(_) => eprintln!(
-                        "warning: a stored signature for this object cannot be read; pass --verify to check it"
+                    Err(_) => note_stderr(
+                        "warning: a stored signature for this object cannot be read; pass --verify to check it",
                     ),
                 }
                 store
                     .get(&hash)
                     .map_err(|error| format!("{}: {error}", error.code()))?
             };
-            write_output(flags.get("--output").map(String::as_str), &image)
+            // R2-INF-CLI-03 rework 2 (F2): route through `store_get_output`
+            // so the root is passed into `write_output`'s re-check -- the
+            // pre-write check above ran before the store read, and it
+            // resolves the not-yet-created root lexically.
+            // (CAND-R2-INF-CLI03-R3-F1: this routing is NOT structurally
+            // forced -- a refactor can pass `None` here, and the armed
+            // success test in tests/cli_tests.rs fails if it does (row 1266
+            // probe P2: the armed arm refuses with the seam error). The
+            // wiring is pinned by the run()-level seam test, not by this call.)
+            store_get_output(
+                root.as_str(),
+                flags.get("--output").map(String::as_str),
+                &image,
+            )?;
+            // R2-INF-CLI-02-F3: the image is delivered and the note is on
+            // stderr (best-effort), but exit 0 would let a gate checking only `$?`
+            // mistake this for a pinned-key check, so report the weaker
+            // guarantee with the distinct exit code (3, `UNPINNED_VERIFY`).
+            // Pinned verification still exits 0; a failed verification
+            // still exits 1 with `infinity/signature`.
+            if unpinned_verify {
+                return Err(UNPINNED_VERIFY.to_string());
+            }
+            Ok(())
         }
         "signature" => {
             check_flags(&flags, &["--root"], usage)?;
@@ -316,8 +477,8 @@ fn store_command(args: &[String]) -> Result<(), String> {
             let content = signed
                 .content_hash()
                 .map_err(|error| format!("{}: {error}", error.code()))?;
-            println!("key {}", hex(&signed.public_key));
-            println!("hash {}", hex(&content));
+            print_line(&format!("key {}", hex(&signed.public_key)))?;
+            print_line(&format!("hash {}", hex(&content)))?;
             Ok(())
         }
         other => Err(format!("usage: unknown store action {other}\n{usage}")),
@@ -440,7 +601,11 @@ fn proof_command(args: &[String]) -> Result<(), String> {
             let proof = Proof::issue_with_schema(&image, schema.as_deref())
                 .map_err(|error| format!("{}: {error}", error.code()))?;
             let json = proof.to_json();
-            write_output(flags.get("--output").map(String::as_str), json.as_bytes())
+            write_output(
+                flags.get("--output").map(String::as_str),
+                json.as_bytes(),
+                None,
+            )
         }
         "verify" => {
             check_flags(&flags, &["--schema"], usage)?;
@@ -456,13 +621,13 @@ fn proof_command(args: &[String]) -> Result<(), String> {
             proof
                 .verify_with_schema(&image, schema.as_deref())
                 .map_err(|error| format!("{}: {error}", error.code()))?;
-            println!(
+            print_line(&format!(
                 "ok hash={} size={} nodes={} secrets={}",
                 hex(&proof.content_hash),
                 proof.size,
                 proof.nodes,
                 proof.secrets
-            );
+            ))?;
             Ok(())
         }
         other => Err(format!("usage: unknown proof action {other:?}\n{usage}")),
@@ -557,12 +722,12 @@ fn dict_command(args: &[String]) -> Result<(), String> {
             for sample in &positional[1..] {
                 ensure_distinct(sample, Some(output))?;
             }
-            write_output(Some(output), &dictionary)?;
-            eprintln!(
+            write_output(Some(output), &dictionary, None)?;
+            note_stderr(&format!(
                 "trained {} bytes from {} samples",
                 dictionary.len(),
                 samples.len()
-            );
+            ));
             Ok(())
         }
         "apply" => {
@@ -623,7 +788,7 @@ fn dict_command(args: &[String]) -> Result<(), String> {
                 compress_with_dictionary(&bytes, level, &dictionary)
             }
             .map_err(|error| format!("{}: {error}", error.code()))?;
-            write_output(flags.get("--output").map(String::as_str), &output)
+            write_output(flags.get("--output").map(String::as_str), &output, None)
         }
         other => Err(format!("usage: unknown dict action {other:?}\n{usage}")),
     }
@@ -670,14 +835,14 @@ fn bench_command(args: &[String]) -> Result<(), String> {
     samples.sort_unstable();
     // The line is machine-parsed: keep the input path out of it (a path can
     // contain spaces, `=`, or a newline).
-    println!(
+    print_line(&format!(
         "op={operation} bytes={} iterations={iterations} p50_ns={} p95_ns={} p99_ns={}",
         bytes.len(),
         percentile(&samples, 50),
         percentile(&samples, 95),
         percentile(&samples, 99)
-    );
-    eprintln!("benched {path}");
+    ))?;
+    note_stderr(&format!("benched {}", escape_note_arg(path)));
     Ok(())
 }
 
@@ -849,10 +1014,7 @@ fn conformance(args: &[String]) -> Result<(), String> {
         "failed": total - passed,
         "cases": results,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&scorecard).unwrap_or_default()
-    );
+    print_line(&serde_json::to_string_pretty(&scorecard).unwrap_or_default())?;
     if passed == total {
         Ok(())
     } else {
@@ -1075,11 +1237,272 @@ fn read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+/// The `store get` write path (R2-INF-CLI-03 rework 2, F2): route the
+/// write through this helper so the forbidden root is passed into
+/// `write_output`. The re-check is the authoritative containment gate:
+/// the pre-write check resolves the not-yet-created root lexically and a
+/// mistyped spelling can pass it, while the re-check re-resolves the root
+/// after `Store::open`, when the root exists.
+///
+/// CAND-R2-INF-CLI03-R3-F1: the rework-2 comment used to claim the root
+/// was "structurally forced" into `write_output` by this helper. That is
+/// not true in Rust, and the probe disproves it: a call site can call
+/// `write_output` directly with `None`, or this helper can stop passing
+/// the root, and no test fails (checks-log runs 03/05/06). The helper is
+/// the convention, not the enforcement; the enforcement is the seam
+/// in `write_output` (see `expected_store_root`) plus the run()-level
+/// e2e test that arms it. The seam is consulted in every build, debug
+/// and release alike (CAND-R2-INF-CLI03-R3-F1-R1-L3: it used to be
+/// debug-only, so a release binary ignored the variable entirely and
+/// the pin was vacuous there).
+fn store_get_output(root: &str, output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    store_get_output_checked(root, output, bytes, expected_store_root().as_deref())
+}
+
+/// The `store get` write path with the seam value supplied by the caller
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1): the production call passes the
+/// value `store_get_output` read from the environment, so the seam still
+/// pins the wiring there; the lib unit tests pass `None`, so an exported
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in a developer or CI shell
+/// cannot refuse them before the containment re-check. The re-check
+/// itself always runs -- `None` only skips the seam, never the
+/// containment gate -- so the unit tests still pin the refusal they were
+/// written for.
+fn store_get_output_checked(
+    root: &str,
+    output: Option<&str>,
+    bytes: &[u8],
+    expected: Option<&str>,
+) -> Result<(), String> {
+    write_output_checked(output, bytes, Some(root), expected)
+}
+
+/// The expected store root carried by the test seam for the
+/// `store get` root pin (CAND-R2-INF-CLI03-R3-F1-R1-L2).
+///
+/// When `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is set to a non-empty
+/// value, it names the store root `write_output` must see: `write_output`
+/// refuses a call whose forbidden root is missing or resolves to a
+/// different directory (see `forbidden_root_matches_expected`). The
+/// previous seam pinned only `Some(_)` -- a call site passing `Some(".")`,
+/// `Some("")`, `Some("/nonexistent")`, or a stale root passed the guard
+/// while containment compared against the wrong root (registry row 1084;
+/// probe: checks-log legs P1/P2). Carrying the expected root in the seam
+/// closes that: the armed test must set the variable to the store it
+/// actually uses, and a wrong root refuses.
+/// The seam is consulted in every build (CAND-R2-INF-CLI03-R3-F1-R1-L3:
+/// it used to be consulted only in debug builds, `cfg!(debug_assertions)`
+/// at the call site in `write_output`, so a release binary ignored the
+/// variable entirely and the pin was vacuous there). It can only deny,
+/// never allow: when the variable is unset or empty the binary behaves
+/// exactly as before, and when it is armed a `store get` whose root is
+/// missing or mismatched is refused -- no write the re-check would
+/// refuse is ever allowed. Its
+/// only purpose is to let the run()-level e2e tests prove that `store
+/// get`'s write path carries the root through the production path -- the
+/// helper unit test alone cannot, because a refactor can drop the root at
+/// the call site (or bypass `store_get_output`); the armed success test
+/// (`store_get_carries_the_store_root_into_write_output_when_the_seam_is_armed`)
+/// is the pin that catches that (row 1266 probe P2 proves the armed test
+/// fails on a dropped root today; the 970 runs 03/05/06 predate the L2
+/// seam change, so their pass does not describe the current pin). Other
+/// commands pass `None` legitimately (no store is in play there); the seam
+/// is armed only for the `store get` invocations in the pin tests, as an
+/// environment variable on those child processes -- never process-wide, so
+/// it cannot leak into any other test. The pin tests include a
+/// release-profile case
+/// (`store_get_seam_refuses_a_mismatched_root_in_release_builds` in
+/// tests/cli_tests.rs) that runs in both profiles since row 1265 (its
+/// `#[cfg(not(debug_assertions))]` was deleted), and
+/// the CI CLI jobs run the suite under `--release` too, so the pin is
+/// gated in both profiles.
+fn expected_store_root() -> Option<String> {
+    std::env::var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT")
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+/// Whether `forbidden_root` is the root the seam expects
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L2). Both sides go through
+/// `resolve_output_path`, so spellings of the same directory (a trailing
+/// separator, a `.`/`..` step, a case-variant spelling on Windows) still
+/// match, while an unrelated root, a stale root, `"."` (the crate root
+/// under `cargo test`), `""` (also the working directory), and
+/// `/nonexistent` do not. A resolution failure on either side fails
+/// closed: the roots cannot be shown equal, so the call refuses. A
+/// separate pure function (no environment read) so the comparison is
+/// unit-testable without setting a process-wide variable: lib tests run
+/// in parallel in one process, and a test that set the seam variable
+/// would change what every concurrent `write_output` call sees.
+fn forbidden_root_matches_expected(forbidden_root: Option<&str>, expected: &str) -> bool {
+    let Some(root) = forbidden_root else {
+        return false;
+    };
+    match (resolve_output_path(root), resolve_output_path(expected)) {
+        (Ok(actual), Ok(want)) => actual == want,
+        _ => false,
+    }
+}
+
+/// Write `bytes` to `--output`, or to stdout when no output is given.
+///
+/// The write goes through a temp file plus an atomic rename, so a crash
+/// leaves the old file intact. `forbidden_root` is `Some` only for
+/// `store get` (R2-INF-CLI-03 rework 1): the pre-write containment check
+/// (`ensure_output_outside_store`) runs before the store is read, and a
+/// large `get` leaves a wide window for the destination directory to be
+/// swapped for a symlink or junction into the store root after that check.
+/// The rename would then replace a stored object or signature envelope
+/// with the retrieved image. So once the temp file is created, its real
+/// parent directory is canonicalized and compared against the canonical
+/// root; if it resolves inside the root the temp is removed and the write
+/// is refused. The re-check catches only a swap that happened before
+/// the temp file was created: it canonicalizes the temp's parent once,
+/// after creation and before the write, so a swap after creation is
+/// invisible to it. A swap after creation is a different matter -- it
+/// needs write access to the destination's parent directory, and the
+/// root check says nothing about that directory. The post-creation swap
+/// on Linux is narrowed, not closed, by two layers: the root's mode-bit refusal --
+/// `Store::open` refuses a group- or world-writable root, so another
+/// user cannot plant the temp name inside the root in the first place
+/// -- and the pre-rename identity check (temp_file_still_ours, below),
+/// which refuses a planted temp name regardless of the root's mode.
+/// The remaining Unix residual is only the check-then-rename race: a
+/// swap landing between the check and the rename. That refusal is a
+/// mode-bit test only (`mode & 0o022`) (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2:
+/// this paragraph used to credit the re-check with the Linux closure;
+/// the re-check runs once, after creation, so a post-creation swap is
+/// invisible to it).
+/// (CAND-R2-INF-CLI03-R3-F3-R1-L7-R1-F2-R1: this paragraph used to
+/// credit the root's mode-bit refusal alone with closing the swap; a
+/// planted temp name is refused by the identity check regardless of
+/// root mode, so the Unix residual is the check-then-rename race, not
+/// the whole write window.)
+/// POSIX.1e stores the ACL
+/// mask in the mode group bits, so a POSIX ACL grant that needs a mask
+/// write shows up there and is refused with it: a `0755` root with a
+/// POSIX ACL granting another user `rwx` is refused on Linux, not passed
+/// (CAND-R2-INF-CLI03-R3-F3 -- the rework-2 comment had this backwards:
+/// the grant forces the mask to `rwx`, `stat` shows `0775`). What the
+/// mode-bit test cannot see is the same residual as on Windows:
+/// non-POSIX ACLs -- macOS (the directory grant
+/// `chmod +a "everyone allow list,search,add_file,add_subdirectory,delete_child"` leaves
+/// `0755`), NFSv4/SMB mounts -- and a writable parent directory of the
+/// destination. On macOS `Store::open` accepts such a root: on Unix the
+/// mode-bit test refuses a mode-writable root, but on macOS it is blind
+/// to ACLs, so an ACL-broadened `0755` root is accepted, and the
+/// post-creation swap stays open there. A plain `write` ACE is not such
+/// a broadening: `write` is a non-directory permission on macOS, so
+/// that ACE is inert on a directory. On Windows the refusal does not
+/// exist at all (R2-INF-CLI-03 rework 2, F1): `Store::open` accepts any
+/// root, and the directory inherits the parent ACL, so a shared Windows
+/// root leaves the post-creation swap open as a documented residual (see
+/// `docs/spec/store.md`); the damage is bounded, because a substituted
+/// object fails the content-hash check and `get` reports it as absent or
+/// unreadable. All other call sites pass `None`: no store is in play there.
+///
+/// CAND-R2-INF-CLI03-R3-F3-R1-A2: the temp name is visible in the
+/// directory once created (`.{name}.tmp.{pid}.{slot}` with the slot
+/// seeded from a mixed 64-bit seed since A3, plus a static counter), so
+/// a co-tenant with write to the destination directory can rename the
+/// temp away between creation and rename and plant a file or symlink at
+/// the same name; the rename would then publish attacker-chosen bytes
+/// -- or a link to them -- at `--output` and exit 0. On Unix the temp's identity (`dev`, `ino`, read from the
+/// open file) is recorded at creation and re-checked against
+/// `symlink_metadata` of the path immediately before the rename; a
+/// planted file, a planted symlink, or a missing temp refuses instead
+/// of publishing. That shrinks the window to the check-then-rename
+/// instant; it cannot close it entirely, because the check and the
+/// rename are two syscalls and a swap can still land between them, but
+/// the attacker then has to win a microsecond race instead of the
+/// whole write. On Windows there is no stable file identity on stable
+/// Rust (the same reason the store pins its root with a token file
+/// instead), so the check does not run there and the substitution stays
+/// a documented residual.
+///
+/// CAND-R2-INF-CLI03-R3-F3-R1-A3: the slot seed used to be
+/// `subsec_nanos` alone, so a co-writer who could observe the pid and
+/// bracket the call to a narrow window around a chosen instant could
+/// pre-create the 64 names the write would try and force `cannot
+/// create a temporary output file`. The seed now mixes the full clock,
+/// the pid, and a per-process sequence (`temp_name_seed`, the
+/// `Store::scratch_seed` construction), so the name set for a call time
+/// is no longer enumerable. The write still fails closed if all 64
+/// names are occupied -- the failure mode is unchanged, only the
+/// attacker's ability to force it is gone.
+///
+/// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1: this function reads the
+/// store-root test seam (`expected_store_root`) once and delegates to
+/// `write_output_checked`. The lib unit tests call that function
+/// directly with `expected: None`, so an exported
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` in a developer or CI shell
+/// cannot refuse them before the containment re-check -- the crate
+/// suite is hermetic to the ambient seam. The seam wiring itself is
+/// pinned by the run()-level e2e tests in tests/cli_tests.rs, not by
+/// the unit tests.
+fn write_output(
+    output: Option<&str>,
+    bytes: &[u8],
+    forbidden_root: Option<&str>,
+) -> Result<(), String> {
+    write_output_checked(
+        output,
+        bytes,
+        forbidden_root,
+        expected_store_root().as_deref(),
+    )
+}
+
+/// The write with the seam value supplied by the caller
+/// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1): `Some(expected)` is the
+/// production path -- the value `write_output` read from the
+/// environment; `None` is the lib-unit-test path, which never consults
+/// the seam. `None` only skips the seam check below; the containment
+/// re-check further down always runs, so the unit tests still pin the
+/// refusal they were written for.
+fn write_output_checked(
+    output: Option<&str>,
+    bytes: &[u8],
+    forbidden_root: Option<&str>,
+    expected: Option<&str>,
+) -> Result<(), String> {
+    // CAND-R2-INF-CLI03-R3-F1-R1-L2/L3 (test seam): fail closed when the
+    // caller carries no forbidden root, or a root that does not resolve
+    // to the expected store root, while the seam is armed. The re-check
+    // below can only run when it knows the root; a `store get` that
+    // silently passes `None` -- or a wrong root -- re-opens the
+    // post-precheck destination swap the re-check exists to close, and
+    // no test caught it until this seam. Placed before the stdout branch
+    // on purpose: the pin is about the wiring (the root reaching
+    // `write_output`), not the destination. The check is unconditional
+    // since L3: it used to sit behind `cfg!(debug_assertions)`, so a
+    // release binary ignored the variable entirely and the pin was
+    // vacuous there. It can only deny, never allow -- unarmed it
+    // changes nothing.
+    if let Some(expected) = expected {
+        if forbidden_root.is_none() {
+            return Err(concat!(
+                "internal error: write_output reached without the store root ",
+                "(ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment ",
+                "re-check cannot run without the root",
+            )
+            .to_string());
+        }
+        if !forbidden_root_matches_expected(forbidden_root, expected) {
+            return Err(format!(
+                "internal error: write_output reached with a forbidden root ({}) that does not match the expected store root ({}) (ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT is set); the containment re-check cannot run against the wrong root",
+                forbidden_root.unwrap_or(""),
+                expected
+            ));
+        }
+    }
     let Some(path) = output else {
-        return io::stdout()
-            .write_all(bytes)
-            .map_err(|error| error.to_string());
+        // R2-INF-CLI-04: a closed stdout is a quiet success, the same as
+        // `print_line` -- a consumer that closed the pipe (`encode x | head`)
+        // must exit 0, not 1 with "Broken pipe". Any other write error is
+        // still reported. Both writers share `write_stdout` (rework 2, F1),
+        // so the policy cannot drift between them.
+        return write_stdout(bytes);
     };
     let path = Path::new(path);
     let directory = path
@@ -1091,12 +1514,16 @@ fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
         .and_then(|name| name.to_str())
         .ok_or("usage: --output needs a file name")?;
     static SLOT: AtomicU64 = AtomicU64::new(0);
-    // Seed the counter from the clock so a co-writer of the directory cannot
-    // pre-create the whole name set (the store does the same for scratch files).
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| u64::from(elapsed.subsec_nanos()))
-        .unwrap_or(0);
+    // CAND-R2-INF-CLI03-R3-F3-R1-A3: the slot seed mixes the full clock,
+    // the process id, and a per-process sequence -- the same construction
+    // as `Store::scratch_seed`. The old seed was `subsec_nanos` alone, so
+    // a co-writer who could observe the pid and bracket the call to a
+    // narrow window around a chosen instant could pre-create the 64
+    // names the write would try and force `cannot create a temporary
+    // output file`. A 30-bit seed drawn from a clock the attacker can
+    // read is guessable; the mixed 64-bit seed is not enumerable for any
+    // call time, and the per-process sequence is private to this process.
+    let seed = temp_name_seed();
     let mut temp = PathBuf::new();
     let mut file = None;
     for _ in 0..64 {
@@ -1121,11 +1548,80 @@ fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
     let Some(mut file) = file else {
         return Err("cannot create a temporary output file".to_string());
     };
+    // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): record the temp file's
+    // identity from the open handle now, before anything else can
+    // happen to the path: the name is visible in the directory once
+    // created, and a co-tenant with
+    // write to the destination directory can rename the temp away and
+    // plant a file or symlink at the same name before the rename below.
+    // The identity is re-checked immediately before the rename. A temp
+    // whose identity cannot be established is not published: refusing
+    // costs a failed write, publishing costs attacker-chosen bytes at
+    // `--output`. On Windows there is no stable file identity on stable
+    // Rust (see `temp_file_identity`), so this is Unix-only and the
+    // substitution stays a documented residual there.
+    #[cfg(unix)]
+    let temp_identity = match temp_file_identity(&file) {
+        Some(identity) => identity,
+        None => {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err("cannot identify the temporary output file".to_string());
+        }
+    };
+    // R2-INF-CLI-03 rework 1 (F1): re-check containment now that the temp
+    // file exists, against the directory the filesystem actually resolved
+    // -- the pre-write check ran before the (potentially long) store read,
+    // and the destination directory may have been swapped for a symlink or
+    // junction into the forbidden root since. The temp is still empty here,
+    // so refusing costs nothing; drop the handle first (Windows cannot
+    // remove an open file), then remove the temp. Any resolution failure
+    // fails closed: the write is refused rather than risking the store.
+    if let Some(root) = forbidden_root {
+        let inside = (|| {
+            let Ok(canonical_root) = resolve_output_path(root) else {
+                return true;
+            };
+            let Some(parent) = temp.parent() else {
+                return true;
+            };
+            let Ok(canonical_parent) = fs::canonicalize(parent) else {
+                return true;
+            };
+            canonical_parent.starts_with(&canonical_root)
+        })();
+        if inside {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(
+                "usage: --output must not be inside the store root (--root); it would overwrite a stored object or signature"
+                    .to_string(),
+            );
+        }
+    }
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
         let _ = fs::remove_file(&temp);
         return Err(error.to_string());
+    }
+    // CAND-R2-INF-CLI03-R3-F3-R1-A2 (Unix): the temp is still the file
+    // this process created, or the write is refused. The rename below
+    // publishes whatever the temp path names at that instant -- a file
+    // or symlink planted at the temp name after creation
+    // would land at `--output` and the CLI would exit 0. The check runs
+    // immediately before the rename so the window is the
+    // check-then-rename instant, not the whole write; a swap landing
+    // inside that instant is still possible (two syscalls), and is a
+    // residual. A refusal removes the temp path -- for a planted
+    // symlink that removes the link, not its target.
+    #[cfg(unix)]
+    if !temp_file_still_ours(&temp, temp_identity) {
+        let _ = fs::remove_file(&temp);
+        return Err(
+            "refusing to publish --output: the temporary output file was replaced before the rename"
+                .to_string(),
+        );
     }
     // `rename` replaces the destination entry (it does not write through a
     // symbolic link), so a crash leaves the old file intact.
@@ -1134,6 +1630,70 @@ fn write_output(output: Option<&str>, bytes: &[u8]) -> Result<(), String> {
         return Err(error.to_string());
     }
     Ok(())
+}
+
+/// Seed for the temp-name slots (CAND-R2-INF-CLI03-R3-F3-R1-A3): the same
+/// construction as `Store::scratch_seed` -- the full clock in nanoseconds,
+/// the process id rotated into the high half, and a per-process sequence
+/// multiplied by the golden-ratio constant. The clock alone is not enough:
+/// its sub-second part is the only part that varies quickly, and an
+/// attacker who can read the clock and bracket the call time can
+/// enumerate it; the pid separates processes, the sequence separates
+/// calls inside one process (and is private to it), and the full
+/// nanosecond count separates runs. The names are still not a secret --
+/// they are visible in the directory once created, and the A2 identity
+/// check still guards the post-creation swap -- but they can no longer
+/// be enumerated in advance, so occupying the name set for a call time
+/// is no longer feasible: the attacker would have to guess the exact
+/// call nanosecond AND the process-private sequence.
+fn temp_name_seed() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    nanos
+        ^ u64::from(std::process::id()).rotate_left(32)
+        ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// A stable identity for a file, when the platform exposes one
+/// (CAND-R2-INF-CLI03-R3-F3-R1-A2): the open handle's `(dev, ino)` on
+/// Unix. The identity is read from the handle, never the path, so it is
+/// the file this process created even if the path has already been
+/// swapped underneath it. On Windows there is no file-index identity on
+/// stable Rust: `MetadataExt::file_index` and `volume_serial_number`
+/// are nightly-only (`windows_by_handle`, rust-lang/rust#63010), and
+/// this crate forbids `unsafe` code, so the Win32
+/// `GetFileInformationByHandle` route is closed too -- the same reason
+/// the store pins its root with a token file instead. The pre-rename
+/// check therefore does not run on Windows, and the temp-name
+/// substitution stays a documented residual there.
+#[cfg(unix)]
+fn temp_file_identity(file: &fs::File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Whether the path still names the temp file this process created
+/// (CAND-R2-INF-CLI03-R3-F3-R1-A2): on Unix the `(dev, ino)` recorded
+/// at creation must match `symlink_metadata` of the path now, and the
+/// path must not be a symlink. `symlink_metadata` (not `metadata`) so a
+/// planted symlink is seen as a link, not followed to its target.
+/// Anything else refuses: a planted file has a different inode, a
+/// planted symlink fails the link check, a renamed-away temp fails the
+/// lookup. A hard link to the same file passes by construction -- it IS
+/// the same file, same bytes -- so it is not a substitution. The check
+/// is the seam the unit tests pin; `write_output` calls it immediately
+/// before the rename.
+#[cfg(unix)]
+fn temp_file_still_ours(temp: &Path, identity: (u64, u64)) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(temp) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.dev() == identity.0 && meta.ino() == identity.1
 }
 
 /// Refuse an output path that names an input: a truncating write would destroy
@@ -1152,6 +1712,73 @@ fn ensure_distinct(input: &str, output: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuse an output path that resolves inside a store root: `write_output`
+/// writes through a temp file plus an atomic rename, and that rename would
+/// replace a stored object or signature envelope with the retrieved image,
+/// so a read command would silently destroy store evidence (R2-INF-CLI-03).
+/// The check runs before `Store::open` and before any read or write, so a
+/// refusal leaves no partial state behind -- not even `write_output`'s temp
+/// file, and not even a store directory. A path that cannot be resolved
+/// fails closed: the read is refused rather than risking the store.
+/// This is an early, best-effort refusal that creates no state: it
+/// resolves the not-yet-created root lexically, so a mistyped spelling
+/// can pass it, and the re-check in `write_output` is the gate
+/// (R2-INF-CLI-03 rework 2, F2).
+fn ensure_output_outside_store(root: &str, output: Option<&str>) -> Result<(), String> {
+    let Some(output) = output else {
+        return Ok(());
+    };
+    let canonical_root = resolve_output_path(root).map_err(|error| error.to_string())?;
+    let resolved = resolve_output_path(output).map_err(|error| error.to_string())?;
+    if resolved.starts_with(&canonical_root) {
+        return Err(
+            "usage: --output must not be inside the store root (--root); it would overwrite a stored object or signature"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve a path the way the filesystem will see it: absolutize against
+/// the working directory, canonicalize the longest existing ancestor (the
+/// file itself usually does not exist yet), then re-apply the remaining
+/// components lexically, so `..` cannot smuggle the path back under the
+/// store root and a symlink cannot hide where the write will land.
+fn resolve_output_path(path: &str) -> io::Result<PathBuf> {
+    let absolute = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest: Vec<Component<'_>> = Vec::new();
+    while fs::canonicalize(existing).is_err() {
+        match existing.parent() {
+            Some(parent) => {
+                rest.push(
+                    existing
+                        .components()
+                        .next_back()
+                        .expect("a path with a parent has a last component"),
+                );
+                existing = parent;
+            }
+            None => return fs::canonicalize(existing),
+        }
+    }
+    let mut resolved = fs::canonicalize(existing)?;
+    for component in rest.iter().rev() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            _ => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
 fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, String> {
     if let Some(path) = flags.get("--sign-file") {
         if path.is_empty() {
@@ -1163,7 +1790,7 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
             // The caller accepts the exposure explicitly (the same shape
             // as --i-accept-argv-key-leak): say so on stderr, or the
             // signed object hides that its seed was exposed.
-            eprintln!("warning: --allow-insecure-seed was passed; the seed file may be readable by other users");
+            note_stderr("warning: --allow-insecure-seed was passed; the seed file may be readable by other users");
         } else {
             #[cfg(unix)]
             {
@@ -1210,7 +1837,9 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
                     .to_string(),
             );
         }
-        eprintln!("warning: the signing seed was passed on argv and may be visible to other users");
+        note_stderr(
+            "warning: the signing seed was passed on argv and may be visible to other users",
+        );
         return parse_seed(seed).map(Some);
     }
     match std::env::var("ACTIVE_INFINITY_SIGN_SEED") {
@@ -1221,10 +1850,23 @@ fn signing_seed(flags: &BTreeMap<String, String>) -> Result<Option<[u8; 32]>, St
         Ok(seed) => {
             // Signing from the environment is still signing: say so, or an
             // operator cannot tell a signed object from an unsigned one.
-            eprintln!("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
-            parse_seed(&seed).map(Some)
+            // But the note claims a completed signature, so it is emitted
+            // only after the seed parses (CAND-R2-INF-CLI02-R1-F5-R1-L2):
+            // with an invalid seed the command exits 2, and stderr must
+            // not say it signed.
+            let seed = parse_seed(&seed).map(Some)?;
+            note_stderr("note: signed with the seed from ACTIVE_INFINITY_SIGN_SEED");
+            Ok(seed)
         }
-        Err(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // A set-but-non-Unicode value is not "unset": silently storing
+        // an unsigned object would contradict the empty-value refusal
+        // above and COPILOT-MARATHON.md:943
+        // (CAND-R2-INF-CLI02-R1-F5-R1-F1).
+        Err(std::env::VarError::NotUnicode(_)) => Err(
+            "usage: ACTIVE_INFINITY_SIGN_SEED is set but is not valid Unicode; unset it or provide a 64-hex seed"
+                .to_string(),
+        ),
     }
 }
 
@@ -1297,7 +1939,11 @@ usage: active-infinity-cli <command> [options]
       processes. --sign-file refuses a seed file other users can read;
       where the platform cannot check that, --allow-insecure-seed accepts
       the exposure explicitly. --verify requires an envelope and --key pins
-      the signer.
+      the signer. Without --key, --verify proves only that the envelope is
+      self-consistent with its own key, not who signed it. An unpinned
+      verification still delivers the image and prints the note, but exits
+      3, so a gate checking only the exit code cannot mistake it for a
+      pinned-key check.
       `signature` prints the stored key and hash.
   dict train --output <dict> [--size N] <sample>...
   dict apply --dictionary <dict> [--decompress] [--level N] [--max-bytes N] [--output PATH] <input>
@@ -1317,7 +1963,7 @@ usage: active-infinity-cli <command> [options]
       This text.
 
 Every command rejects unknown flags and extra arguments. Exit codes: 0 success,
-1 failure, 2 usage.
+1 failure, 2 usage, 3 unpinned verification.
 
 Examples:
   active-infinity-cli encode app.active --name app.active --output app.ainf
@@ -1332,4 +1978,550 @@ Compression is transport and storage only; the content hash is always computed
 over the uncompressed canonical image.",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory under `%TEMP%` that deletes itself when the test
+    /// ends, so a unit test never leaves `write-output-*` dirs behind.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "active-infinity-cli-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("temp dir");
+        TempDir { path }
+    }
+
+    /// Create a directory link pointing at `target`: a symlink on Unix, a
+    /// junction on Windows (junctions need no privilege; `mklink /J` is a
+    /// Windows built-in, like the `fsutil` the e2e suite already shells out
+    /// to).
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).expect("symlink dir");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    link.to_str().expect("link path"),
+                    target.to_str().expect("target path"),
+                ])
+                .status()
+                .expect("spawn mklink");
+            assert!(status.success(), "mklink /J failed");
+        }
+    }
+
+    /// R2-INF-CLI-03 rework 1 (F1): `write_output` re-checks containment
+    /// after the temp file is created. A destination directory that is a
+    /// symlink or junction into the forbidden root -- the deterministic
+    /// stand-in for the directory being swapped after the pre-write check
+    /// -- is refused, the temp file is removed, and nothing lands in the
+    /// root. The control next door proves the check does not over-refuse:
+    /// the same call with a genuinely outside destination writes the file.
+    /// The call goes through `write_output_checked` with `expected: None`
+    /// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the ambient seam cannot
+    /// refuse it -- the re-check is what this test pins, not the seam.
+    #[test]
+    fn write_output_refuses_a_temp_whose_real_parent_is_the_forbidden_root() {
+        let dir = temp_dir("write-output-forbidden-root");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("forbidden root");
+        let outside = dir.path.join("export");
+        fs::create_dir_all(&outside).expect("export dir");
+        link_dir(&root, &outside.join("link"));
+
+        let through_link = outside.join("link").join("out.ainf");
+        let refused = write_output_checked(
+            Some(through_link.to_str().expect("output path")),
+            b"retrieved image",
+            Some(root.to_str().expect("root path")),
+            None,
+        );
+        let Err(error) = refused else {
+            panic!("write through a link into the root must refuse");
+        };
+        assert!(
+            error.contains("must not be inside the store root"),
+            "unexpected refusal: {error}"
+        );
+        // Nothing landed in the root: no object, and the temp file the
+        // write created there was removed again.
+        assert!(
+            fs::read_dir(&root).expect("read root").next().is_none(),
+            "the refused write must leave the root empty"
+        );
+        // The export directory holds only the link itself: no temp file
+        // leaked outside the root either.
+        let mut entries: Vec<_> = fs::read_dir(&outside)
+            .expect("read export")
+            .map(|entry| entry.expect("export entry").file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("link")],
+            "the refused write must leave no temp file behind"
+        );
+
+        // Control: the same bytes to a genuinely outside path succeed.
+        let control = outside.join("out.ainf");
+        write_output_checked(
+            Some(control.to_str().expect("control path")),
+            b"retrieved image",
+            Some(root.to_str().expect("root path")),
+            None,
+        )
+        .expect("control write");
+        assert_eq!(
+            fs::read(&control).expect("control read"),
+            b"retrieved image".to_vec()
+        );
+    }
+
+    /// R2-INF-CLI-03 rework 2 (F2): the `store get` write path goes
+    /// through `store_get_output`, so the forbidden root is passed into
+    /// `write_output`'s re-check. This pins the HELPER: if the helper
+    /// stopped passing the root (or the re-check were removed), the write
+    /// through the link would succeed and this test would fail at the
+    /// refusal assertion. It does NOT pin the call site -- a refactor
+    /// that bypasses the helper, or passes `None` at the `store get`
+    /// arm, still passes this test (CAND-R2-INF-CLI03-R3-F1; probe:
+    /// checks-log runs 03/05/06). The call-site pin is the run()-level
+    /// e2e test in tests/cli_tests.rs that arms the
+    /// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` seam. The link is the
+    /// deterministic stand-in for a destination directory swapped into
+    /// the root after the pre-write check, exactly as in the rework-1
+    /// unit test -- the difference is the call under test: the helper
+    /// `store get` actually uses, not `write_output` called directly.
+    /// The call goes through `store_get_output_checked` with
+    /// `expected: None` (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the
+    /// ambient seam cannot refuse it -- the helper and the re-check are
+    /// what this test pins, not the seam.
+    #[test]
+    fn store_get_output_refuses_a_write_through_a_link_into_the_root() {
+        let dir = temp_dir("store-get-output-forbidden-root");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("forbidden root");
+        let outside = dir.path.join("export");
+        fs::create_dir_all(&outside).expect("export dir");
+        link_dir(&root, &outside.join("link"));
+
+        let through_link = outside.join("link").join("out.ainf");
+        let refused = store_get_output_checked(
+            root.to_str().expect("root path"),
+            Some(through_link.to_str().expect("output path")),
+            b"retrieved image",
+            None,
+        );
+        let Err(error) = refused else {
+            panic!("store_get_output through a link into the root must refuse");
+        };
+        assert!(
+            error.contains("must not be inside the store root"),
+            "unexpected refusal: {error}"
+        );
+        assert!(
+            fs::read_dir(&root).expect("read root").next().is_none(),
+            "the refused write must leave the root empty"
+        );
+
+        // Control: the same bytes to a genuinely outside path, through
+        // the same helper, succeed -- the helper does not over-refuse.
+        let control = outside.join("out.ainf");
+        store_get_output_checked(
+            root.to_str().expect("root path"),
+            Some(control.to_str().expect("control path")),
+            b"retrieved image",
+            None,
+        )
+        .expect("control write");
+        assert_eq!(
+            fs::read(&control).expect("control read"),
+            b"retrieved image".to_vec()
+        );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1: the lib unit tests are
+    /// hermetic to the ambient store-root seam. Before this fix, an
+    /// exported `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` made the two
+    /// containment tests above fail: `write_output` read the seam and
+    /// refused before the containment re-check, so the assertion on
+    /// "must not be inside the store root" never ran (row-1267 probe
+    /// P0: 2 passed, 2 failed). The containment tests now call the
+    /// `*_checked` variants with `expected: None`, so they never
+    /// consult the seam; this test proves it by re-running exactly
+    /// those tests in a child process -- this test binary, via
+    /// `std::env::current_exe` -- with the variable armed to an
+    /// unrelated root, and asserting the child passes them. The child
+    /// is filtered with `--exact` to the test names below: the filter
+    /// must NOT match this test itself, or the child would spawn its
+    /// own children forever. On Unix the filter also covers the
+    /// temp-name test (`write_output_succeeds_when_the_predictable_
+    /// temp_names_are_occupied`), which calls `write_output` in-process
+    /// too; on Windows that test does not exist (`#[cfg(unix)]`), so
+    /// the child reports 2 passed there and 3 on Unix. The seam wiring
+    /// itself -- the outer `write_output` reading the variable -- is
+    /// pinned by the run()-level e2e tests in tests/cli_tests.rs, not
+    /// here.
+    #[test]
+    fn lib_unit_tests_are_hermetic_to_the_ambient_store_root_seam() {
+        let dir = temp_dir("hermetic-gate-root");
+        let armed = dir.path.join("armed-root");
+        fs::create_dir_all(&armed).expect("armed root");
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .env("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT", &armed)
+            .args([
+                "--exact",
+                "tests::write_output_refuses_a_temp_whose_real_parent_is_the_forbidden_root",
+                "tests::store_get_output_refuses_a_write_through_a_link_into_the_root",
+                "tests::write_output_succeeds_when_the_predictable_temp_names_are_occupied",
+            ])
+            .output()
+            .expect("spawn child test binary");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child suite with the seam armed must pass.\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        // The child reports exactly the filtered tests: 2 on Windows,
+        // 3 on Unix (the temp-name test is Unix-only).
+        #[cfg(unix)]
+        let expected_summary = "3 passed; 0 failed";
+        #[cfg(not(unix))]
+        let expected_summary = "2 passed; 0 failed";
+        assert!(
+            stdout.contains(expected_summary),
+            "child must report the containment tests passing ({expected_summary}).\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    /// CAND-R2-INF-CLI02-R1-F5-R1-L6: `escape_note_arg` escapes every
+    /// control character so a path interpolated into a stderr note can
+    /// never split the note into two lines or forge a `note:` line, and
+    /// leaves every other character -- including the backslash in a
+    /// Windows path and any quotes -- byte-identical, so the L4 pin
+    /// (`stderr_notes_are_pinned_on_a_normal_handle`) keeps passing
+    /// unchanged on normal paths.
+    #[test]
+    fn escape_note_arg_escapes_controls_and_leaves_normal_paths_alone() {
+        // Normal paths are untouched (identity for control-free strings).
+        assert_eq!(escape_note_arg("app.ainf"), "app.ainf");
+        assert_eq!(
+            escape_note_arg(r"C:\Users\Usuario\AppData\Local\Temp\app2.ainf"),
+            r"C:\Users\Usuario\AppData\Local\Temp\app2.ainf"
+        );
+        assert_eq!(escape_note_arg("a\"b\\c"), "a\"b\\c");
+        // The short forms.
+        assert_eq!(escape_note_arg("a\nb"), r"a\nb");
+        assert_eq!(escape_note_arg("a\rb"), r"a\rb");
+        assert_eq!(escape_note_arg("a\tb"), r"a\tb");
+        // The rest get `\u{xx}`: ESC, DEL, NUL, and a C1 control.
+        assert_eq!(escape_note_arg("a\u{1b}b"), r"a\u{1b}b");
+        assert_eq!(escape_note_arg("a\u{7f}b"), r"a\u{7f}b");
+        assert_eq!(escape_note_arg("a\u{0}b"), r"a\u{0}b");
+        assert_eq!(escape_note_arg("a\u{85}b"), r"a\u{85}b");
+        // A forged note smuggled inside a path escapes to a single line.
+        assert_eq!(
+            escape_note_arg("out\nnote: verified self-consistent signature; signer NOT pinned"),
+            r"out\nnote: verified self-consistent signature; signer NOT pinned"
+        );
+        // No line break or ESC survives the escaping.
+        let escaped = escape_note_arg("x\ny\rz\u{1b}w");
+        assert!(
+            !escaped.contains('\n'),
+            "escaped form must hold no LF: {escaped}"
+        );
+        assert!(
+            !escaped.contains('\r'),
+            "escaped form must hold no CR: {escaped}"
+        );
+        assert!(
+            !escaped.contains('\u{1b}'),
+            "escaped form must hold no ESC: {escaped}"
+        );
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F1-R1-L2: the seam pins the store root, not
+    /// `Some(_)`. The comparison is a pure function (no environment
+    /// read) so it is unit-testable without setting a process-wide
+    /// variable -- lib tests run in parallel in one process, and a test
+    /// that set the seam variable would change what every concurrent
+    /// `write_output` call sees. The `write_output` wiring itself is
+    /// pinned by the run()-level e2e tests in tests/cli_tests.rs, which
+    /// arm the seam on the child process only.
+    #[test]
+    fn forbidden_root_matches_expected_pins_the_store_root() {
+        let dir = temp_dir("forbidden-root-matches-expected");
+        let root = dir.path.join("store");
+        fs::create_dir_all(&root).expect("expected root");
+        let expected = root.to_str().expect("root path");
+        // The root itself, and spellings of the same directory, match.
+        assert!(forbidden_root_matches_expected(Some(expected), expected));
+        let with_trailing_separator = format!("{expected}/");
+        assert!(forbidden_root_matches_expected(
+            Some(&with_trailing_separator),
+            expected
+        ));
+        let with_dot_dot = dir.path.join("store").join("..").join("store");
+        assert!(forbidden_root_matches_expected(
+            Some(with_dot_dot.to_str().expect("dot-dot path")),
+            expected
+        ));
+        // A missing root, and every wrong root from the finding, refuse.
+        assert!(!forbidden_root_matches_expected(None, expected));
+        assert!(!forbidden_root_matches_expected(Some(""), expected));
+        // `.` and `""` resolve against the working directory, which is
+        // the crate root under `cargo test` -- never the store under the
+        // temp dir.
+        assert!(!forbidden_root_matches_expected(Some("."), expected));
+        assert!(!forbidden_root_matches_expected(
+            Some("/nonexistent"),
+            expected
+        ));
+        let stale = dir.path.join("old-store");
+        assert!(!forbidden_root_matches_expected(
+            Some(stale.to_str().expect("stale path")),
+            expected
+        ));
+        let unrelated = dir.path.join("unrelated");
+        assert!(!forbidden_root_matches_expected(
+            Some(unrelated.to_str().expect("unrelated path")),
+            expected
+        ));
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A2: the pre-rename seam
+    /// (`temp_file_still_ours`) pins the temp file's identity. The race
+    /// itself -- a swap between creation and rename inside
+    /// `write_output` -- has no hook a test can drive deterministically,
+    /// so these tests pin the exact check the rename path calls, in
+    /// every substitution shape the finding names: an untouched temp
+    /// still passes, a rename-away plus a planted file refuses, a
+    /// rename-away plus a planted symlink refuses, and a missing temp
+    /// refuses. A wrong identity (another file's `(dev, ino)`) refuses
+    /// too, so the check compares identities, not mere existence. A
+    /// hard link to the same file passes: it IS the same file, same
+    /// bytes, so publishing it is not a substitution. On Windows the
+    /// check does not exist (no stable file identity), so this test is
+    /// Unix-only.
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_identity_check_pins_the_created_temp_file() {
+        let dir = temp_dir("temp-identity-check");
+        let temp = dir.path.join(".out.ainf.tmp.123.456");
+        let file = fs::File::create_new(&temp).expect("create temp");
+        let identity = temp_file_identity(&file).expect("identity");
+        // Untouched: the check passes.
+        assert!(temp_file_still_ours(&temp, identity));
+        // A wrong identity -- another file's (dev, ino) -- refuses, so
+        // the check compares identities, not mere existence.
+        let other = dir.path.join("other");
+        let other_file = fs::File::create_new(&other).expect("create other");
+        let other_identity = temp_file_identity(&other_file).expect("other identity");
+        assert_ne!(
+            identity, other_identity,
+            "test setup: distinct files share no identity"
+        );
+        assert!(!temp_file_still_ours(&temp, other_identity));
+        drop(other_file);
+        // A hard link to the same file passes: same inode, same bytes.
+        let hard = dir.path.join("hard-link");
+        fs::hard_link(&temp, &hard).expect("hard link");
+        assert!(temp_file_still_ours(&hard, identity));
+        // Rename-away plus a planted file at the same name refuses: the
+        // planted file has a different inode.
+        let stash = dir.path.join("stashed-temp");
+        fs::rename(&temp, &stash).expect("rename temp away");
+        fs::write(&temp, b"attacker bytes").expect("plant file");
+        assert!(!temp_file_still_ours(&temp, identity));
+        // Rename-away plus a planted symlink at the same name refuses:
+        // the check sees the link, not its target.
+        fs::remove_file(&temp).expect("remove planted file");
+        std::os::unix::fs::symlink(&stash, &temp).expect("plant symlink");
+        assert!(!temp_file_still_ours(&temp, identity));
+        // A missing temp refuses.
+        fs::remove_file(&temp).expect("remove planted symlink");
+        assert!(!temp_file_still_ours(&temp, identity));
+        drop(file);
+    }
+
+    /// CAND-R2-INF-CLI03-R3-F3-R1-A3: the temp-name slots are not
+    /// enumerable from observable quantities. Before this fix the seed
+    /// was `subsec_nanos` alone, so a co-writer who could observe the
+    /// pid (any local user can), knew the slot counter starts at 0 in a
+    /// fresh process and advances by one per attempt, and could bracket
+    /// the victim's call to a narrow window around a chosen instant --
+    /// the attacker triggers the victim, or the victim runs on a
+    /// schedule -- could pre-create every name the write would try and
+    /// force `cannot create a temporary output file`. The probe is that
+    /// attack, run against `write_output` itself: occupy the whole name
+    /// set for a 77-microsecond window around a chosen instant,
+    /// spin-wait to the instant, and call. Pre-fix this test FAILS with
+    /// exactly that error (Linux probe runs P1/P2); post-fix it passes,
+    /// because the seed mixes the full clock, the pid, and a
+    /// per-process sequence (`temp_name_seed`, the
+    /// `Store::scratch_seed` construction), so the 64 names the write
+    /// tries are 64-bit values the attacker cannot enumerate for any
+    /// call time -- the pre-created set is the old scheme's names for
+    /// this call, and the new scheme never tries them (collision
+    /// probability ~64 x 77,576 / 2^64).
+    ///
+    /// Unix-only (`#[cfg(unix)]`): the timed pre-creation is only
+    /// practical where file creation is cheap. On Linux (Docker
+    /// rust:1.99) the window costs ~77,576 files in well under a
+    /// second, and the diagnostic (diag.rs, checks-log RUN 03) measured
+    /// the call-start -> clock-read latency at p50 8.9us / p95 12.7us /
+    /// max 44.8us with the spin-wait overshoot spiking to ~43us
+    /// (target -> clockread max 56us observed) -- the window's far edge
+    /// at target + 75us covers that with margin, and the self-check
+    /// below (50us of room) discards an attempt whose call started too
+    /// late. On Windows the same window would cost ~20s of creation
+    /// plus ~9s of removal per run (file creation there measures
+    /// ~260us/file, RUN 02b diagnosis; the entry latency is 10-34us,
+    /// so a 10us window never reproduced -- the seed read lands past
+    /// its far edge), and the test would be timing-sensitive under
+    /// load; the fix itself is platform-independent (the same
+    /// `temp_name_seed` on every platform), the mechanism is proven on
+    /// Linux where the attack is practical, and the Windows binary gets
+    /// the identical fix verified by the full Windows regression. The
+    /// window is 77 microseconds wide ([target - 2us, target + 75us])
+    /// plus a 512-slot margin for the process-wide `SLOT` counter (it
+    /// advances by one per `write_output` attempt anywhere in this
+    /// process; this binary makes only a handful of such calls, so 512
+    /// is an order of magnitude of margin): about 77,576 files. The
+    /// call is placed inside the window by a spin-wait; each attempt
+    /// self-checks that the call started inside the window with 50us
+    /// of room for the clock read, and retries (up to 5) if a slow
+    /// machine or a scheduling hiccup misplaces it, so a pass is never
+    /// vacuous: the test only calls `write_output` when the call is
+    /// provably inside the pre-created old-scheme name set. The
+    /// pre-creation mirrors the production format string exactly
+    /// (`.{name}.tmp.{pid}.{slot}`); the pre-fix probe run is the
+    /// evidence the mirror is exact -- a wrong format would not block
+    /// the old scheme and the probe would not reproduce.
+    /// The call goes through `write_output_checked` with `expected: None`
+    /// (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F1), so the ambient seam cannot
+    /// refuse it on Unix either -- the temp-name behaviour is what this
+    /// test pins, not the seam.
+    #[cfg(unix)]
+    #[test]
+    fn write_output_succeeds_when_the_predictable_temp_names_are_occupied() {
+        const WINDOW_BEFORE_NANOS: u64 = 2_000;
+        const WINDOW_AFTER_NANOS: u64 = 75_000;
+        const SLOT_MARGIN: u64 = 512;
+        const ATTEMPTS: usize = 5;
+        let dir = temp_dir("temp-name-slot-dos");
+        let name = "out.ainf";
+        let pid = std::process::id();
+        for attempt in 1..=ATTEMPTS {
+            let attempt_dir = dir.path.join(format!("attempt-{attempt}"));
+            fs::create_dir_all(&attempt_dir).expect("attempt dir");
+            // Pick a target ~6s out, mid-second so the window cannot
+            // wrap the second boundary; 6s leaves headroom for the
+            // pre-creation even on a slow filesystem.
+            let base = std::time::SystemTime::now() + std::time::Duration::from_secs(6);
+            let sub = base
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .subsec_nanos();
+            let adjust = if sub < 300_000_000 {
+                300_000_000 - sub
+            } else if sub > 700_000_000 {
+                1_000_000_000 - sub + 300_000_000
+            } else {
+                0
+            };
+            let target = base + std::time::Duration::from_nanos(u64::from(adjust));
+            let target_nanos = target
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos() as u64;
+            let lo_sub = (target_nanos - WINDOW_BEFORE_NANOS) % 1_000_000_000;
+            let hi_sub = (target_nanos + WINDOW_AFTER_NANOS) % 1_000_000_000;
+            // Occupy every old-scheme name for the window, plus the SLOT
+            // margin and the 64 attempts: [lo_sub, hi_sub + 512 + 63].
+            let first = lo_sub;
+            let last = hi_sub + SLOT_MARGIN + 63;
+            let mut created = 0u64;
+            for slot in first..=last {
+                let path = attempt_dir.join(format!(".{name}.tmp.{pid}.{slot}"));
+                fs::File::create_new(&path).expect("pre-create temp name");
+                created += 1;
+            }
+            // Spin-wait to the target, then call immediately: the clock
+            // read inside `write_output` lands within microseconds of
+            // the target, inside the occupied window.
+            while std::time::SystemTime::now() < target {
+                std::hint::spin_loop();
+            }
+            let before = std::time::SystemTime::now();
+            let before_sub = before
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .subsec_nanos() as u64;
+            // Self-check: the call must start inside the window with at
+            // least 50us of room for the clock read (the measured
+            // entry latency peaks at ~45us); otherwise this attempt
+            // proves nothing -- discard it and retry.
+            if before_sub < lo_sub || before_sub + 50_000 > hi_sub {
+                eprintln!(
+                    "A3 probe attempt {attempt}: call started outside the window (before_sub={before_sub}, window=[{lo_sub}, {hi_sub}]); retrying"
+                );
+                let _ = fs::remove_dir_all(&attempt_dir);
+                if attempt == ATTEMPTS {
+                    panic!(
+                        "test setup: the call could not be placed inside the pre-created window after {ATTEMPTS} attempts"
+                    );
+                }
+                continue;
+            }
+            let output = attempt_dir.join(name);
+            let result = write_output_checked(
+                Some(output.to_str().expect("output path")),
+                b"retrieved image",
+                None,
+                None,
+            );
+            match result {
+                Ok(()) => {
+                    assert_eq!(
+                        fs::read(&output).expect("output read"),
+                        b"retrieved image".to_vec()
+                    );
+                    eprintln!(
+                        "A3 probe attempt {attempt}: write succeeded with {created} predictable names occupied (window [{lo_sub}, {hi_sub}], pid {pid}, before_sub={before_sub})"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    panic!(
+                        "write_output failed with {created} predictable temp names occupied (attempt {attempt}, window [{lo_sub}, {hi_sub}], pid {pid}, before_sub={before_sub}): {error}"
+                    );
+                }
+            }
+        }
+        unreachable!("attempt loop always returns or panics");
+    }
 }

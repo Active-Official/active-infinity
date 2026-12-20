@@ -172,6 +172,48 @@ if (!first.AsSpan().SequenceEqual(second))
 }
 new Image(first).Validate();
 
+// R2-INF-POLY-03: a lone surrogate must be refused with infinity/utf8,
+// not silently replaced by U+FFFD and compiled. Cover the source, the
+// name, and both surrogate halves. A paired surrogate is a valid
+// supplementary character and must still compile.
+try
+{
+    Image.FromActive("name = \"\uD800\"\nport = 1\n", "s.active");
+    throw new Exception("a lone high surrogate in the source was compiled");
+}
+catch (ActiveInfinityException error)
+{
+    if (error.Code != "infinity/utf8")
+    {
+        throw new Exception($"a lone high surrogate in the source gave the wrong code {error.Code}");
+    }
+}
+try
+{
+    Image.FromActive("name = \"\uDC00\"\nport = 1\n", "s.active");
+    throw new Exception("a lone low surrogate in the source was compiled");
+}
+catch (ActiveInfinityException error)
+{
+    if (error.Code != "infinity/utf8")
+    {
+        throw new Exception($"a lone low surrogate in the source gave the wrong code {error.Code}");
+    }
+}
+try
+{
+    Image.FromActive(source, "bad\uD800.active");
+    throw new Exception("a lone surrogate in the name was compiled");
+}
+catch (ActiveInfinityException error)
+{
+    if (error.Code != "infinity/utf8")
+    {
+        throw new Exception($"a lone surrogate in the name gave the wrong code {error.Code}");
+    }
+}
+new Image(Image.FromActive("name = \"\uD83D\uDE00\"\nport = 1\n", "p.active")).Validate();
+
 Image full = Image.FromFile(Path.Combine(root, "tests", "vectors", "valid", "full.ainf"));
 string json = full.RedactedJson();
 if (json.Contains("CANARY_SECRET_"))

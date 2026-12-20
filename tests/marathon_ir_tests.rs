@@ -58,7 +58,12 @@ fn a_secret_ref_module_reports_having_a_secret() {
 fn a_type_name_does_not_echo_its_members() {
     // A schema type can carry a copy of a secret as an enum member; `name()` is a
     // diagnostics string and must not print it.
-    let spec = TypeSpec::Enum(vec!["hunter2-canary".to_string(), "b".to_string()]);
+    // R2-INF-CANON-02 rework 2 F4: the member CONTAINS the secret rather
+    // than equaling it, so the module encodes and the decoded-image check
+    // below runs again. A member equal to the secret would refuse the
+    // encode; the equality-refusal cases live in
+    // `tests/r2_inf_canon_02_tests.rs`.
+    let spec = TypeSpec::Enum(vec!["x-hunter2-canary-y".to_string(), "b".to_string()]);
     let name = spec.name();
     assert!(!name.contains("hunter2-canary"), "{name}");
     assert!(name.contains('2'), "the member count is kept: {name}");

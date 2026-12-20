@@ -4,7 +4,9 @@
 //! the code as it stood before the fix.
 
 use active_infinity::layout::{Header, Limits, Section};
-use active_infinity::{encode, validate, validate_with, DecodeOpts, InfinityModule, Inode};
+use active_infinity::{
+    encode, encode_with_limits, validate, validate_with, DecodeOpts, InfinityModule, Inode,
+};
 
 fn image() -> Vec<u8> {
     let mut module = InfinityModule::new();
@@ -204,11 +206,17 @@ fn a_self_loop_is_a_cycle() {
 fn a_detached_blob_size_is_held_to_the_ceiling() {
     // A blob that travels without bytes still declares its size. That claim is
     // part of the module, so it cannot exceed the blob ceiling.
+    //
+    // R2-INF-ENC-02: the ceiling is now held at encode too, so this image
+    // is built with a raised ceiling (600 MiB declared, 1 GiB allowed) and
+    // the test pins the VALIDATE-side check, exactly as before. The
+    // encode-side refusal of the same shape is pinned by
+    // r2_inf_enc_02_tests::r2_inf_enc02_blob_600mib_detached_refused_at_encode.
     let mut module = InfinityModule::new();
     let media = module.push(Inode::Str("application/octet-stream".to_string()));
     let blob = module.push(Inode::Blob {
         hash: [7u8; 32],
-        size: u64::MAX,
+        size: 600 << 20,
         tainted: false,
         media_type: "application/octet-stream".to_string(),
         payload: None,
@@ -217,7 +225,14 @@ fn a_detached_blob_size_is_held_to_the_ceiling() {
         fields: vec![("media".to_string(), media), ("blob".to_string(), blob)],
     });
     module.set_root(Some(root));
-    let bytes = encode(&module).expect("encode");
+    let bytes = encode_with_limits(
+        &module,
+        Limits {
+            max_blob_bytes: 1 << 30,
+            ..Limits::default()
+        },
+    )
+    .expect("encode");
     let error = validate(&bytes).expect_err("an impossible detached size is refused");
     assert_eq!(error.code(), "infinity/limit", "{error:?}");
 }
@@ -373,6 +388,114 @@ fn a_dangling_provenance_string_is_a_provenance_fault() {
     assert_eq!(error.code(), "infinity/provenance", "{error:?}");
 }
 
+/// R2-INF-VAL-03: `decode_provenance` must not return an unredacted secret
+/// from a non-canonical image on the lenient path.
+///
+/// A provenance entry's value is a string id, so surgery can repoint it at
+/// any string in the public heap -- including a string that contains a
+/// secret literal. The default path already refuses the forged image (the
+/// INF-02 canonicality proof), but the lenient path used to hand the
+/// carrier text back verbatim, exposing the secret through a metadata
+/// accessor. The fix redacts `Validated::provenance()` against the
+/// module's secrets, so the lenient path returns the `***SECRET***`
+/// marker instead of the secret.
+///
+/// The carrier contains the secret as a substring ("xxTOPSECRET-VALUExx"):
+/// a `Str` that EQUALS the whole secret no longer encodes (CANON-02
+/// `reject_secrets_in_labels` refuses a whole secret stored as a public
+/// string-heap entry), so the audit's whole-secret probe shape cannot be
+/// used here.
+#[test]
+fn lenient_provenance_must_not_return_a_secret_verbatim() {
+    use active_infinity::decode::{decode_provenance, decode_provenance_with};
+    use active_infinity::{ProvEntry, ProvValue, Provenance, Validated};
+
+    const SECRET: &str = "TOPSECRET-VALUE";
+    const CARRIER: &str = "xxTOPSECRET-VALUExx";
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SECRET.into()));
+    let carrier = module.push(Inode::Str(CARRIER.to_string()));
+    let root = module.push(Inode::Table {
+        fields: vec![
+            ("carrier".to_string(), carrier),
+            ("secret".to_string(), secret),
+        ],
+    });
+    module.set_root(Some(root));
+    module.set_provenance(Some(Provenance {
+        producer: Some("marathon".to_string()),
+        timestamp_ms: 1,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: vec![ProvEntry {
+            key: "run".to_string(),
+            value: ProvValue::Text("hello".to_string()),
+        }],
+    }));
+    let mut bytes = encode(&module).expect("encode");
+    // The unforged image is canonical: the default path reads its
+    // provenance unchanged, which pins that the fix does not redact
+    // honest provenance.
+    let clean = decode_provenance(&bytes)
+        .expect("default decode_provenance of the unforged image")
+        .expect("provenance present");
+    assert_eq!(clean.producer.as_deref(), Some("marathon"));
+    assert_eq!(clean.entries.len(), 1);
+    assert!(
+        matches!(&clean.entries[0].value, ProvValue::Text(text) if text.as_str() == "hello"),
+        "honest provenance must round-trip unchanged: {:?}",
+        clean.entries[0].value
+    );
+    // The carrier's string id: scan the string heap of the unforged image.
+    let validated = Validated::new(&bytes, lenient).expect("lenient validate");
+    let strings = validated.span(Section::Strings).count;
+    let mut carrier_id = None;
+    for id in 0..strings {
+        if validated.string(id).expect("string") == CARRIER {
+            carrier_id = Some(id);
+            break;
+        }
+    }
+    let carrier_id = carrier_id.expect("carrier string id");
+    // Surgery: entry 0's value string id lives at prov_off + 96 + 8
+    // (96-byte header; kind +0, key +4, value a +8, reserved b +12).
+    let prov_off = Header::parse(&bytes)
+        .expect("header")
+        .span(Section::Provenance)
+        .offset as usize;
+    bytes[prov_off + 96 + 8..prov_off + 96 + 12].copy_from_slice(&carrier_id.to_le_bytes());
+    rewrite_hash(&mut bytes);
+    // The default path still refuses the forged image (INF-02): pin it so
+    // a future change cannot silently reopen the default path.
+    let error = decode_provenance(&bytes)
+        .expect_err("default decode_provenance must refuse the forged image");
+    assert_eq!(error.code(), "infinity/not-canonical", "{error:?}");
+    // The lenient path must not expose the secret: the entry is redacted
+    // to the `***SECRET***` marker (R2-INF-VAL-03 fix).
+    let forged = decode_provenance_with(&bytes, lenient)
+        .expect("lenient decode_provenance of the forged image")
+        .expect("provenance present");
+    assert_eq!(forged.entries.len(), 1);
+    let text = match &forged.entries[0].value {
+        ProvValue::Text(text) => text,
+        other => panic!("entry 0 must stay Text, got {other:?}"),
+    };
+    assert!(
+        !text.contains(SECRET),
+        "lenient provenance exposed the secret verbatim: {text:?}"
+    );
+    assert!(
+        text.contains("***SECRET***"),
+        "the carrier must redact to the marker, got {text:?}"
+    );
+}
+
 #[test]
 fn an_empty_module_with_a_dangling_root_is_refused() {
     // Zero nodes and a root word that names node 0: the image used to validate and
@@ -432,9 +555,7 @@ fn the_store_refuses_a_non_canonical_image() {
     let unmarked = active_infinity::encode::encode_with(
         &module,
         active_infinity::layout::EncodeOpts {
-            write_hash: true,
             mark_canonical: false,
-            streamed: false,
             drop_unreachable: false,
         },
     )
@@ -661,6 +782,69 @@ fn a_reversed_min_max_constraint_is_refused() {
     assert!(error.to_string().contains("min bound"), "{error}");
 }
 
+/// R2-INF-VAL-01: enum-constraint items must be in canonical (sorted) order,
+/// mirroring the type-enum check (`unsorted_enum_members_are_refused`).
+/// The encoder sorts the items, so an unsorted image re-encodes to different
+/// bytes (and a different content hash) while decoding to the same module.
+#[test]
+fn unsorted_enum_constraint_items_are_refused() {
+    use active_infinity::{Constraint, Inode};
+
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Int(5));
+    let constrained = module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::Enum(vec!["alpha".to_string(), "beta".to_string()]),
+    });
+    module.set_root(Some(constrained));
+    let mut bytes = encode(&module).expect("encode");
+    // The two enum items are the only aux entries, in text order. Swapping
+    // their string ids makes the items [beta, alpha].
+    swap_aux_values(&mut bytes, 0, 1);
+    rehash_in_place(&mut bytes);
+    // The structural check must refuse the unsorted items. The default path
+    // already refuses via the INF-02 canonicality proof
+    // (`infinity/not-canonical`), so the regression pins the lenient path
+    // (`verify_canonical: false`), where the defect is live: pre-fix this
+    // validates `Ok((2, 2, 344))` and decodes to `Enum(["beta", "alpha"])`,
+    // which re-encodes to different bytes than the input.
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    let error =
+        validate_with(&bytes, lenient).expect_err("an unsorted enum constraint is not canonical");
+    assert_eq!(error.code(), "infinity/node", "{error}");
+    assert!(error.to_string().contains("canonical order"), "{error}");
+    // The default path must now report the precise structural fault, not
+    // the generic canonicality-proof failure.
+    let error = validate(&bytes).expect_err("an unsorted enum constraint is refused");
+    assert_eq!(error.code(), "infinity/node", "{error}");
+    assert!(error.to_string().contains("canonical order"), "{error}");
+}
+
+/// R2-INF-VAL-01: duplicates are preserved by the encoder, so the sortedness
+/// check uses `>` (not `>=`): two identical items must still validate.
+#[test]
+fn duplicate_enum_constraint_items_still_validate() {
+    use active_infinity::{Constraint, Inode};
+
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Int(5));
+    let constrained = module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::Enum(vec!["alpha".to_string(), "alpha".to_string()]),
+    });
+    module.set_root(Some(constrained));
+    let bytes = encode(&module).expect("encode");
+    validate(&bytes).expect("duplicate enum items must validate");
+    let lenient = DecodeOpts {
+        verify_canonical: false,
+        ..DecodeOpts::default()
+    };
+    validate_with(&bytes, lenient).expect("duplicate enum items must validate (lenient)");
+}
+
 /// A forged self-loop with out-of-range endpoints is a forged edge, not a
 /// graph property: a caller that alerts on `infinity/edge` must see it.
 #[test]
@@ -686,6 +870,238 @@ fn a_hash_index_out_of_range_is_an_offset_fault() {
     let count = validated.header().span(Section::Hashes).count;
     let error = validated.hash_entry(count).expect_err("out of range");
     assert_eq!(error.code(), "infinity/offset", "{error}");
+}
+
+/// An extension-directory range fault is an offset fault, not an extension
+/// fault: the out-of-range index used to be reported in the `tag` field of
+/// `Error::Extension`, so a caller routing on the tag read a directory
+/// index as an extension tag (CAND-R2-INF-DEC-03-R3-F1-R1-A1).
+#[test]
+fn an_extension_index_out_of_range_is_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    // The in-range entries still read back, so the refusal below is the
+    // range check, not a broken directory.
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `bindings()` reads back every entry on a multi-binding image, last
+/// entry included: the loop used unchecked `base + index * 8` arithmetic
+/// with no bounds check against the bindings section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
+#[test]
+fn bindings_reads_back_the_last_entry_on_a_multi_binding_image() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
+/// `check_bindings()` reads the root entry's reserved word at the
+/// bindings section base: the read used unchecked `base + 4` with no
+/// checked arithmetic and no bounds check against the bindings section
+/// end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2). The bindings section is
+/// written last, so on this image it ends exactly at the buffer end,
+/// and validation still succeeds through `Validated::new`.
+#[test]
+fn check_bindings_validates_an_image_whose_bindings_section_ends_at_the_buffer_end() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    module.bind("gateway", root);
+    module.bind("port", root);
+    let bytes = encode(&module).expect("encode");
+    // `Validated::new` runs `check_bindings` internally: the root-entry
+    // read at `base + 4` executes here, on a section that ends exactly
+    // at the buffer end.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Bindings);
+    assert_eq!(
+        span.offset as usize + span.count as usize * 8,
+        bytes.len(),
+        "the bindings section ends exactly at the buffer end"
+    );
+    let bindings = validated.bindings().expect("bindings");
+    assert_eq!(bindings.len(), 2, "two bindings");
+    assert_eq!(bindings[0].0, "gateway");
+    assert_eq!(bindings[0].1, root);
+    // The last entry reads back: name and node id both.
+    assert_eq!(bindings[1].0, "port");
+    assert_eq!(bindings[1].1, root);
+}
+
+/// `hash_entry()` reads back the last hash on a provenance image and
+/// refuses `count` as an offset fault: the entry offset used unchecked
+/// `base + index * 32` arithmetic with no bounds check against the
+/// hashes section end (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F3).
+#[test]
+fn hash_entry_reads_back_the_last_hash_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let root = module.push(Inode::Null);
+    module.set_root(Some(root));
+    // Two distinct provenance hashes: the table sorts them, so entry 0
+    // is the 0xAB hash and the last entry (count - 1) is the 0xCD hash.
+    module.set_provenance(Some(active_infinity::Provenance {
+        producer: Some("marathon".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries: vec![
+            active_infinity::ProvEntry {
+                key: "first-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xAB; 32]),
+            },
+            active_infinity::ProvEntry {
+                key: "second-hash".to_string(),
+                value: active_infinity::ProvValue::Hash([0xCD; 32]),
+            },
+        ],
+    }));
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Hashes).count;
+    assert_eq!(count, 2, "two provenance hashes");
+    assert_eq!(validated.hash_entry(0).expect("entry 0"), [0xAB; 32]);
+    // The last entry reads back: the full 32 bytes, not a neighbouring entry.
+    assert_eq!(
+        validated.hash_entry(count - 1).expect("last entry"),
+        [0xCD; 32]
+    );
+    let error = validated.hash_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("hashes"),
+        "the fault names the hashes section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `extension_entry()` reads back the last extension entry on a
+/// two-extension image and refuses `count` as an offset fault: the entry
+/// offset used unchecked `base + index * 16` arithmetic with no bounds
+/// check against the extensions section end
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
+#[test]
+fn extension_entry_reads_back_the_last_entry_and_refuses_count_as_an_offset_fault() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let count = validated.header().span(Section::Extensions).count;
+    assert_eq!(count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    // The last entry reads back: tag, payload offset and payload length.
+    let (tag, payload_offset, payload_len) =
+        validated.extension_entry(count - 1).expect("last entry");
+    assert_eq!(tag, 7);
+    assert_eq!(payload_len, 5, "payload is b\"seven\"");
+    assert_eq!(
+        validated
+            .extension_payload(payload_offset, payload_len)
+            .expect("last payload"),
+        b"seven"
+    );
+    let error = validated.extension_entry(count).expect_err("out of range");
+    assert_eq!(error.code(), "infinity/offset", "{error}");
+    assert!(
+        format!("{error}").contains("extensions"),
+        "the fault names the extensions section: {error}"
+    );
+    assert!(
+        format!("{error}").contains("at 2"),
+        "the fault carries the out-of-range index: {error}"
+    );
+}
+
+/// `check_extensions()` validates a multi-extension image and refuses
+/// unsorted tags: the per-entry read used unchecked `start as usize +
+/// index as usize * EXT_DIR_SIZE` arithmetic with `offset + 8` /
+/// `offset + 12` reads instead of routing through `extension_entry()`
+/// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1).
+#[test]
+fn check_extensions_validates_a_multi_extension_image_and_refuses_unsorted_tags() {
+    let mut module = InfinityModule::new();
+    let name = module.push(Inode::Str("gateway".to_string()));
+    let port = module.push(Inode::Int(8080));
+    let root = module.push(Inode::Table {
+        fields: vec![("name".to_string(), name), ("port".to_string(), port)],
+    });
+    module.set_root(Some(root));
+    module.add_extension(3, b"three".to_vec());
+    module.add_extension(7, b"seven".to_vec());
+    let bytes = encode(&module).expect("encode");
+    // `check_extensions` is private, so it is exercised through
+    // `Validated::new`, which runs it on every extension-bearing image.
+    let validated = active_infinity::Validated::new(&bytes, active_infinity::DecodeOpts::default())
+        .expect("valid");
+    let span = validated.header().span(Section::Extensions);
+    assert_eq!(span.count, 2, "two extension entries");
+    assert_eq!(validated.extension_entry(0).expect("entry 0").0, 3);
+    assert_eq!(validated.extension_entry(1).expect("entry 1").0, 7);
+    // Corrupt the second entry's tag (7 -> 2) so the tags are no longer
+    // sorted: only `check_extensions` reads the tag, and it must refuse
+    // the image before the hash check runs.
+    let mut unsorted = bytes.clone();
+    unsorted[span.offset as usize + 16] = 2;
+    let error = active_infinity::Validated::new(&unsorted, active_infinity::DecodeOpts::default())
+        .expect_err("unsorted extension tags are refused");
+    assert_eq!(error.code(), "infinity/extension", "{error:?}");
+    assert!(
+        format!("{error}").contains("extension tags not sorted"),
+        "the fault names the tag-order check: {error}"
+    );
+    assert!(
+        format!("{error}").contains("extension 2"),
+        "the fault carries the offending tag: {error}"
+    );
 }
 
 /// A secret entry a node does not name is covert bytes: `decode` never reports

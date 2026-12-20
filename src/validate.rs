@@ -18,7 +18,7 @@
 
 use crate::encode::{hash_image, NodeRec};
 use crate::error::{Error, Result};
-use crate::ir::{NodeId, ProvValue, Provenance};
+use crate::ir::{NodeId, ProvEntry, ProvValue, Provenance};
 use crate::layout::{
     align8, is_accepted_dialect, read_u32, read_u64, Header, Limits, Meta, Section,
     BLOB_ENTRY_SIZE, EXT_DIR_SIZE, FIELD_SIZE, FLAG_ANNOTATIONS, FLAG_EXTENSIONS, FLAG_PROVENANCE,
@@ -26,6 +26,8 @@ use crate::layout::{
     PROV_ENTRY_SIZE, PROV_HEADER_SIZE, SECTION_COUNT,
 };
 use crate::unit::{UnitTag, UNIT_NAMED};
+
+use std::mem::size_of;
 
 /// A validated image plus zero-copy accessors.
 #[derive(Clone, Copy)]
@@ -147,9 +149,10 @@ impl<'a> Validated<'a> {
         validated.check_edges()?;
         validated.check_annotations()?;
         validated.check_provenance(limits)?;
-        validated.check_extensions()?;
+        validated.check_extensions(limits)?;
         validated.check_reachability()?;
         validated.check_acyclic()?;
+        validated.check_annotation_depth()?;
         validated.check_depth(limits)?;
 
         if opts.verify_hash {
@@ -166,21 +169,34 @@ impl<'a> Validated<'a> {
             // non-canonical, so its precise code is kept. Only a re-encode that
             // differs from the input is the canonical-form answer.
             let module = crate::decode::decode_validated(&validated)?;
-            let image = crate::encode::encode_with(
+            // R2-INF-ENC-02 review round 1, F1 (HIGH): the proof used to
+            // re-encode with `Limits::default()`, so an image admitted
+            // under the caller's raised ceilings was refused by its own
+            // proof with the default ceiling (`"provenance"` 65,536 /
+            // `"string bytes"` 67,108,864). The proof runs under the
+            // caller's `DecodeOpts` (docs/spec/layout.md:808-810), so it
+            // re-encodes with the same limits the decode just passed.
+            let mut image = Vec::new();
+            crate::encode::encode_into_with_opts_limits(
                 &module,
+                &mut image,
                 crate::layout::EncodeOpts {
-                    write_hash: true,
                     mark_canonical: true,
-                    streamed: header.flags & crate::layout::FLAG_STREAMED != 0,
                     // The module comes from decode_validated, so it has no
                     // unreachable nodes (the wire validator refuses them);
                     // the default fail-closed rule applies (INF-04).
                     drop_unreachable: false,
                 },
+                validated.limits,
             )
             .map_err(|error| match error {
                 // A ceiling is not a canonicality answer.
                 Error::Limit { .. } => error,
+                // R2-INF-CANON-01 dialect-bump follow-up 4 F2 (MEDIUM):
+                // the re-encode can hit the depth ceiling when promotion
+                // grows a child past 4096 (Shape B) -- that is a depth
+                // refusal, not a canonicality verdict.
+                Error::Depth { .. } => error,
                 _ => Error::NotCanonical,
             })?;
             if image != buf {
@@ -600,7 +616,12 @@ impl<'a> Validated<'a> {
         Ok(&self.buf[start..end])
     }
 
-    /// Read a hash table entry.
+    /// Read a hash table entry. The entry offset is computed with
+    /// checked arithmetic and the whole 32-byte read is bounds-checked
+    /// against the hashes section end: a table range fault is an offset
+    /// fault (`Error::Offset`, section `hashes`), never a panic or a
+    /// wrap -- the same shape `extension_entry` and `binding_entry`
+    /// already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F3).
     pub fn hash_entry(&self, index: u32) -> Result<[u8; 32]> {
         let count = self.header.span(Section::Hashes).count;
         if index >= count {
@@ -612,11 +633,33 @@ impl<'a> Validated<'a> {
                 offset: u64::from(index),
             });
         }
-        let offset = self.header.span(Section::Hashes).offset as usize + index as usize * 32;
+        let base = self.header.span(Section::Hashes).offset as usize;
+        // Checked arithmetic throughout: `index * 32` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let offset = base
+            .checked_add((index as usize).checked_mul(32).ok_or(Error::Offset {
+                section: "hashes",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "hashes",
+                offset: u64::from(index),
+            })?;
         let end = offset.checked_add(32).ok_or(Error::Offset {
             section: "hashes",
             offset: offset as u64,
         })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Hashes as usize] as usize {
+            return Err(Error::Offset {
+                section: "hashes",
+                offset: offset as u64,
+            });
+        }
         // `validate_layout` proved the table is inside the buffer, so this
         // `get` is defence in depth (INF-L03): a validator gap must report
         // `Error::Offset`, never panic -- the same shape `node()` already uses.
@@ -629,15 +672,51 @@ impl<'a> Validated<'a> {
     }
 
     /// Read one extension directory entry: (tag, payload offset, payload len).
+    /// The entry offset is computed with checked arithmetic and the whole
+    /// 16-byte read is bounds-checked against the extensions section end:
+    /// a table range fault is an offset fault (`Error::Offset`, section
+    /// `extensions`), never a panic or a wrap -- the same shape `hash_entry`
+    /// and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4).
     pub fn extension_entry(&self, index: u32) -> Result<(u64, u32, u32)> {
         let count = self.header.span(Section::Extensions).count;
         if index >= count {
-            return Err(Error::Extension {
-                tag: index as u64,
-                reason: "index out of range",
+            // An extension-directory range fault is an offset fault, not an
+            // extension fault: the index is not a tag, and a caller routing
+            // on the tag must not be handed a directory index disguised as
+            // one -- the same shape `hash_entry` already uses.
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
             });
         }
-        let offset = self.header.span(Section::Extensions).offset as usize + index as usize * 16;
+        let base = self.header.span(Section::Extensions).offset as usize;
+        // Checked arithmetic throughout: `index * 16` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let offset = base
+            .checked_add((index as usize).checked_mul(16).ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "extensions",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(16).ok_or(Error::Offset {
+            section: "extensions",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Extensions as usize] as usize {
+            return Err(Error::Offset {
+                section: "extensions",
+                offset: offset as u64,
+            });
+        }
         Ok((
             read_u64(self.buf, offset)?,
             read_u32(self.buf, offset + 8)?,
@@ -664,6 +743,17 @@ impl<'a> Validated<'a> {
     }
 
     /// Parse the provenance block.
+    ///
+    /// The returned text is redacted against the module's secrets
+    /// (R2-INF-VAL-03): a provenance entry's value is a string id, so on a
+    /// merely-validated (non-canonical) image it can point at any string in
+    /// the public heap -- including a string that contains a secret
+    /// literal. The default path already refuses such an image (INF-02),
+    /// but a leniently validated image reaches this accessor, so the
+    /// redaction happens here, for every caller, using the same
+    /// `***SECRET***` marker `prepare` substitutes at encode time. A
+    /// canonical image is unaffected: its provenance was already redacted
+    /// at encode time, so the redaction is a no-op there.
     pub fn provenance(&self) -> Result<Option<Provenance>> {
         let len = self.header.span(Section::Provenance).count as usize;
         if len == 0 {
@@ -713,7 +803,16 @@ impl<'a> Validated<'a> {
         if block[64..PROV_HEADER_SIZE].iter().any(|byte| *byte != 0) {
             return Err(Error::Provenance("non-zero provenance reserved bytes"));
         }
-        let mut entries = Vec::with_capacity(count.min(1024) as usize);
+        // Row 1402 (HIGH): reserve the exact feasible count. The old
+        // `count.min(1024)` grew by doubling, so the retained capacity
+        // could reach ~2x the decoded-bytes charge, which bills exactly
+        // `count * size_of::<ProvEntry>()` (1,025 entries: 2,048 slots =
+        // 131,072 B against a 71,750 B charge). The cap is exact for
+        // validated images (`check_provenance` already proves
+        // `96 + count*16 <= len`) and still bounded on a broken invariant.
+        let cap =
+            (count as usize).min(block.len().saturating_sub(PROV_HEADER_SIZE) / PROV_ENTRY_SIZE);
+        let mut entries = Vec::with_capacity(cap);
         for index in 0..count as usize {
             let offset = PROV_HEADER_SIZE
                 .checked_add(
@@ -764,14 +863,59 @@ impl<'a> Validated<'a> {
         if PROV_HEADER_SIZE + count as usize * PROV_ENTRY_SIZE != block.len() {
             return Err(Error::Provenance("trailing bytes in provenance block"));
         }
-        Ok(Some(Provenance {
+        let provenance = Provenance {
             producer,
             timestamp_ms,
             model,
             tool,
             parent,
             entries,
-        }))
+        };
+        Ok(Some(self.redact_provenance(provenance)?))
+    }
+
+    /// Redact provenance text against the module's secrets (R2-INF-VAL-03).
+    ///
+    /// Mirrors the encode-time `redact_provenance` in `canonical.rs`:
+    /// producer, model, tool, entry keys and `Text` values are passed
+    /// through `crate::canonical::redact_text`, so a secret literal -- or a
+    /// string that contains one -- is replaced by the `***SECRET***`
+    /// marker. Hash, `Int` and `Flag` values carry no text and are left
+    /// alone, as is the parent hash.
+    ///
+    /// Secrets are raw bytes: one that is not valid UTF-8 is skipped, which
+    /// is sound because a byte sequence that is not valid UTF-8 cannot
+    /// occur inside valid UTF-8 provenance text. A secret that cannot be
+    /// read is a broken `Validated` invariant, so it fails closed instead
+    /// of being silently skipped.
+    fn redact_provenance(&self, mut provenance: Provenance) -> Result<Provenance> {
+        let count = self.header.span(Section::Secrets).count;
+        if count == 0 {
+            return Ok(provenance);
+        }
+        let mut secrets = Vec::new();
+        for id in 0..count {
+            let bytes = self.secret(id)?;
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                if !text.is_empty() {
+                    secrets.push(text.to_string());
+                }
+            }
+        }
+        if secrets.is_empty() {
+            return Ok(provenance);
+        }
+        let redact = |text: &str| crate::canonical::redact_text(text, &secrets);
+        provenance.producer = provenance.producer.map(|text| redact(&text));
+        provenance.model = provenance.model.map(|text| redact(&text));
+        provenance.tool = provenance.tool.map(|text| redact(&text));
+        for entry in &mut provenance.entries {
+            entry.key = redact(&entry.key);
+            if let ProvValue::Text(text) = &entry.value {
+                entry.value = ProvValue::Text(redact(text));
+            }
+        }
+        Ok(provenance)
     }
 
     /// Bytes `provenance()` would clone as owned strings, without cloning
@@ -850,6 +994,30 @@ impl<'a> Validated<'a> {
         Ok(total)
     }
 
+    /// Entry count of the provenance block, without materialising it: the
+    /// decoded-bytes budget (INF-01) charges one `ProvEntry` struct per
+    /// entry (R2-INF-DEC-03 rework 2, F1), so `check_decoded_budget` needs
+    /// the count from the header alone. The walk mirrors the header checks
+    /// of `provenance_string_bytes` (same offsets, same error mapping) so
+    /// the count and the string charge can never disagree about which
+    /// block exists.
+    pub(crate) fn provenance_entry_count(&self) -> Result<u64> {
+        let len = self.header.span(Section::Provenance).count as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let start = self.header.span(Section::Provenance).offset as usize;
+        if len < PROV_HEADER_SIZE {
+            return Err(Error::Provenance("block shorter than its header"));
+        }
+        let block = &self.buf[start..start + len];
+        let version = read_u32(block, 0)?;
+        if version != 1 {
+            return Err(Error::Provenance("unsupported provenance version"));
+        }
+        Ok(read_u32(block, 4)? as u64)
+    }
+
     /// Module root recorded in the bindings index (row 0), if any.
     pub fn root(&self) -> Result<Option<NodeId>> {
         let count = self.header.span(Section::Bindings).count;
@@ -870,7 +1038,13 @@ impl<'a> Validated<'a> {
         }
     }
 
-    /// Name bindings in canonical order (sorted by name).
+    /// Name bindings in canonical order (sorted by name). The entry
+    /// offset is computed with checked arithmetic and the whole 8-byte
+    /// read is bounds-checked against the bindings section end: a table
+    /// range fault is an offset fault (`Error::Offset`, section
+    /// `bindings`), never a panic or a wrap -- the same shape
+    /// `hash_entry`, `extension_entry` and `binding_entry` already use
+    /// (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F1).
     pub fn bindings(&self) -> Result<Vec<(&'a str, NodeId)>> {
         let count = self.header.span(Section::Bindings).count;
         if count == 0 {
@@ -882,7 +1056,32 @@ impl<'a> Validated<'a> {
         let base = self.header.span(Section::Bindings).offset as usize;
         let mut out = Vec::with_capacity(count.saturating_sub(1) as usize);
         for index in 1..count {
-            let offset = base + index as usize * 8;
+            // Checked arithmetic throughout: `index * 8` in `usize`
+            // wraps on a 32-bit target for a near-`u32::MAX` count and would
+            // panic in a debug build, so a broken `Validated` invariant must
+            // report, never wrap or panic.
+            let offset = base
+                .checked_add((index as usize).checked_mul(8).ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?)
+                .ok_or(Error::Offset {
+                    section: "bindings",
+                    offset: u64::from(index),
+                })?;
+            let end = offset.checked_add(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            })?;
+            // `validate_layout` proved the table is inside the buffer, so this
+            // is defence in depth: a validator gap must report `Error::Offset`,
+            // never read past the section end.
+            if end > self.ends[Section::Bindings as usize] as usize {
+                return Err(Error::Offset {
+                    section: "bindings",
+                    offset: offset as u64,
+                });
+            }
             let name = read_u32(self.buf, offset)?;
             let node = read_u32(self.buf, offset + 4)?;
             if node >= self.node_count() {
@@ -891,6 +1090,96 @@ impl<'a> Validated<'a> {
             out.push((self.string(name)?, NodeId(node)));
         }
         Ok(out)
+    }
+
+    /// Number of name bindings, without materialising the table: the
+    /// bindings section holds the root entry plus one entry per binding,
+    /// so the count is the section count minus one. The decoded-bytes
+    /// budget (`check_decoded_budget`, `src/decode.rs`) needs the count
+    /// to walk the entries one at a time through `binding_entry`
+    /// instead of allocating the whole table with `bindings`.
+    /// Errors exactly like `bindings` when the section is absent.
+    pub(crate) fn binding_count(&self) -> Result<u32> {
+        let count = self.header.span(Section::Bindings).count;
+        if count == 0 {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: self.header.span(Section::Bindings).offset as u64,
+            });
+        }
+        Ok(count - 1)
+    }
+
+    /// Read one binding record (name string id, node id) by binding
+    /// index (0 is the first binding; the root entry is not a binding
+    /// and has no index here), without materialising the table. This is
+    /// the non-allocating accessor the decoded-bytes budget pre-pass
+    /// uses (CAND-R2-INF-DEC-03-R3-F3): the old pre-pass loop called
+    /// `bindings`, which allocates one `(&str, NodeId)` per binding
+    /// before charging a byte, contradicting the pre-pass
+    /// doc claim that it "allocates nothing but the per-type member
+    /// table". The record layout mirrors `bindings` exactly (8 bytes
+    /// per entry, name id then node id, row 0 is the root), including
+    /// its node-range check, so the two can never disagree about which
+    /// record an index names. An out-of-range index is an offset fault
+    /// (`Error::Offset`, section `bindings`), never a node fault: the
+    /// index is not a node id.
+    pub(crate) fn binding_entry(&self, index: u32) -> Result<(u32, NodeId)> {
+        let count = self.header.span(Section::Bindings).count;
+        if count == 0 {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: self.header.span(Section::Bindings).offset as u64,
+            });
+        }
+        if index >= count - 1 {
+            // A binding-table range fault is an offset fault, not a node
+            // fault: the index is not a node id, and a caller routing on
+            // the code must not be handed a binding index disguised as
+            // one -- the same shape `hash_entry` and `extension_entry`
+            // already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            });
+        }
+        let base = self.header.span(Section::Bindings).offset as usize;
+        // Checked arithmetic throughout: `(index + 1) * 8` in `usize`
+        // wraps on a 32-bit target for a near-`u32::MAX` count and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic.
+        let row = (index as usize).checked_add(1).ok_or(Error::Offset {
+            section: "bindings",
+            offset: u64::from(index),
+        })?;
+        let offset = base
+            .checked_add(row.checked_mul(8).ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?)
+            .ok_or(Error::Offset {
+                section: "bindings",
+                offset: u64::from(index),
+            })?;
+        let end = offset.checked_add(8).ok_or(Error::Offset {
+            section: "bindings",
+            offset: offset as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: offset as u64,
+            });
+        }
+        let name = read_u32(self.buf, offset)?;
+        let node = read_u32(self.buf, offset + 4)?;
+        if node >= self.node_count() {
+            return Err(Error::NodeRef(node));
+        }
+        Ok((name, NodeId(node)))
     }
 
     fn check_bindings(&self) -> Result<()> {
@@ -902,10 +1191,32 @@ impl<'a> Validated<'a> {
             });
         }
         let base = self.header.span(Section::Bindings).offset as usize;
-        if read_u32(self.buf, base + 4)? != 0 {
+        // Checked arithmetic throughout: `base + 4` in `usize` wraps on a
+        // 32-bit target for a near-`usize::MAX` section offset and would
+        // panic in a debug build, so a broken `Validated` invariant must
+        // report, never wrap or panic -- the same shape `bindings` and
+        // `binding_entry` already use (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F2).
+        let node = base.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: base as u64,
+        })?;
+        let end = node.checked_add(4).ok_or(Error::Offset {
+            section: "bindings",
+            offset: node as u64,
+        })?;
+        // `validate_layout` proved the table is inside the buffer, so this
+        // is defence in depth: a validator gap must report `Error::Offset`,
+        // never read past the section end.
+        if end > self.ends[Section::Bindings as usize] as usize {
+            return Err(Error::Offset {
+                section: "bindings",
+                offset: node as u64,
+            });
+        }
+        if read_u32(self.buf, node)? != 0 {
             return Err(Error::ReservedNonZero {
                 section: "bindings",
-                offset: (base + 4) as u64,
+                offset: node as u64,
             });
         }
         if count > self.limits.max_bindings {
@@ -1034,7 +1345,14 @@ impl<'a> Validated<'a> {
                 if name >= self.header.span(Section::Strings).count {
                     return Err(Error::UnitRef(name));
                 }
-                if self.string(name)?.is_empty() {
+                let name_str = self.string(name)?;
+                if name_str.is_empty() {
+                    return Err(Error::UnitRef(name));
+                }
+                // A named unit that spells a built-in name is reserved
+                // (INF-UNIT-03 §4.7): the spelling must never survive a
+                // round trip, or a peer could read it as the built-in.
+                if UnitTag::is_builtin_name(name_str) {
                     return Err(Error::UnitRef(name));
                 }
             } else {
@@ -1675,6 +1993,7 @@ impl<'a> Validated<'a> {
                     }
                     let mut seen_kinds = Vec::new();
                     let mut bounds: Option<(i64, i64)> = None;
+                    let mut previous_enum: Option<&str> = None;
                     for offset in rec.b..rec.b + rec.c {
                         if let Some(used) = aux_used.get_mut(offset as usize) {
                             if *used {
@@ -1705,8 +2024,24 @@ impl<'a> Validated<'a> {
                                     bounds = Some((min, bound));
                                 }
                             }
-                            crate::layout::AUX_CONSTRAINT_ENUM_ITEM
-                            | crate::layout::AUX_CONSTRAINT_PATTERN
+                            crate::layout::AUX_CONSTRAINT_ENUM_ITEM => {
+                                // Canonicalization sorts an enum constraint's
+                                // items by their text, so an unsorted pair
+                                // would validate and then re-encode to a
+                                // different image.
+                                let item = self.string(value)?;
+                                if let Some(previous) = previous_enum {
+                                    if previous > item {
+                                        return Err(Error::Node {
+                                            id: index,
+                                            reason:
+                                                "enum constraint items are not in canonical order",
+                                        });
+                                    }
+                                }
+                                previous_enum = Some(item);
+                            }
+                            crate::layout::AUX_CONSTRAINT_PATTERN
                             | crate::layout::AUX_CONSTRAINT_CUSTOM => string(value)?,
                             _ => {
                                 return Err(Error::Node {
@@ -2304,6 +2639,29 @@ impl<'a> Validated<'a> {
         // string in the heap, and cloning it per entry is quadratic memory from a
         // small image.
         let mut projected: u64 = 0;
+        // R2-INF-DEC-03 rework 2 (F2, MEDIUM): `provenance()` also clones
+        // producer, model and tool, which may all reference one long string;
+        // the projection used to sum only entry keys and `Text` values, so
+        // three clones of one 64 MiB string projected 0 and materialised
+        // 192 MiB under a 1 MiB working budget. Charge the three SID lengths
+        // (header words [16, 20, 24], skipping `u32::MAX` = absent) up
+        // front, and refuse here, so a zero-entry provenance is covered too.
+        for offset in [16, 20, 24] {
+            let id = read_u32(self.buf, start + offset)?;
+            if id != u32::MAX {
+                projected = projected.saturating_add(
+                    self.string(id)
+                        .map_err(|_| Error::Provenance("dangling provenance string"))?
+                        .len() as u64,
+                );
+            }
+        }
+        if projected > limits.max_working_bytes {
+            return Err(Error::Limit {
+                kind: "provenance projection bytes",
+                limit: limits.max_working_bytes,
+            });
+        }
         for index in 0..count as usize {
             let entry = index
                 .checked_mul(PROV_ENTRY_SIZE)
@@ -2323,7 +2681,12 @@ impl<'a> Validated<'a> {
             };
             projected = projected
                 .saturating_add(key.len() as u64)
-                .saturating_add(value_len);
+                .saturating_add(value_len)
+                // R2-INF-DEC-03 rework 2 (F2): each entry also materialises
+                // one `ProvEntry` struct, charged at `size_of::<ProvEntry>()`, on push, so a flood of
+                // zero-text entries (`Int`/`Flag`/`Hash`) projects its
+                // structs too, not just its keys.
+                .saturating_add(size_of::<ProvEntry>() as u64);
             // The ceiling is the working budget, not the total-bytes ceiling
             // (INF-06): this materialisation happens inside validation, so it
             // is part of the validator's transient — a projection between the
@@ -2357,7 +2720,15 @@ impl<'a> Validated<'a> {
         Ok(())
     }
 
-    fn check_extensions(&self) -> Result<()> {
+    /// Every heap has a byte ceiling except extensions -- until now
+    /// (R2-INF-LAY-01). `check_blobs` refuses a blob heap past
+    /// `max_blob_bytes` with kind `"blob bytes"`; this is the same shape for
+    /// extensions: one payload past `max_extension_payload_bytes`, or the sum
+    /// of all payloads past `max_extension_bytes`, is refused with kind
+    /// `"extension bytes"`. Both refusals carry the same kind so the audit
+    /// probe's expected `Err(Limit { kind: "extension bytes", ... })` holds
+    /// for the single-payload and the split-dodge shape alike.
+    fn check_extensions(&self, limits: Limits) -> Result<()> {
         let count = self.header.span(Section::Extensions).count;
         if count == 0 {
             return Ok(());
@@ -2373,11 +2744,18 @@ impl<'a> Validated<'a> {
         }
         let mut previous_tag: Option<u64> = None;
         let mut previous_end = dir_end;
+        let mut total_extension_bytes: u64 = 0;
         for index in 0..count {
-            let offset = start as usize + index as usize * EXT_DIR_SIZE;
-            let tag = read_u64(self.buf, offset)?;
-            let payload_offset = read_u32(self.buf, offset + 8)? as u64;
-            let payload_len = read_u32(self.buf, offset + 12)? as u64;
+            // Read through `extension_entry()`: its checked arithmetic and
+            // section-end bound replace this loop's unchecked `start +
+            // index * 16` offset and `offset + 8` / `offset + 12` reads
+            // (CAND-R2-INF-DEC-03-R3-F3-R1-L2-R1-F4-R1-F1). The
+            // whole-directory `dir_end` check above still bounds the
+            // directory as a whole; this routing is the per-entry
+            // defence in depth.
+            let (tag, payload_offset, payload_len) = self.extension_entry(index)?;
+            let payload_offset = payload_offset as u64;
+            let payload_len = payload_len as u64;
             if let Some(previous) = previous_tag {
                 if previous >= tag {
                     return Err(Error::Extension {
@@ -2414,6 +2792,17 @@ impl<'a> Validated<'a> {
                     reason: "payload out of range",
                 });
             }
+            // R2-INF-LAY-01: the per-payload ceiling. Checked after the
+            // range check, so a length that runs past the section end still
+            // reports "payload out of range" first; a well-formed but
+            // oversized payload is refused here, before any decoding.
+            if payload_len > limits.max_extension_payload_bytes as u64 {
+                return Err(Error::Limit {
+                    kind: "extension bytes",
+                    limit: limits.max_extension_payload_bytes as u64,
+                });
+            }
+            total_extension_bytes = total_extension_bytes.saturating_add(payload_len);
             previous_end = payload_end;
         }
         // `section_end` already reports the unaligned end of the last payload;
@@ -2425,6 +2814,16 @@ impl<'a> Validated<'a> {
                 reason: "extension section has trailing bytes",
             });
         }
+        // R2-INF-LAY-01: the aggregate ceiling, last like `check_blobs`'
+        // `cursor > limits.max_blob_bytes` check -- a structurally sound
+        // image whose payloads sum past `max_extension_bytes` is refused
+        // here, so many small payloads cannot dodge the per-payload cap.
+        if total_extension_bytes > limits.max_extension_bytes as u64 {
+            return Err(Error::Limit {
+                kind: "extension bytes",
+                limit: limits.max_extension_bytes as u64,
+            });
+        }
         Ok(())
     }
 
@@ -2433,6 +2832,54 @@ impl<'a> Validated<'a> {
     /// The depth ceiling would also stop a cycle, but it would report `depth`;
     /// a peer needs to distinguish "too deep" from "cyclic" (the text language
     /// treats a cycle as fatal before any value exists).
+    /// Annotation-expression edges as a compressed sparse row
+    /// (offsets, targets): for node `n`,
+    /// `targets[offsets[n]..offsets[n + 1]]` are the constraint-expression
+    /// targets of its annotations. Rework 6 finding #3 (MEDIUM):
+    /// `check_acyclic`/`check_depth` used content children only, so a
+    /// cyclic (or deep) expression annotation passed validation while
+    /// encode refused it. Built from the annotations section, which
+    /// `check_annotations` has already validated (every constraint
+    /// `b < node_count`, every subject in range) before these checks
+    /// run. Two linear passes, one allocation per row set -- the
+    /// per-node re-scan a naive lookup would need is quadratic on a
+    /// module with many annotations.
+    fn annotation_expr_csr(&self) -> Result<(Vec<u32>, Vec<u32>)> {
+        let count = self.node_count() as usize;
+        let ann_count = self.header.span(Section::Annotations).count;
+        // Counts are stored UNSHIFTED (offsets[n] = node n's edge
+        // count); the prefix-sum loop below turns them into starts, with
+        // offsets[count] as the total. Storing them shifted
+        // (offsets[n + 1]) with this loop moved every node's targets
+        // into the next node's range and dropped the last node's
+        // entirely -- a self-loop on the last node vanished, so
+        // check_acyclic returned Ok for it (rework 6 fix1d).
+        let mut offsets = vec![0u32; count + 1];
+        for index in 0..ann_count {
+            let (node, kind, _, _) = self.annotation(index)?;
+            if kind == crate::layout::ANN_KIND_CONSTRAINT {
+                offsets[node as usize] = offsets[node as usize].saturating_add(1);
+            }
+        }
+        let mut running = 0u32;
+        for slot in offsets.iter_mut() {
+            let here = *slot;
+            *slot = running;
+            running = running.saturating_add(here);
+        }
+        let mut targets = vec![0u32; running as usize];
+        let mut cursor = offsets.clone();
+        for index in 0..ann_count {
+            let (node, kind, _, b) = self.annotation(index)?;
+            if kind == crate::layout::ANN_KIND_CONSTRAINT {
+                let slot = &mut cursor[node as usize];
+                targets[*slot as usize] = b;
+                *slot = slot.saturating_add(1);
+            }
+        }
+        Ok((offsets, targets))
+    }
+
     fn check_acyclic(&self) -> Result<()> {
         let count = self.node_count();
         // Kahn's algorithm: peel nodes with no incoming edge. It is O(V + E)
@@ -2440,6 +2887,10 @@ impl<'a> Validated<'a> {
         // first search would re-derive a wide node's children once per edge and
         // turn a 64k-field table into a quadratic validation. Counts saturate:
         // an in-degree above `u32::MAX` needs more edges than `max_edges` allows.
+        // Rework 6 finding #3 (MEDIUM): the expression edges join the
+        // content edges here and in the peel below -- a cycle through an
+        // annotation expression is a cycle in the combined graph.
+        let (offsets, targets) = self.annotation_expr_csr()?;
         let mut incoming = vec![0u32; count as usize];
         let mut scratch: Vec<u32> = Vec::new();
         for node in 0..count {
@@ -2447,6 +2898,12 @@ impl<'a> Validated<'a> {
             self.node_children_into(&rec, &mut scratch)?;
             for child in &scratch {
                 let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
                 *slot = slot.saturating_add(1);
             }
         }
@@ -2466,6 +2923,15 @@ impl<'a> Validated<'a> {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(*child);
+                }
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }
@@ -2546,6 +3012,11 @@ impl<'a> Validated<'a> {
         // A topological sweep, so each edge is examined exactly once. The old
         // cursor walk re-derived a node's children every time its depth grew,
         // which is quadratic on wide nodes and polynomial on diamond graphs.
+        // Rework 6 finding #3 (MEDIUM): the expression edges join the
+        // content edges -- a node's depth is its depth in the combined
+        // graph, so a long expression chain counts against `max_depth`
+        // exactly as a long content chain does.
+        let (offsets, targets) = self.annotation_expr_csr()?;
         let mut incoming = vec![0u32; count as usize];
         let mut scratch: Vec<u32> = Vec::new();
         for node in 0..count {
@@ -2553,6 +3024,12 @@ impl<'a> Validated<'a> {
             self.node_children_into(&rec, &mut scratch)?;
             for child in &scratch {
                 let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
                 *slot = slot.saturating_add(1);
             }
         }
@@ -2594,6 +3071,145 @@ impl<'a> Validated<'a> {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(*child);
+                }
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                if next > limits.max_depth {
+                    return Err(Error::Depth {
+                        limit: limits.max_depth,
+                    });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
+        }
+        if processed != count {
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        Ok(())
+    }
+
+    /// Rework 6 finding #1 (CRITICAL) + #3 (MEDIUM), rework 8 finding
+    /// #3 (MEDIUM): bound the annotation-edge chain a module may carry,
+    /// in the validator.
+    ///
+    /// The encoder refuses annotation-edge chains deeper than
+    /// `MAX_ANNOTATION_SIGNATURE_DEPTH` (128); the validator must refuse
+    /// the same shapes, or an image with a 200-edge chain would decode
+    /// and then fail to re-encode. A longest-path sweep over the
+    /// COMBINED graph -- content edges weight 0, annotation-expression
+    /// edges weight +1 -- with the same error the encoder returns, so
+    /// both paths agree. A chain of 128 edges is allowed; the 129th
+    /// refuses. Runs after `check_acyclic` (the combined graph is
+    /// acyclic by then) and before `check_depth`.
+    ///
+    /// Rework 8 finding #3: the sweep used to relax annotation edges
+    /// only, so a chain with a content hop between every expression
+    /// edge looked like a set of length-1 paths (max 1) while the
+    /// encoder recurses one level per annotation edge -- a hand-crafted
+    /// 129-edge interleaved image passed lenient decode and then failed
+    /// its canonical re-encode. Content children now inherit their
+    /// parent's depth in the same Kahn pass, so the comment "same
+    /// boundary as the encoder" is true for interleaved shapes too.
+    /// (This does not make the interleaved 128 shape stack-safe on its
+    /// own -- that is rework 8 finding #1's iterative conversion.)
+    fn check_annotation_depth(&self) -> Result<()> {
+        let count = self.node_count();
+        if count == 0 {
+            return Ok(());
+        }
+        let (offsets, targets) = self.annotation_expr_csr()?;
+        // Rework 8 finding #5 (LOW): with no constraint annotations
+        // there is no annotation edge to relax; skip the three
+        // node-sized vectors and the sweep entirely.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        // The Kahn pass runs over the combined graph, in topological
+        // order, so a node's depth is final by the time it is peeled:
+        // its content parents and its annotation subjects have all been
+        // processed already (a node with annotation in-degree 0 but
+        // content in-degree > 0 waits for its content parents, whose
+        // depth it inherits).
+        let mut incoming = vec![0u32; count as usize];
+        let mut scratch: Vec<u32> = Vec::new();
+        for node in 0..count {
+            let rec = self.node(NodeId(node))?;
+            self.node_children_into(&rec, &mut scratch)?;
+            for child in &scratch {
+                let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_add(1);
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_add(1);
+            }
+        }
+        // `depth` counts constraint-expression edges from the chain
+        // head, as in the encoder (the tie-break subject is depth 0):
+        // the head sits at depth 0, the 128th edge's target sits at
+        // depth 128, and the 129th edge's target would sit at 129 and
+        // trips the cap. Rework 7: starting at 1 here (as `check_depth`
+        // does for its own content-depth ceiling) allowed only 127
+        // edges, refusing an image the encoder accepts -- an
+        // off-by-one at the boundary. `check_depth` itself is
+        // untouched; this is the annotation-depth ceiling only.
+        let mut depth = vec![0u32; count as usize];
+        let mut queue: std::collections::VecDeque<u32> = incoming
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| node as u32)
+            .collect();
+        if queue.is_empty() {
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        let mut processed = 0u32;
+        while let Some(node) = queue.pop_front() {
+            processed += 1;
+            let next = depth[node as usize].saturating_add(1);
+            let rec = self.node(NodeId(node))?;
+            self.node_children_into(&rec, &mut scratch)?;
+            // Content edges do not grow an annotation chain: the
+            // child's weighted depth is the node's.
+            for child in &scratch {
+                if depth[node as usize] > depth[*child as usize] {
+                    depth[*child as usize] = depth[node as usize];
+                }
+                let slot = &mut incoming[*child as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*child);
+                }
+            }
+            for target in
+                &targets[offsets[node as usize] as usize..offsets[node as usize + 1] as usize]
+            {
+                if next > crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u32 {
+                    return Err(Error::Limit {
+                        kind: "annotation depth",
+                        limit: crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                    });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }
@@ -2730,11 +3346,17 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// * `nodes * 4` — `check_reachability`: the traversal stack;
 /// * `(1 + bindings + 2 * annotations) * 4` — `check_reachability`: the
 ///   roots (root word, bindings, annotation subjects, constraint exprs);
-/// * `bindings * 24` — `bindings()`: one `(&str, NodeId)` per binding;
+/// * `bindings * size_of::<(&str, NodeId)>()` — `bindings()`: one `(&str, NodeId)` per binding;
 /// * `nodes * 4 * 2` — `check_acyclic`: incoming counts plus the queue;
 /// * `nodes * 4 * 3` — `check_depth`: incoming counts, depths, queue;
-/// * `(prov_bytes / 16) * 64` — `check_provenance`: the entries `Vec`
-///   (one entry per 16 provenance bytes, ~64 bytes per `ProvEntry`);
+/// * `nodes * 24 + annotations * 12` — the three annotation-expression
+///   CSR arrays (rework 8 finding #5): `check_acyclic` offsets (4n) +
+///   targets (4a), `check_depth` offsets (4n) + targets (4a), and
+///   `check_annotation_depth` (offsets + targets + incoming + depths +
+///   queue: 16n + 4a). The targets count is bounded by the annotation
+///   count, so the annotation count is the conservative term;
+/// * `(prov_bytes / 16) * size_of::<ProvEntry>()` — `check_provenance`: the entries `Vec`
+///   (one entry per 16 provenance bytes, charged at `size_of::<ProvEntry>()` per entry);
 /// * `64 KiB` — fixed allowance for the hash state, `Meta`, and the small
 ///   per-check locals (all O(1)).
 ///
@@ -2748,37 +3370,22 @@ fn validate_counts(header: &Header, limits: Limits) -> Result<()> {
 /// small multiple of a count, so the sum cannot wrap — a hostile header can
 /// only make the bound larger, which fails closed.
 fn validate_working_bytes(header: &Header, limits: Limits) -> Result<()> {
-    let nodes = header.span(Section::Nodes).count as u64;
-    let children = header.span(Section::Children).count as u64;
-    let fields = header.span(Section::Fields).count as u64;
-    let parts = header.span(Section::Parts).count as u64;
-    let edges = header.span(Section::Edges).count as u64;
-    let aux = header.span(Section::Aux).count as u64;
-    let bindings = header.span(Section::Bindings).count as u64;
-    let annotations = header.span(Section::Annotations).count as u64;
-    // The provenance section count is a byte length, not an entry count.
-    let prov_bytes = header.span(Section::Provenance).count as u64;
-    let mut bound: u64 = 0;
-    // Each phase is added, not maxed: the sum is the conservative bound
-    // (see the doc comment above).
-    bound = bound.saturating_add(aux);
-    bound = bound.saturating_add(aux.saturating_mul(8).saturating_mul(2));
-    bound = bound.saturating_add(aux.saturating_mul(4));
-    bound = bound.saturating_add(edges.saturating_mul(8));
-    let widest_table = children.max(fields).max(parts).max(aux);
-    bound = bound.saturating_add(widest_table.saturating_mul(4).saturating_add(8));
-    bound = bound.saturating_add(nodes);
-    bound = bound.saturating_add(nodes.saturating_mul(4));
-    bound = bound.saturating_add(
-        1u64.saturating_add(bindings)
-            .saturating_add(annotations.saturating_mul(2))
-            .saturating_mul(4),
-    );
-    bound = bound.saturating_add(bindings.saturating_mul(24));
-    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(2));
-    bound = bound.saturating_add(nodes.saturating_mul(4).saturating_mul(3));
-    bound = bound.saturating_add(prov_bytes / 16 * 64);
-    bound = bound.saturating_add(64 << 10);
+    // The bound itself lives in `layout::working_bytes_bound` (R2-INF-ENC-02):
+    // the encoder checks the same bound before emission, and the two paths
+    // must agree exactly. Each phase is added, not maxed: the sum is the
+    // conservative bound (see the doc comment above).
+    let bound = crate::layout::working_bytes_bound(crate::layout::WorkingBytesCounts {
+        nodes: header.span(Section::Nodes).count as u64,
+        children: header.span(Section::Children).count as u64,
+        fields: header.span(Section::Fields).count as u64,
+        parts: header.span(Section::Parts).count as u64,
+        edges: header.span(Section::Edges).count as u64,
+        aux: header.span(Section::Aux).count as u64,
+        bindings: header.span(Section::Bindings).count as u64,
+        annotations: header.span(Section::Annotations).count as u64,
+        // The provenance section count is a byte length, not an entry count.
+        prov_bytes: header.span(Section::Provenance).count as u64,
+    });
     if bound > limits.max_working_bytes {
         return Err(Error::Limit {
             kind: "working bytes",
@@ -3039,4 +3646,70 @@ pub fn provenance_hash_of(prov: Option<&Provenance>) -> Option<[u8; 32]> {
 /// Report whether a value is a hash provenance entry (helper for projections).
 pub fn is_hash_entry(entry: &crate::ir::ProvEntry) -> bool {
     matches!(entry.value, ProvValue::Hash(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::encode;
+    use crate::ir::{InfinityModule, Inode};
+    use crate::layout::DecodeOpts;
+
+    /// `binding_entry` at the last index reads back the last binding, and
+    /// at `u32::MAX` reports an offset fault, never a node fault and never
+    /// a panic (CAND-R2-INF-DEC-03-R3-F3-R1-L2).
+    #[test]
+    fn binding_entry_last_and_u32_max() {
+        // Bindings are a module-level list, not table fields: build the
+        // module with `from_parts`, mirroring `bindings_flood_image` in
+        // tests/decode_budget_tests.rs (one Null node; both bindings name it).
+        let module = InfinityModule::from_parts(
+            vec![Inode::Null],
+            Some(NodeId(0)),
+            vec![
+                ("gateway".to_string(), NodeId(0)),
+                ("port".to_string(), NodeId(0)),
+            ],
+            Vec::new(),
+            None,
+        );
+        let bytes = encode(&module).expect("encode");
+        let validated = Validated::new(&bytes, DecodeOpts::default()).expect("valid");
+        let count = validated.binding_count().expect("binding count");
+        assert_eq!(count, 2, "two bindings");
+        // The last entry reads back, cross-checked against `bindings()`:
+        // the name id resolves to "port" and the node id matches.
+        let (name_id, node) = validated.binding_entry(count - 1).expect("last entry");
+        assert_eq!(validated.string(name_id).expect("name string"), "port");
+        assert_eq!(
+            node,
+            validated
+                .bindings()
+                .expect("bindings")
+                .last()
+                .expect("last binding")
+                .1
+        );
+        // `u32::MAX` is out of range on any image: the fault is an offset
+        // fault naming the bindings section, not a node fault.
+        let error = validated
+            .binding_entry(u32::MAX)
+            .expect_err("u32::MAX is out of range");
+        assert_eq!(error.code(), "infinity/offset", "{error}");
+        assert!(matches!(
+            error,
+            Error::Offset {
+                section: "bindings",
+                ..
+            }
+        ));
+        assert!(
+            format!("{error}").contains("bindings"),
+            "the fault names the bindings section: {error}"
+        );
+        assert!(
+            format!("{error}").contains("at 4294967295"),
+            "the fault carries the out-of-range index: {error}"
+        );
+    }
 }

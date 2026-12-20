@@ -10,9 +10,10 @@
 //!
 //! - every referenced node id exists (no dangling references);
 //! - table fields, binding names and array nodes are unique where required;
-//! - the dependency graph is acyclic (Active rejects cycles before any value
-//!   exists);
-//! - nesting depth stays within the caller's budget.
+//! - the combined content-plus-annotation dependency graph is acyclic
+//!   (Active rejects cycles before any value exists);
+//! - nesting depth stays within the caller's budget, counting an
+//!   annotation-expression edge exactly as a content edge does.
 //!
 //! Secret material is held in [`SecretBytes`], which has no `Display`,
 //! `Serialize` or equality path that can reveal it; its `Debug` prints only
@@ -61,6 +62,26 @@ impl fmt::Display for NodeId {
 /// a secret can never leak through sorting or map keys, and a secret *value*
 /// can never be compared for equality (the anti-oracle rule:
 /// [`SecretBytes::eq`] is always false, including for self).
+///
+/// One level up, the canonical ordering key *does* order tied annotation
+/// subjects by `blake3(secret)` at the secret's position in the framed
+/// tie-break render (`canonical::content_key_framed`, R2-INF-CANON-01):
+/// a digest is order-revealing, not the bytes -- the secret bytes
+/// themselves never enter a key, and the image already commits to them,
+/// so the content hash is already a verifier for a caller who already
+/// holds the image (that premise is load-bearing: a caller who does not
+/// hold the image learns nothing from the hash alone). The key is a
+/// *comparison* oracle, not just order-revealing: a mutating surface
+/// that lets a caller annotate an existing secret-bearing subject, add
+/// a sibling with a chosen secret, and observe the canonical bytes or
+/// merely the content hash/receipt exports `H(target) < H(guess)`,
+/// which recovers the 256-bit digest by bisection in ~256 probes --
+/// after which the digest is an offline verifier for a low-entropy
+/// secret. No in-crate service exists; any embedder that returns a
+/// hash for a secret-bearing mutation is an oracle export. The
+/// same premise covers the timing channel (`String::cmp` over hex
+/// digests leaks prefix length). Do not treat canonical ordering as
+/// secret-independent, and do not weaken canonicality to fix it.
 ///
 /// `Clone` is the single sanctioned copy path (INF-08): [`Inode`] and
 /// [`InfinityModule`] derive it, so a secret is copied whenever a module is
@@ -1136,7 +1157,7 @@ impl fmt::Debug for InfinityModule {
         // Redacting a large module clones the arena and scans every text field
         // against every secret. A debug print is not worth that cost, so a big
         // module prints a summary instead of its contents.
-        if self.nodes.len() > 65_536 || self.string_bytes() > (1 << 20) {
+        if self.nodes.len() > 65_536 || self.decoded_payload_bytes() > (1 << 20) {
             return f
                 .debug_struct("InfinityModule")
                 .field("nodes", &self.nodes.len())
@@ -1318,10 +1339,12 @@ impl PartialEq for InfinityModule {
     /// two secret values.
     ///
     /// When either module cannot be prepared (dangling reference, duplicate
-    /// binding, cycle, …), [`InfinityModule::structurally_eq`] falls back to
-    /// a raw-arena comparison so `==` stays reflexive; use
+    /// binding, cycle, over a limit, …), [`InfinityModule::structurally_eq`]
+    /// falls back to a raw-arena comparison so `==` stays reflexive; use
     /// [`InfinityModule::try_structurally_eq`] when you need to distinguish
-    /// "different" from "unpreparable" (INF-07).
+    /// "different" from "unpreparable" (INF-07). The comparison always uses
+    /// the default ceilings; for a caller ceiling use
+    /// [`InfinityModule::structurally_eq_with_limits`].
     fn eq(&self, other: &Self) -> bool {
         self.structurally_eq(other)
     }
@@ -1684,7 +1707,9 @@ impl InfinityModule {
     /// and two unpreparable modules compare by their actual content. The
     /// fallback never treats "invalid" as "different". Use
     /// [`Self::try_structurally_eq`] when you need to distinguish
-    /// "different" from "unpreparable" (INF-07).
+    /// "different" from "unpreparable" (INF-07). This always prepares at the
+    /// default ceilings; for a caller ceiling use
+    /// [`Self::structurally_eq_with_limits`].
     pub fn structurally_eq(&self, other: &Self) -> bool {
         match self.try_structurally_eq(other) {
             Ok(equal) => equal,
@@ -1702,6 +1727,52 @@ impl InfinityModule {
     pub fn try_structurally_eq(&self, other: &Self) -> Result<bool, super::Error> {
         let left = crate::canonical::prepare(self)?;
         let right = crate::canonical::prepare(other)?;
+        Ok(Self::prepared_eq(
+            self.nodes.len(),
+            &left,
+            other.nodes.len(),
+            &right,
+        ))
+    }
+
+    /// Canonical structural equality under the caller's `limits`.
+    ///
+    /// The with-limits form of [`Self::structurally_eq`]: both modules are
+    /// prepared with `prepare_with_limits` instead of the default ceilings,
+    /// so a module past the default depth (or any other default ceiling)
+    /// can still be compared canonically against its own round-trip -- the
+    /// raised-ceiling counterpart of [`crate::encode_with_limits`] and
+    /// [`crate::decode_with`]. When either module cannot be prepared at the
+    /// caller limits this falls back to the raw-arena comparison (`raw_eq`),
+    /// exactly like [`Self::structurally_eq`] (INF-07) -- including a zero
+    /// ceiling, which is an argument error and therefore a prepare failure
+    /// here. Use [`Self::try_structurally_eq_with_limits`] when you need to
+    /// distinguish "different" from "unpreparable"; it surfaces the error
+    /// instead.
+    pub fn structurally_eq_with_limits(&self, other: &Self, limits: crate::layout::Limits) -> bool {
+        match self.try_structurally_eq_with_limits(other, limits) {
+            Ok(equal) => equal,
+            Err(_) => self.raw_eq(other),
+        }
+    }
+
+    /// Canonical structural equality under the caller's `limits`, or the
+    /// reason it cannot be decided.
+    ///
+    /// Returns `Ok(true)` / `Ok(false)` when both modules prepare at the
+    /// caller limits, and `Err` when `prepare_with_limits` fails on either
+    /// side -- the caller then knows the modules are unpreparable at those
+    /// limits rather than merely different. This is the tri-state form of
+    /// [`Self::structurally_eq_with_limits`]: the bool form answers with
+    /// the raw-arena fallback where this answers with the error (INF-07).
+    /// A zero ceiling is an argument error (`Error::InvalidArgument`).
+    pub fn try_structurally_eq_with_limits(
+        &self,
+        other: &Self,
+        limits: crate::layout::Limits,
+    ) -> Result<bool, super::Error> {
+        let left = crate::canonical::prepare_with_limits(self, limits)?;
+        let right = crate::canonical::prepare_with_limits(other, limits)?;
         Ok(Self::prepared_eq(
             self.nodes.len(),
             &left,
@@ -1840,7 +1911,11 @@ impl InfinityModule {
     ///
     /// A Constraint annotation's expression is NOT a structural edge: the
     /// wire edge table is derived from node references only, and an
-    /// annotation edge does not participate in acyclicity. The full
+    /// annotation edge does not participate in the acyclicity of the
+    /// structural graph. It DOES participate in `validate_structure`'s
+    /// acyclicity and depth sweeps, which run over the combined graph
+    /// (CAND-R2-INF-DEC02-OPT-C) -- `edges()` not containing the edge is
+    /// not a licence to hold a cyclic annotation graph. The full
     /// dependency set, annotation-expression edges included, is
     /// [`Self::edges_including_annotations`].
     pub fn edges(&self) -> Vec<(NodeId, NodeId)> {
@@ -1862,9 +1937,10 @@ impl InfinityModule {
     /// `(expr, subject)` per Constraint annotation: a constraint annotation
     /// on a subject depends on its expression, and a graph query that
     /// omitted it would report an incomplete dependency set. These extra
-    /// edges are not structural -- the wire edge table omits them and they
-    /// do not participate in acyclicity -- so a consumer that needs the
-    /// graph the wire sees must use [`Self::edges`].
+    /// edges are not structural -- the wire edge table omits them, so a
+    /// consumer that needs the graph the wire sees must use [`Self::edges`].
+    /// They DO participate in `validate_structure`'s acyclicity and depth
+    /// sweeps (CAND-R2-INF-DEC02-OPT-C), which run over this combined set.
     pub fn edges_including_annotations(&self) -> Vec<(NodeId, NodeId)> {
         let mut edges = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -1942,8 +2018,33 @@ impl InfinityModule {
     /// hard ceiling: `0` is rejected with `Error::InvalidArgument`, not
     /// read as "unlimited" (INF-09) — the same value `Limits::check`
     /// rejects, so the two can never disagree about what `0` means.
+    ///
+    /// Acyclicity and depth run over the COMBINED graph -- node children
+    /// plus one subject -> expression (the reverse of the public
+    /// dependency edge; longest path is unchanged) edge per Constraint
+    /// annotation, exactly as `validate::Validated` checks the wire image
+    /// (CAND-R2-INF-DEC02-OPT-C): a hand-built module with an annotation
+    /// cycle is refused with `Error::Cycle`, and an annotation chain
+    /// counts against `max_depth` exactly as a content chain does. On
+    /// top of the caller's ceiling, the absolute 128 annotation-edge
+    /// ceiling is enforced here too, by a third sweep
+    /// (`check_annotation_depth`, CAND-R2-INF-DEC02-OPT-C-R1-S8,
+    /// mirroring `Validated::check_annotation_depth`): a >128-edge
+    /// annotation chain is refused with `Error::Limit { kind:
+    /// "annotation depth", limit: 128 }` regardless of `max_depth` --
+    /// the same refusal the encode boundary (`prepare` /
+    /// `check_annotation_graph`) and the decode boundary (`Validated`)
+    /// already give. Content depth, by contrast, still follows only
+    /// the caller's ceiling: a 200-deep content chain passes at 4096
+    /// while a 200-edge annotation chain is refused there. That
+    /// annotation/content asymmetry is deliberate -- the 128 cap is a
+    /// property of annotation signatures, not of the caller's budget --
+    /// and is pinned by `tests/r2_inf_dec02_opt_c_r1_s8_tests.rs`.
     pub fn validate_structure(&self, max_nodes: u64, max_depth: u32) -> Result<(), super::Error> {
         use super::Error;
+        if max_depth == 0 {
+            return Err(Error::InvalidArgument("max_depth must be non-zero"));
+        }
         if self.nodes.len() as u64 > max_nodes {
             return Err(Error::Limit {
                 kind: "nodes",
@@ -1992,6 +2093,12 @@ impl InfinityModule {
                     // The wire rejects an empty named unit, so the encoder must
                     // not produce an image it cannot read back.
                     return Err(Error::Encode("named unit has an empty name"));
+                }
+                if UnitTag::is_builtin_name(name) {
+                    // The wire rejects a named unit that spells a built-in
+                    // (INF-UNIT-03 §4.7), so the encoder must not produce an
+                    // image it cannot read back.
+                    return Err(Error::Encode("named unit spells a built-in unit name"));
                 }
             }
         }
@@ -2055,6 +2162,17 @@ impl InfinityModule {
         }
         self.check_acyclic(count)?;
         self.check_depth(max_depth)?;
+        // CAND-R2-INF-DEC02-OPT-C-R1-S8: the absolute 128
+        // annotation-edge ceiling, as a third IR sweep mirroring
+        // `validate::Validated::check_annotation_depth`. It runs last
+        // so existing error precedence is preserved: a cycle still
+        // reports `Error::Cycle` and a combined depth past the
+        // caller's ceiling still reports `Error::Depth`; the absolute
+        // ceiling is observable only when the caller's ceiling
+        // exceeds the combined depth. See the asymmetry note on
+        // `check_annotation_depth`: annotation depth is absolute
+        // while content depth follows the caller's ceiling.
+        self.check_annotation_depth()?;
         Ok(())
     }
 
@@ -2208,7 +2326,99 @@ impl InfinityModule {
         Ok(removed)
     }
 
+    /// Annotation-expression targets per subject, as a compressed sparse
+    /// row: `targets[offsets[n]..offsets[n + 1]]` are the constraint
+    /// expressions of node `n`'s annotations.
+    ///
+    /// CAND-R2-INF-DEC02-OPT-C: `check_acyclic` / `check_depth` used to
+    /// walk node children only, so a hand-built module with an annotation
+    /// cycle or a >128-edge annotation chain passed `validate_structure`.
+    /// The annotation edges join the content edges in all three sweeps,
+    /// mirroring `validate::Validated` (`annotation_expr_csr`,
+    /// `check_acyclic`, `check_depth`, `check_annotation_depth`) and the
+    /// encoder's `canonical::annotation_expr_csr`.
+    /// A subject or expression at or past `count` is `Error::NodeRef`,
+    /// like an out-of-range child (`validate_structure` already
+    /// range-checks annotations before calling the sweeps, so this is
+    /// belt-and-braces for a direct caller).
+    ///
+    /// CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): with no Constraint
+    /// annotation there is no annotation edge, so this returns empty
+    /// vectors without allocating anything, mirroring the encoder's
+    /// `check_annotation_graph` pre-CSR early return
+    /// (canonical.rs:419-424, rework 9 finding #4). The sweeps treat
+    /// an empty `offsets` as "no annotation edge" (`csr_range`), so a
+    /// content-only module pays no CSR allocation in either sweep.
+    /// (The wire `check_annotation_depth` early return is NOT the
+    /// model here: it builds its CSR first and only skips the sweep,
+    /// validate.rs:3010-3016.)
+    fn annotation_expr_csr(&self, count: u32) -> Result<(Vec<u32>, Vec<u32>), super::Error> {
+        use super::Error;
+        // CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): with no Constraint
+        // annotation there is no annotation edge to index, so skip
+        // the CSR arrays entirely -- offsets, targets, and the
+        // cursor clone -- instead of allocating two node-sized u32
+        // arrays per sweep for a graph that has no annotation edge.
+        // This mirrors the encoder's pre-CSR early return; the
+        // `#[cfg(test)]` note below therefore counts only calls
+        // that proceed past this return.
+        if !self
+            .annotations
+            .iter()
+            .any(|annotation| matches!(&annotation.kind, AnnotationKind::Constraint { .. }))
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        #[cfg(test)]
+        note_annotation_expr_csr_build();
+        let mut offsets = vec![0u32; count as usize + 1];
+        for annotation in &self.annotations {
+            if let AnnotationKind::Constraint { .. } = &annotation.kind {
+                if annotation.node.0 >= count {
+                    return Err(Error::NodeRef(annotation.node.0));
+                }
+                let slot = &mut offsets[annotation.node.index()];
+                *slot = slot.saturating_add(1);
+            }
+        }
+        let mut running = 0u32;
+        for slot in offsets.iter_mut() {
+            let here = *slot;
+            *slot = running;
+            running = running.saturating_add(here);
+        }
+        let mut targets = vec![0u32; running as usize];
+        let mut cursor = offsets.clone();
+        for annotation in &self.annotations {
+            if let AnnotationKind::Constraint { expr, .. } = &annotation.kind {
+                if annotation.node.0 >= count {
+                    return Err(Error::NodeRef(annotation.node.0));
+                }
+                if expr.0 >= count {
+                    return Err(Error::NodeRef(expr.0));
+                }
+                let slot = &mut cursor[annotation.node.index()];
+                targets[*slot as usize] = expr.0;
+                *slot = slot.saturating_add(1);
+            }
+        }
+        Ok((offsets, targets))
+    }
+
     /// Cycle detection over the derived dependency graph (Kahn sweep).
+    ///
+    /// The graph is the COMBINED graph: node children plus one
+    /// subject -> expression (the reverse of the public dependency
+    /// edge; longest path is unchanged) edge per Constraint annotation
+    /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
+    /// a cycle through an annotation expression is a cycle here, even
+    /// though `edges()` does not contain the edge.
+    ///
+    /// `count` must be the arena length (`self.nodes.len()`); any
+    /// other value is rejected with `Error::InvalidArgument` at
+    /// entry (CAND-R2-INF-DEC02-OPT-C-R1-L4): a count past the arena
+    /// length used to panic when the Kahn queue peeled a phantom
+    /// node id instead of failing closed.
     ///
     /// One child-list derivation per node, so a wide table stays linear; the
     /// sweep is iterative by construction, because a hostile 4M-node chain must
@@ -2216,6 +2426,19 @@ impl InfinityModule {
     /// this is a hard invariant, not a hint).
     pub fn check_acyclic(&self, count: u32) -> Result<(), super::Error> {
         use super::Error;
+        // CAND-R2-INF-DEC02-OPT-C-R1-L4 (LOW): `count` sizes the
+        // `incoming` array and seeds the Kahn queue, so a count past
+        // the arena length used to panic at `self.nodes[node]`
+        // ("index out of bounds: the len is 1 but the index is 1"
+        // for a one-node module with count 2) instead of failing
+        // closed. Reject any mismatch at entry; every in-tree caller
+        // passes the exact arena length (`validate_structure`
+        // derives it), and the parameter stays so the public
+        // signature does not break.
+        if count as usize != self.nodes.len() {
+            return Err(Error::InvalidArgument("count must equal the node count"));
+        }
+        let (offsets, targets) = self.annotation_expr_csr(count)?;
         let mut incoming = vec![0u32; count as usize];
         for node in &self.nodes {
             for child in node.children() {
@@ -2225,6 +2448,10 @@ impl InfinityModule {
                 let slot = &mut incoming[child.index()];
                 *slot = slot.saturating_add(1);
             }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
         }
         let mut queue: std::collections::VecDeque<u32> = incoming
             .iter()
@@ -2242,6 +2469,18 @@ impl InfinityModule {
                     queue.push_back(child.0);
                 }
             }
+            // The annotation edges of this subject peel with its content
+            // edges: every increment above has exactly one decrement here,
+            // so a duplicate annotation (two identical edges) stays
+            // balanced. `node` comes from the queue, so it is below
+            // `count` and the CSR slice is in range.
+            for target in &targets[csr_range(&offsets, node as usize)] {
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
         }
         if processed != count {
             // A node that could not be ordered depends on a cycle; report the
@@ -2253,6 +2492,14 @@ impl InfinityModule {
     }
 
     /// Depth check over the derived dependency graph (topological sweep).
+    ///
+    /// The graph is the COMBINED graph: node children plus one
+    /// subject -> expression (the reverse of the public dependency
+    /// edge; longest path is unchanged) edge per Constraint annotation
+    /// (CAND-R2-INF-DEC02-OPT-C), mirroring `validate::Validated` --
+    /// a node's depth is its depth in the combined graph, so a long
+    /// annotation chain counts against `max_depth` exactly as a long
+    /// content chain does.
     ///
     /// Each edge is examined exactly once, so a wide or diamond-shaped graph is
     /// linear rather than polynomial.
@@ -2283,6 +2530,7 @@ impl InfinityModule {
         if count == 0 {
             return Ok(());
         }
+        let (offsets, targets) = self.annotation_expr_csr(count as u32)?;
         let mut incoming = vec![0u32; count];
         for node in &self.nodes {
             for child in node.children() {
@@ -2291,6 +2539,10 @@ impl InfinityModule {
                 }
                 incoming[child.index()] = incoming[child.index()].saturating_add(1);
             }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
         }
         let mut depth = vec![1u32; count];
         let mut queue: std::collections::VecDeque<u32> = incoming
@@ -2321,6 +2573,157 @@ impl InfinityModule {
                 *slot = slot.saturating_sub(1);
                 if *slot == 0 {
                     queue.push_back(child.0);
+                }
+            }
+            // An annotation edge counts exactly as a content edge here:
+            // the target's depth grows by one and the ceiling refuses it,
+            // mirroring `validate::check_depth`.
+            for target in &targets[csr_range(&offsets, node as usize)] {
+                if next > max_depth {
+                    return Err(Error::Depth { limit: max_depth });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
+                }
+            }
+        }
+        if processed as usize != count {
+            // Acyclicity runs first, so this is defensive; report the lowest
+            // node that could not be ordered, like `check_acyclic`.
+            let node = incoming.iter().position(|degree| *degree > 0).unwrap_or(0) as u32;
+            return Err(Error::Cycle { node });
+        }
+        Ok(())
+    }
+
+    /// Absolute annotation-depth ceiling over the combined graph
+    /// (third IR sweep).
+    ///
+    /// Mirrors `validate::Validated::check_annotation_depth`
+    /// (CAND-R2-INF-DEC02-OPT-C-R1-S8): a weighted longest-path
+    /// sweep in topological order (acyclicity runs first in
+    /// `validate_structure`, so the peel below is total). Content
+    /// edges do not grow an annotation chain -- a content child
+    /// inherits its parent's depth (weight 0) -- while an
+    /// annotation-expression target sits one deeper than its subject
+    /// (weight +1). Depth starts at 0, as in the encoder's
+    /// signature frames (the tie-break subject is depth 0): the
+    /// 128th edge's target sits at depth 128, and the 129th edge's
+    /// target would sit at 129 and trips the cap with
+    /// `Error::Limit { kind: "annotation depth", limit: 128 }`,
+    /// regardless of the `max_depth` the caller passed to
+    /// `validate_structure` -- there is no ceiling argument here on
+    /// purpose, because the ceiling is absolute.
+    ///
+    /// ANNOTATION/CONTENT ASYMMETRY (recorded per Bud's decision
+    /// 2026-11-23 ~20:30): this sweep makes annotation depth
+    /// absolute while content depth still follows the caller's
+    /// ceiling (`check_depth` refuses only past `max_depth`). A
+    /// 200-deep content chain passes `validate_structure` at 4096
+    /// while a 200-edge annotation chain is refused there. The
+    /// asymmetry is deliberate: the 128 cap is a property of
+    /// annotation signatures (`canonical::
+    /// MAX_ANNOTATION_SIGNATURE_DEPTH`), not of the caller's depth
+    /// budget, and the encode and decode boundaries already enforce
+    /// it -- this sweep only closes the gap for a hand-built
+    /// in-memory module, which could otherwise pass
+    /// `validate_structure` at a high caller ceiling. It is pinned
+    /// by `tests/r2_inf_dec02_opt_c_r1_s8_tests.rs`
+    /// (`dec02_opt_c_r1_s8_content_chain_still_follows_caller_ceiling`).
+    ///
+    /// Each edge is examined exactly once, so a wide or
+    /// diamond-shaped graph is linear rather than polynomial, and
+    /// the sweep is iterative by construction, like its siblings.
+    pub fn check_annotation_depth(&self) -> Result<(), super::Error> {
+        use super::Error;
+        let count = self.nodes.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let (offsets, targets) = self.annotation_expr_csr(count as u32)?;
+        // With no constraint annotation there is no annotation edge
+        // to check; skip the three node-sized vectors and the sweep
+        // entirely. This mirrors the wire sweep's early return
+        // (`validate::check_annotation_depth`), except the IR CSR
+        // builder already returns empty vectors without building
+        // anything in that case, so nothing is allocated at all here.
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut incoming = vec![0u32; count];
+        for node in &self.nodes {
+            for child in node.children() {
+                if child.index() >= count {
+                    return Err(Error::NodeRef(child.0));
+                }
+                incoming[child.index()] = incoming[child.index()].saturating_add(1);
+            }
+        }
+        for target in &targets {
+            let slot = &mut incoming[*target as usize];
+            *slot = slot.saturating_add(1);
+        }
+        // `depth` counts constraint-expression edges from the chain
+        // head, as in the encoder (the tie-break subject is depth 0):
+        // the head sits at depth 0, the 128th edge's target sits at
+        // depth 128, and the 129th edge's target would sit at 129 and
+        // trips the cap. Starting at 1 here (as `check_depth` does
+        // for its own content-depth ceiling) would allow only 127
+        // edges, refusing a module the encoder accepts -- the same
+        // off-by-one the validator fixed in its own sweep (rework 7).
+        let mut depth = vec![0u32; count];
+        let mut queue: std::collections::VecDeque<u32> = incoming
+            .iter()
+            .enumerate()
+            .filter(|(_, degree)| **degree == 0)
+            .map(|(node, _)| node as u32)
+            .collect();
+        if queue.is_empty() {
+            // Acyclicity runs first; stay total for a direct caller.
+            return Err(Error::Cycle { node: 0 });
+        }
+        let mut processed = 0u32;
+        while let Some(node) = queue.pop_front() {
+            processed += 1;
+            // Saturating: `depth` is bounded by the node count, so this
+            // cannot wrap in practice (INF-L13 defence-in-depth); a wrap
+            // would have turned a too-deep chain into a shallow one.
+            let next = depth[node as usize].saturating_add(1);
+            for child in self.nodes[node as usize].children() {
+                // Content edges do not grow an annotation chain: the
+                // child's weighted depth is the node's.
+                if depth[node as usize] > depth[child.index()] {
+                    depth[child.index()] = depth[node as usize];
+                }
+                let slot = &mut incoming[child.index()];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(child.0);
+                }
+            }
+            // An annotation edge counts exactly one deeper than its
+            // subject, mirroring `validate::check_annotation_depth`:
+            // the target's depth grows by one and the absolute cap
+            // refuses it, whatever the caller passed as `max_depth`.
+            for target in &targets[csr_range(&offsets, node as usize)] {
+                if next > crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u32 {
+                    return Err(Error::Limit {
+                        kind: "annotation depth",
+                        limit: crate::canonical::MAX_ANNOTATION_SIGNATURE_DEPTH as u64,
+                    });
+                }
+                if next > depth[*target as usize] {
+                    depth[*target as usize] = next;
+                }
+                let slot = &mut incoming[*target as usize];
+                *slot = slot.saturating_sub(1);
+                if *slot == 0 {
+                    queue.push_back(*target);
                 }
             }
         }
@@ -2392,6 +2795,21 @@ impl InfinityModule {
     /// [`Inode::strings`], which materialises the strings): this runs on
     /// untrusted fragments in the stream delta charge (INF-05) and must not
     /// allocate proportional to the payload it measures.
+    ///
+    /// Deliberate divergence from `decode::check_decoded_budget`: this counts
+    /// payload bytes only, while the budget additionally charges one
+    /// `Annotation` struct per annotation, one `ProvEntry` struct per
+    /// provenance entry (R2-INF-DEC-03 rework 2, F1), one `(u64, Vec<u8>)`
+    /// tuple per extension, one `(String, NodeId)` tuple per table or
+    /// schema-table field, one `NodeId` per array child, one `InterpPart` per
+    /// Interpolate part, the `String` slot of each constraint enum item
+    /// (CAND-R2-INF-DEC-03-R3-F1-R1-F1), one `String` slot per type-enum
+    /// member per referencing `SchemaField`, and one `(&str, NodeId)` tuple
+    /// plus one `(String, NodeId)` tuple per binding (charged at their
+    /// `size_of`) — a record with no string payload still allocates a full
+    /// struct or tuple, so the budget bounds materialised memory and this
+    /// function measures payload. Do not "fix" the difference by adding
+    /// struct costs here: the stream delta charge needs a pure length sum.
     ///
     /// The string-carrying arms mirror `Inode::strings` plus the cases it
     /// does not cover (`Quantity` units, `Secret` bytes, `Blob` payloads,
@@ -2513,6 +2931,64 @@ fn annotation_order(kind: &AnnotationKind) -> u32 {
     }
 }
 
+// Test-only count of the annotation-expression CSR builds
+// `annotation_expr_csr` actually builds, per thread (same pattern
+// as `ANNOTATION_GRAPH_SWEEPS` in canonical.rs): the IR sweeps
+// must not build the CSR at all when no annotation is a constraint
+// (CAND-R2-INF-DEC02-OPT-C-R1-L2, LOW) -- a content-only module
+// used to allocate one node-sized u32 array per sweep plus a
+// same-sized cursor clone, twice per `validate_structure` call,
+// charged to neither `max_decoded_bytes` nor `max_working_bytes`.
+// The counter is noted once per call that proceeds past the early
+// return, so a test can prove the content-only module builds no
+// CSR while a constrained module still builds it (once per sweep).
+// The counter is compiled out entirely outside `cfg(test)`.
+// (A plain comment, not rustdoc: rustdoc does not document macro
+// invocations, and a /// here warns unused_doc_comments.)
+#[cfg(test)]
+thread_local! {
+    static IR_ANNOTATION_EXPR_CSR_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Test-only read of `IR_ANNOTATION_EXPR_CSR_BUILDS`.
+#[cfg(test)]
+fn annotation_expr_csr_builds() -> usize {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.get())
+}
+
+/// Test-only increment of `IR_ANNOTATION_EXPR_CSR_BUILDS`: one call per
+/// `annotation_expr_csr` call that proceeds past the early return.
+#[cfg(test)]
+fn note_annotation_expr_csr_build() {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.set(calls.get() + 1));
+}
+
+/// Test-only reset of `IR_ANNOTATION_EXPR_CSR_BUILDS`.
+/// A test that asserts on it must reset it first -- otherwise a
+/// build run by an earlier test on the same thread leaks into the
+/// reading (same reason as `reset_annotation_graph_sweeps`).
+#[cfg(test)]
+fn reset_annotation_expr_csr_builds() {
+    IR_ANNOTATION_EXPR_CSR_BUILDS.with(|calls| calls.set(0));
+}
+
+/// The annotation-expression targets of `node` in the CSR built by
+/// `annotation_expr_csr`: `offsets[node]..offsets[node + 1]`, or empty
+/// when the CSR was skipped (CAND-R2-INF-DEC02-OPT-C-R1-L2: no
+/// Constraint annotation, so `annotation_expr_csr` returns empty
+/// vectors without allocating). An empty `offsets` means every node
+/// has no annotation edge, so the range is empty for every node;
+/// a non-empty `offsets` always has `count + 1` entries, so the
+/// indexing below is in range for every node below `count`.
+fn csr_range(offsets: &[u32], node: usize) -> std::ops::Range<usize> {
+    if offsets.is_empty() {
+        0..0
+    } else {
+        offsets[node] as usize..offsets[node + 1] as usize
+    }
+}
+
 /// Builder helpers that keep the node graph consistent while constructing a
 /// module by hand or from another IR.
 #[derive(Debug, Default)]
@@ -2551,5 +3027,71 @@ impl ModuleBuilder {
 
     pub fn build(self) -> InfinityModule {
         self.module
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        annotation_expr_csr_builds, reset_annotation_expr_csr_builds, AnnotationKind,
+        InfinityModule, Inode,
+    };
+
+    /// CAND-R2-INF-DEC02-OPT-C-R1-L2 (LOW): the IR sweeps must not
+    /// build the annotation-expression CSR at all when no annotation
+    /// is a constraint. After the fix `annotation_expr_csr` returns
+    /// empty vectors without allocating (mirroring the encoder's
+    /// `check_annotation_graph` pre-CSR early return), and the three
+    /// sweeps read the empty CSR as "no annotation edge" through
+    /// `csr_range`. This test proves the skip (zero builds for an
+    /// Intent-only module) and the guard (three builds - one per sweep -
+    /// for a module with a constraint) through `validate_structure`,
+    /// which runs all three sweeps in order once the range checks pass
+    /// (CAND-R2-INF-DEC02-OPT-C-R1-S8 added the third sweep,
+    /// `check_annotation_depth`, so the guard moved from two to three).
+    #[test]
+    fn content_only_module_builds_no_annotation_expr_csr() {
+        // Rework 6 finding #8 (LOW): reset the thread counter first.
+        reset_annotation_expr_csr_builds();
+        // Intent-only module: no CSR must be built.
+        let mut free = InfinityModule::new();
+        let froot = free.push(Inode::Int(0));
+        free.set_root(Some(froot));
+        let fsubject = free.push(Inode::Array {
+            elements: vec![froot],
+        });
+        free.annotate(fsubject, AnnotationKind::Intent("s".to_string()));
+        free.validate_structure(u64::MAX, 4096)
+            .expect("the Intent-only module must validate");
+        assert_eq!(
+            annotation_expr_csr_builds(),
+            0,
+            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the content-only module must build no annotation-expression CSR"
+        );
+        // Constrained module: the CSR must still build (once per
+        // sweep - the counter itself must work). The module is
+        // acyclic: node `a` carries `Constraint { expr: b }`, and
+        // `b` has no outgoing edge, so the combined graph has the
+        // single annotation edge and validates.
+        reset_annotation_expr_csr_builds();
+        let mut constrained = InfinityModule::new();
+        let a = constrained.push(Inode::Int(0));
+        let b = constrained.push(Inode::Null);
+        constrained.set_root(Some(a));
+        constrained.annotate(
+            a,
+            AnnotationKind::Constraint {
+                source: String::new(),
+                expr: b,
+            },
+        );
+        constrained
+            .validate_structure(u64::MAX, 4096)
+            .expect("the constrained acyclic module must validate");
+        assert_eq!(
+            annotation_expr_csr_builds(),
+            3,
+            "CAND-R2-INF-DEC02-OPT-C-R1-L2: the constrained module must still build the CSR once per sweep (the counter itself must work) -- three sweeps since CAND-R2-INF-DEC02-OPT-C-R1-S8"
+        );
     }
 }

@@ -104,7 +104,11 @@ fuzz_target!(|data: &[u8]| {
         let mut ring = image.clone();
         if common::repoint_ref(&mut ring, first, head) {
             let error = validate(&ring).expect_err("a ring must be refused");
-            assert_eq!(error.code(), "infinity/cycle", "ring code for length {length}");
+            assert_eq!(
+                error.code(),
+                "infinity/cycle",
+                "ring code for length {length}"
+            );
         }
     }
 

@@ -39,8 +39,9 @@ active-infinity-cli conformance run --manifest conformance/manifest.json
 ```
 
 Exit codes are stable: `0` success, `1` validation/codec failure (message starts
-with the `infinity/...` code), `2` usage. The manual page is
-[`docs/man/active-infinity-cli.1`](docs/man/active-infinity-cli.1); the full
+with the `infinity/...` code), `2` usage, `3` unpinned verification
+(`store get --verify` without `--key`). The manual page is
+[`cli/active-infinity-cli/docs/man/active-infinity-cli.1`](cli/active-infinity-cli/docs/man/active-infinity-cli.1); the full
 reference, including `store`, `stream` and `bench`, is
 [`cli/active-infinity-cli/README.md`](cli/active-infinity-cli/README.md).
 

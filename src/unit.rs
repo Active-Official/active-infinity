@@ -257,6 +257,13 @@ impl UnitTag {
     }
 
     /// Stable textual name, independent of source spelling.
+    ///
+    /// Not injective across the built-in / `Named` boundary:
+    /// `Named("seconds")` and `Seconds` both return `"seconds"` — see
+    /// [`UnitTag::is_builtin_name`]. A named unit that spells a built-in
+    /// is refused at the wire and encode boundaries (INF-UNIT-02; spec
+    /// INF-UNIT-03 §4.7); the name itself is unchanged, so this function
+    /// still returns the spelling for both.
     pub fn name(&self) -> &str {
         match self {
             UnitTag::Nanoseconds => "nanoseconds",
@@ -341,9 +348,71 @@ impl UnitTag {
         )
     }
 
+    /// Nanoseconds in one of this unit, for the time units only.
+    ///
+    /// The time table is closed (discriminants 0..=7) and nanoseconds are
+    /// the canonical time unit, so the factor is exact: a second is
+    /// 1,000,000,000 ns, an hour 3,600,000,000,000 ns, a week
+    /// 604,800,000,000,000 ns. Every other unit -- including a `Named`
+    /// unit, even one spelling a time unit -- returns `None`: only a
+    /// built-in time tag converts.
+    ///
+    /// Scope (R2-INF-SCH-02): this is the time-only factor table the
+    /// schema bound check needs. It is NOT a general conversion API --
+    /// that is INF-UNIT-01's scope -- so no other dimension is tabled
+    /// here and no `convert` is offered.
+    pub fn nanoseconds_per_unit(&self) -> Option<i128> {
+        let factor = match self {
+            UnitTag::Nanoseconds => 1,
+            UnitTag::Microseconds => 1_000,
+            UnitTag::Milliseconds => 1_000_000,
+            UnitTag::Seconds => 1_000_000_000,
+            UnitTag::Minutes => 60_000_000_000,
+            UnitTag::Hours => 3_600_000_000_000,
+            UnitTag::Days => 86_400_000_000_000,
+            UnitTag::Weeks => 604_800_000_000_000,
+            _ => return None,
+        };
+        Some(factor)
+    }
+
     /// True for the closed built-in table and false for `Named`.
     pub fn is_builtin(&self) -> bool {
         !matches!(self, UnitTag::Named(_))
+    }
+
+    /// Whether a name spells a built-in unit (INF-UNIT-03 §4.7).
+    ///
+    /// Compares against every built-in name from [`UnitTag::name`] by
+    /// discriminant, so the table cannot drift: adding a built-in adds its
+    /// spelling here automatically. The match is exact and case-sensitive;
+    /// near-misses such as `"Seconds"` or `"seconds "` are ordinary names.
+    ///
+    /// Scope: no wire image can carry the collision as stored, and a
+    /// projection of such a stored unit is refused at encode before it can
+    /// render. Redaction synthesising a built-in spelling from a
+    /// non-colliding stored name is refused where it happens instead: the
+    /// projections (`build_projected`) and `Redactor::redact` both refuse
+    /// when a redacted unit name lands on a reserved spelling (R2-INF-CANON-01
+    /// dialect-bump follow-up F1, closing INF-UNIT-02 review HIGH #1); this
+    /// predicate only names the spelling, it does not close that path.
+    pub fn is_builtin_name(name: &str) -> bool {
+        (0..=UNIT_MAX_BUILTIN)
+            .filter_map(UnitTag::from_discriminant)
+            .any(|unit| unit.name() == name)
+    }
+
+    /// True when a `Named` unit carrying this name can never be encoded:
+    /// the empty name and every built-in spelling are both refused at the
+    /// wire and encode boundaries (INF-UNIT-03 §4.7). Redaction can
+    /// synthesise either shape — deleting a secret out of `Named("EE")`
+    /// leaves `""`, deleting one out of `Named("seconds*")` leaves
+    /// `Seconds` — so both the projections (`build_projected`) and
+    /// `Redactor::redact` refuse a redacted name this predicate flags
+    /// (R2-INF-CANON-01 dialect-bump follow-up F1, follow-up 2 F1 for the
+    /// empty name).
+    pub fn is_unencodable_named_unit(name: &str) -> bool {
+        name.is_empty() || Self::is_builtin_name(name)
     }
 }
 
@@ -549,6 +618,44 @@ mod tests {
     }
 
     #[test]
+    fn builtin_names_are_recognised_and_nothing_else_is() {
+        for disc in 0..=UNIT_MAX_BUILTIN {
+            let unit = UnitTag::from_discriminant(disc).expect("builtin in range");
+            assert!(
+                UnitTag::is_builtin_name(unit.name()),
+                "{} must be recognised as a built-in name",
+                unit.name()
+            );
+        }
+        for name in [
+            "Seconds",
+            "SECONDS",
+            "second",
+            "seconds ",
+            " seconds",
+            "per_second",
+            "kilo-tokens ",
+            "widgets",
+            "",
+        ] {
+            assert!(
+                !UnitTag::is_builtin_name(name),
+                "{name:?} must not be recognised as a built-in name"
+            );
+        }
+    }
+
+    #[test]
+    fn named_unit_spelling_a_builtin_shares_its_name_but_not_its_tag() {
+        let named = UnitTag::Named("seconds".to_string());
+        assert_eq!(named.name(), UnitTag::Seconds.name());
+        assert_ne!(named.discriminant(), UnitTag::Seconds.discriminant());
+        assert!(!named.is_builtin());
+        assert!(UnitTag::Seconds.is_builtin());
+        assert!(UnitTag::is_builtin_name(named.name()));
+    }
+
+    #[test]
     fn non_arithmetic_units_match_active_core() {
         for unit in [
             UnitTag::Kelvin,
@@ -559,5 +666,58 @@ mod tests {
             assert!(unit.is_non_arithmetic(), "{unit} must be non-arithmetic");
         }
         assert!(!UnitTag::Meters.is_non_arithmetic());
+    }
+
+    #[test]
+    fn time_units_convert_to_nanoseconds_and_nothing_else_does() {
+        assert_eq!(UnitTag::Nanoseconds.nanoseconds_per_unit(), Some(1));
+        assert_eq!(UnitTag::Microseconds.nanoseconds_per_unit(), Some(1_000));
+        assert_eq!(
+            UnitTag::Milliseconds.nanoseconds_per_unit(),
+            Some(1_000_000)
+        );
+        assert_eq!(UnitTag::Seconds.nanoseconds_per_unit(), Some(1_000_000_000));
+        assert_eq!(
+            UnitTag::Minutes.nanoseconds_per_unit(),
+            Some(60_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Hours.nanoseconds_per_unit(),
+            Some(3_600_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Days.nanoseconds_per_unit(),
+            Some(86_400_000_000_000)
+        );
+        assert_eq!(
+            UnitTag::Weeks.nanoseconds_per_unit(),
+            Some(604_800_000_000_000)
+        );
+        // The whole closed time table converts, and nothing outside it does:
+        // every other built-in discriminant, and a named unit even when it
+        // spells a time unit.
+        for disc in 8..=UNIT_MAX_BUILTIN {
+            let unit = UnitTag::from_discriminant(disc).expect("builtin in range");
+            assert_eq!(
+                unit.nanoseconds_per_unit(),
+                None,
+                "{} must not convert to nanoseconds",
+                unit.name()
+            );
+        }
+        assert_eq!(
+            UnitTag::Named("seconds".to_string()).nanoseconds_per_unit(),
+            None
+        );
+        // Factors agree with the discriminants: the time table is exactly 0..=7.
+        for disc in 0..=7 {
+            assert!(
+                UnitTag::from_discriminant(disc)
+                    .expect("time discriminant")
+                    .nanoseconds_per_unit()
+                    .is_some(),
+                "discriminant {disc} must be a time unit"
+            );
+        }
     }
 }

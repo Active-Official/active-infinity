@@ -4,9 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use active_infinity::{
-    encode, merge, Conflict, InfinityModule, Inode, Merge,
-};
+use active_infinity::{encode, merge, Conflict, InfinityModule, Inode, Merge};
 
 fn wrap(bytes: &[u8]) -> Vec<u8> {
     let mut module = InfinityModule::new();

@@ -18,26 +18,35 @@
 //! fits in 1 MiB, produced by `render_key_exact` — an explicit action
 //! stack (`src/canonical.rs`) — and a Blake3 tree-hash digest past it
 //! (`subtree_digest`, likewise iterative). There is no depth cap on the
-//! key itself any more: depth is bounded upstream by `prepare()` at
-//! `Limits::default().max_depth` (4096, INF-09). The recursive render
-//! that aborted is gone — no `render()` remains in `canonical.rs` — so
-//! INF-15 needed no source change of its own. This file pins that, so
-//! the abort can never come back silently.
+//! key itself any more: depth is bounded upstream, on the default path,
+//! by `prepare()` at `Limits::default().max_depth` (4096, INF-09);
+//! under `encode_with_limits`, `prepare_with_limits` bounds it by the
+//! caller's `max_depth` instead. The recursive render that aborted is
+//! gone — no `render()` remains in `canonical.rs` — so INF-15 needed
+//! no source change of its own. This file pins that, so the abort can
+//! never come back silently.
 //!
 //! One expectation changed with INF-10 and is pinned as the new correct
 //! behaviour, not as a regression: a 200-deep annotated chain is now a
 //! *legal* module and encodes `Ok`. The 256-deep refusal was INF-10's
 //! target, not INF-15's. The finding's "returns `Err` instead of
 //! aborting" property therefore lives where an `Err` is actually correct
-//! today — at the real ceiling: a chain past 4096 nodes is refused
-//! cleanly with `infinity/depth`, in debug, instead of aborting.
+//! on the default path — at the default ceiling: a chain past 4096 nodes
+//! is refused cleanly with `infinity/depth`, in debug, instead of
+//! aborting. Under `encode_with_limits` the ceiling is the caller's
+//! `max_depth`, so a chain past 4096 is not refused for depth when the
+//! caller's ceiling admits it (row 1368: `encode_with_limits(chain(5001),
+//! `max_depth: 8192)` returns Ok).
 //!
 //! Depth counting: these tests keep the audit probe's `chain(depth)`
 //! (a leaf `Int` plus `depth` `Unary` nodes, so `depth + 1` nodes in
 //! total) so the sweep below is the probe verbatim. INF-09's
 //! `chain(depth)` counts nodes instead (leaf plus `depth - 1` unaries),
 //! so audit-depth 4095 here is INF-09's depth-4096 chain — the last
-//! depth the ceiling allows — and audit-depth 4096 is the first refusal.
+//! depth the default ceiling allows — and audit-depth 4096 is the first
+//! refusal on the default path. Under `encode_with_limits` the caller's
+//! `max_depth` is the ceiling instead, so neither boundary holds there
+//! (row 1368: a 5001-deep chain encodes at `max_depth: 8192`).
 
 use active_infinity::{
     decode, encode, validate, AnnotationKind, Error, InfinityModule, Inode, Limits, UnOp,
@@ -98,8 +107,8 @@ fn original_bisect_sweep_encodes_without_aborting() {
 
 #[test]
 fn annotated_chain_at_the_depth_ceiling_encodes() {
-    // Audit-depth 4095 is 4096 nodes: the last depth the ceiling
-    // allows (INF-09). The old recursive render would have needed
+    // Audit-depth 4095 is 4096 nodes: the last depth the default
+    // ceiling allows (INF-09). The old recursive render would have needed
     // ~4096 frames; the iterative render encodes it in bounded stack.
     let at_ceiling = annotated_chain(4095);
     let bytes = encode(&at_ceiling).expect("encode must accept depth 4096");
@@ -110,7 +119,7 @@ fn annotated_chain_at_the_depth_ceiling_encodes() {
 
 #[test]
 fn annotated_chain_past_the_ceiling_is_refused_cleanly() {
-    // Audit-depth 4096 is 4097 nodes: the first depth past the ceiling.
+    // Audit-depth 4096 is 4097 nodes: the first depth past the default ceiling.
     // This is the finding's "returns `Err` instead of aborting" pin at
     // the boundary where an `Err` is correct: the refusal must arrive
     // as a value, in debug, with the process alive to report it.
@@ -137,8 +146,8 @@ fn small_stack_thread_encodes_a_200_deep_annotated_chain() {
 
 #[test]
 fn small_stack_thread_encodes_a_ceiling_deep_annotated_chain() {
-    // The strongest pin: the maximum legal depth (audit-depth 4095 is
-    // 4096 nodes) on the 256 KiB stack. If any step of `encode` still
+    // The strongest pin: the maximum legal depth on the default path
+    // (audit-depth 4095 is 4096 nodes) on the 256 KiB stack. If any step of `encode` still
     // recursed per level of depth, this thread would abort the process
     // with `STATUS_STACK_OVERFLOW` instead of returning.
     let handle = std::thread::Builder::new()

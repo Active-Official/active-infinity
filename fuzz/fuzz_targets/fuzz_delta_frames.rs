@@ -5,9 +5,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use active_infinity::stream::{
-    encode_stream, Frame, FrameKind, StreamDecoder, MAX_FRAME_PAYLOAD,
-};
+use active_infinity::stream::{encode_stream, Frame, FrameKind, StreamDecoder, MAX_FRAME_PAYLOAD};
 use active_infinity::validate;
 
 fn fixture() -> Vec<u8> {

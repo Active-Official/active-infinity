@@ -12,12 +12,15 @@
  *   `wasm32-unknown-unknown`, a panic traps the instance instead of returning
  *   -3, so a host must treat a trap as a failed call.
  * - After a call that reports a status, active_infinity_last_error() gives the
- *   stable `infinity/...` code for the calling thread (`infinity/ok` on
- *   success). `active_infinity_alloc` and `active_infinity_free` never change
- *   it: they are allocation primitives, and a binding may free an internal
- *   buffer between a failed call and its read of the code.
+ *   stable `infinity/...` code for the calling thread: the code of the last
+ *   failing call, or `infinity/ok` before any failing call on the thread.
+ *   A successful call never changes it. `active_infinity_alloc` and
+ *   `active_infinity_free` never change it either: they are allocation
+ *   primitives, and a binding may free an internal buffer between a failed
+ *   call and its read of the code.
  *   Copy the string immediately: the pointer is owned by the library and is
- *   released by the next call on that thread. Never keep it.
+ *   released by the next FAILING call on that thread. Never keep it across
+ *   a call that can fail.
  * - Output functions take `out` and `out_len`. On entry `*out_len` is the
  *   capacity of `out`; on success it is the bytes written; on -2 it is the
  *   required size. `out_len` must be aligned for `size_t`; a misaligned pointer
@@ -35,7 +38,12 @@
  * Every live allocation is recorded, and
  * `active_infinity_free` consults that record: a foreign pointer, a forged tag
  * and a wrong length are each a no-op (the buffer is leaked at worst) instead
- * of heap corruption. Buffers are 8-byte aligned.
+ * of heap corruption. Buffers are 8-byte aligned. The live buffers together
+ * hold at most 1 GiB of payload bytes (`ACTIVE_INFINITY_MAX_LIVE_BYTES`):
+ * an allocation that would push the live total past the ceiling returns
+ * NULL, exactly as an over-sized single request does, and the ceiling is
+ * reserved before the memory is committed, so concurrent callers cannot
+ * each commit 1 GiB before any of them is refused.
  *
  * Generational free (INF-FFI-01): `active_infinity_alloc_gen` reports the
  * allocation's generation through an out-pointer, and
@@ -81,6 +89,9 @@ extern "C" {
 
 /* Largest single active_infinity_alloc request. */
 #define ACTIVE_INFINITY_MAX_ALLOC_BYTES (1024u * 1024u * 1024u)
+
+/* Largest total of live payload bytes across all live allocations. */
+#define ACTIVE_INFINITY_MAX_LIVE_BYTES (1024u * 1024u * 1024u)
 
 /* Largest module name accepted by active_infinity_from_active. */
 #define ACTIVE_INFINITY_MAX_NAME_BYTES 4096u
@@ -211,11 +222,29 @@ int32_t active_infinity_content_hash(const uint8_t *ptr, size_t len,
 int32_t active_infinity_reencode(const uint8_t *ptr, size_t len, uint8_t *out,
                                  size_t *out_len);
 
-/* Compile Active text (UTF-8) into canonical AINF. `name` is NUL-terminated
- * and at most ACTIVE_INFINITY_MAX_NAME_BYTES long. */
+/* Compile Active text (UTF-8) into canonical AINF. `name` MUST be
+ * NUL-terminated and at most ACTIVE_INFINITY_MAX_NAME_BYTES long; an
+ * unterminated name is undefined behaviour that may crash the process
+ * (the scan reads up to 4096 bytes past a short unterminated buffer
+ * before refusing it). Prefer
+ * active_infinity_from_active_with_name_len, which takes the name
+ * length and never reads past it. */
 int32_t active_infinity_from_active(const uint8_t *source, size_t source_len,
                                     const char *name, uint8_t *out,
                                     size_t *out_len);
+
+/* Compile Active text (UTF-8) into canonical AINF, with an explicit name
+ * length. At most `name_len` bytes of `name` are read; the name must
+ * contain a NUL within `name_len` (the name is the bytes before the first
+ * NUL; bytes after it are ignored). A name longer than
+ * ACTIVE_INFINITY_MAX_NAME_BYTES, or with no NUL within `name_len`, is
+ * refused with -1 / `infinity/name-too-long`. */
+int32_t active_infinity_from_active_with_name_len(const uint8_t *source,
+                                                  size_t source_len,
+                                                  const char *name,
+                                                  size_t name_len,
+                                                  uint8_t *out,
+                                                  size_t *out_len);
 
 /* Redacted JSON projection: secret values become the redaction marker.
  * The input must be canonical (INF-02): a non-canonical image is refused

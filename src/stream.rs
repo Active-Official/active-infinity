@@ -42,7 +42,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::canonical::remap_node;
-use crate::encode::{encode_with, hash_image};
+use crate::encode::{encode_into_with_opts_limits, encode_with, hash_image};
 use crate::error::{Error, Result};
 use crate::ir::{Annotation, AnnotationKind, InfinityModule, NodeId, Provenance};
 use crate::layout::{
@@ -934,26 +934,23 @@ fn apply_ops(
     Ok(())
 }
 
-pub(crate) fn merge_fragment(
-    base: &mut InfinityModule,
-    fragment: &InfinityModule,
-) -> Result<NodeId> {
-    merge_fragment_with_limits(base, fragment, crate::layout::Limits::default())
-}
-
 pub(crate) fn merge_fragment_with_limits(
     base: &mut InfinityModule,
     fragment: &InfinityModule,
     limits: crate::layout::Limits,
 ) -> Result<NodeId> {
-    // A rootless fragment is refused before anything is pushed: the merge
-    // is fail-atomic (INF-14 — the old code pushed the fragment first and
-    // only then discovered the missing root, leaving the arena mutated on
-    // the error path; the clone-then-swap callers contained it, but a
-    // direct caller did not).
+    // The fragment payload is its node 0: its root when it has one, its
+    // first node when rootless (spec section 3; `DeltaOp::PutNode`'s
+    // rustdoc says the same). A fragment with no nodes at all has no
+    // payload and is refused before anything is pushed, so the merge
+    // stays fail-atomic (INF-14 — the old code pushed the fragment first
+    // and only then discovered the missing root, leaving the arena
+    // mutated on the error path; the clone-then-swap callers contained
+    // it, but a direct caller did not).
     let fragment_root = fragment
         .root()
-        .ok_or(Error::StreamDelta("fragment has no root"))?;
+        .or_else(|| fragment.get(NodeId(0)).map(|_| NodeId(0)))
+        .ok_or(Error::StreamDelta("fragment has no nodes"))?;
     // Import only the nodes the graft can ever reach: the fragment root's
     // cone plus the cones of the fragment's annotation subjects and
     // constraint expressions (annotations are roots, so their subjects
@@ -1141,6 +1138,10 @@ pub struct StreamDecoder {
     generation_work: u64,
     /// Decoded bytes held by pending `PutNode` fragments.
     pending_decoded_bytes: u64,
+    /// Set when an incremental `End` failed at apply (R2-INF-STR-02 round 2):
+    /// the failed generation intentionally consumed its pending ops and byte
+    /// accounting, and `push`'s error rollback must not restore them.
+    failed_generation_consumed: bool,
     /// Set when the work ceiling fired; every later frame is refused without
     /// doing the work again.
     generation_stopped: bool,
@@ -1184,6 +1185,7 @@ impl StreamDecoder {
             pending_delta_bytes: 0,
             generation_work: 0,
             pending_decoded_bytes: 0,
+            failed_generation_consumed: false,
             generation_stopped: false,
             frames: 0,
             partial: Vec::new(),
@@ -1364,11 +1366,15 @@ impl StreamDecoder {
     ///
     /// A frame that fails semantic validation leaves the decoder exactly as it
     /// was: the sequence counter, the frame counter and any partially decoded
-    /// deltas are restored, so the caller can fix the input and retry. A
-    /// sequence mismatch is an ordinary semantic fault, not a fatal one: it
-    /// rolls back like any other, and the corrected frame is accepted with
-    /// its original sequence number (INF-L11(e) — the old "fatal, reopen
-    /// the stream" wording contradicted the rollback above it).
+    /// deltas are restored, so the caller can fix the input and retry. The one
+    /// exception is a failed incremental generation (R2-INF-STR-02): its
+    /// pending ops and byte accounting were intentionally consumed, so the
+    /// rollback preserves the zeroed counters and restores only the
+    /// sequence/frame counters. A sequence mismatch is an ordinary semantic
+    /// fault, not a fatal one: it rolls back like any other, and the corrected
+    /// frame is accepted with its original sequence number (INF-L11(e) — the
+    /// old "fatal, reopen the stream" wording contradicted the rollback above
+    /// it).
     pub fn push(&mut self, frame: &Frame) -> Result<()> {
         if frame.sequence != self.expected {
             return Err(Error::StreamSequence {
@@ -1391,9 +1397,19 @@ impl StreamDecoder {
             Err(error) => {
                 self.expected = expected_before;
                 self.frames = frames_before;
-                self.pending_deltas.truncate(deltas_before);
-                self.pending_delta_bytes = bytes_before;
-                self.pending_decoded_bytes = decoded_before;
+                if self.failed_generation_consumed {
+                    // R2-INF-STR-02 round 2: the failed generation
+                    // intentionally consumed its pending ops and byte
+                    // accounting; preserve the zeroed counters and restore
+                    // only the sequence/frame counters above. A wrong-hash
+                    // `End` or any ordinary frame failure takes the snapshot
+                    // restoration below instead.
+                    self.failed_generation_consumed = false;
+                } else {
+                    self.pending_deltas.truncate(deltas_before);
+                    self.pending_delta_bytes = bytes_before;
+                    self.pending_decoded_bytes = decoded_before;
+                }
                 Err(error)
             }
         }
@@ -1716,20 +1732,47 @@ impl StreamDecoder {
                         .module
                         .as_ref()
                         .ok_or(Error::StreamState("no module to patch"))?;
-                    let updated = apply_delta_with_limits(base, &self.pending_deltas, self.limits)
-                        .map_err(delta_fault)?;
+                    let updated =
+                        match apply_delta_with_limits(base, &self.pending_deltas, self.limits) {
+                            Ok(updated) => updated,
+                            Err(error) => {
+                                // R2-INF-STR-02: a semantically failed generation
+                                // must not poison the decoder. The apply runs on
+                                // a clone, so the base module is untouched; drop
+                                // the failed generation's pending ops and their
+                                // byte accounting exactly as a proven generation
+                                // consumes them, so a fresh Delta+End can proceed
+                                // on this decoder. A wrong-hash End keeps its
+                                // pending ops for a corrected retry (below), so
+                                // only the apply failure rolls back. The
+                                // generation charge already taken stays taken.
+                                self.pending_deltas.clear();
+                                self.pending_delta_bytes = 0;
+                                self.pending_decoded_bytes = 0;
+                                // R2-INF-STR-02 round 2: tell `push`'s outer
+                                // rollback that this consumption was
+                                // intentional, so it preserves the zeroed
+                                // counters instead of restoring the
+                                // failed-generation snapshot.
+                                self.failed_generation_consumed = true;
+                                return Err(delta_fault(error));
+                            }
+                        };
                     // A `PutNode` merge already prunes the replaced subtree
                     // and the imported root copy (INF-14), so the merged
                     // module holds no unreachable nodes from that op; the
                     // `drop_unreachable` opt-in stays as a safety net for
                     // the other ops (a `RemoveBinding` or `SetRoot` can
                     // still orphan a subtree, INF-04).
-                    let image = encode_with(
+                    let mut image = Vec::new();
+                    encode_into_with_opts_limits(
                         &updated,
+                        &mut image,
                         EncodeOpts {
                             drop_unreachable: true,
                             ..EncodeOpts::default()
                         },
+                        self.limits,
                     )
                     .map_err(delta_fault)?;
                     if image.len() > estimate {

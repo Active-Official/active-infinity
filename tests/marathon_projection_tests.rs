@@ -429,10 +429,15 @@ fn protobuf_metadata_redaction_draws_the_shared_budget() {
     );
 }
 
-/// Two bindings that redact to one name would be one key twice in the
-/// projection; the encoder must refuse rather than merge them silently.
+/// Two bindings that redact to one name are disambiguated, not merged
+/// and not refused: the first keeps the marker, the second gains a `~2`
+/// suffix, so the projection carries both values under distinct keys
+/// (R2-INF-CANON-02 rework 3 F5). Refusing would make the documented
+/// recovery fail on exactly the sixth no-migration class; the projection
+/// inherits the disambiguation from `canonical_redacted`, which it
+/// starts from.
 #[test]
-fn duplicate_redacted_binding_names_are_refused() {
+fn duplicate_redacted_binding_names_are_disambiguated() {
     use active_infinity::interop::SECRET_MARKER;
 
     let mut module = InfinityModule::new();
@@ -441,9 +446,17 @@ fn duplicate_redacted_binding_names_are_refused() {
     module.set_root(Some(value));
     module.bind("canary", secret);
     module.bind(SECRET_MARKER.to_string(), value);
-    let error = active_infinity::to_protobuf(&module).expect_err("the collision is refused");
-    assert_eq!(error.code(), "infinity/encode", "{error}");
-    assert!(error.to_string().contains("binding names"), "{error}");
+    let bytes = active_infinity::to_protobuf(&module).expect("the collision disambiguates");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains(SECRET_MARKER),
+        "the first binding keeps the marker"
+    );
+    assert!(
+        text.contains(&format!("{SECRET_MARKER}~2")),
+        "the second binding gains the ~2 suffix"
+    );
+    assert!(!text.contains("canary"), "the secret must not leak");
 }
 
 /// A skewed-depth diamond: the shallow path reaches the secret first, so a

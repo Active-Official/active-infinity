@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use active_infinity::{
-    content_hash, decode, encode, merge, ConflictKind, InfinityModule, Inode, Merge,
+    content_hash, decode, encode, merge, ConflictKind, Error, InfinityModule, Inode, InterpPart,
+    Merge, UnOp,
 };
 
 fn table(fields: &[(&str, Inode)]) -> InfinityModule {
@@ -347,6 +348,243 @@ fn a_secret_field_never_merges_cleanly_even_when_both_sides_agree() {
     };
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].field, "s");
+}
+
+fn root_field_names(module: &InfinityModule) -> Vec<String> {
+    let root = module.root().expect("root");
+    let Inode::Table { fields } = module.get(root).expect("root node") else {
+        panic!("root is not a table");
+    };
+    fields.iter().map(|(name, _)| name.clone()).collect()
+}
+
+/// A root table whose `s` field is a table holding a secret `tok` and a plain
+/// int `v`, plus a plain int field `n`.
+fn secret_table_module(secret: &[u8], v: i64) -> InfinityModule {
+    use active_infinity::SecretBytes;
+
+    let mut module = InfinityModule::new();
+    let tok = module.push(Inode::Secret(SecretBytes::new(secret.to_vec())));
+    let value = module.push(Inode::Int(v));
+    let s = module.push(Inode::Table {
+        fields: vec![("tok".to_string(), tok), ("v".to_string(), value)],
+    });
+    let n = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), s), ("n".to_string(), n)],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+/// INF-MERGE-07: a secret field deleted on one side and kept unchanged on the
+/// other merges cleanly as a deletion. Deleting removes the secret instead of
+/// comparing or preserving it, so the outcome cannot be used to guess a
+/// secret value (`SECURITY.md` I-2); the keeper side is checked against base
+/// by structure with secrets by presence only, never by secret bytes.
+#[test]
+fn a_secret_field_deleted_on_one_side_and_unchanged_on_the_other_merges_as_delete() {
+    use active_infinity::SecretBytes;
+
+    let base = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"hunter2".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    // Left deletes `s`; right keeps it byte-identical.
+    let left = int_fields(&[("n", 1)]);
+    let right = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"hunter2".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+
+    // Mirror image: right deletes `s`, left keeps it.
+    let merged = clean(merge(&base, &right, &left).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+}
+
+/// INF-MERGE-07: a rotated secret still counts as unchanged for the delete
+/// exemption, because secrets compare by presence only (INF-07): the merge
+/// cannot tell the value changed without reading secret bytes, and the
+/// exemption only ever deletes the field, so no secret value is preserved
+/// or revealed on the strength of that answer. The keeper's rotation is
+/// dropped with the field -- the documented consequence of deleting
+/// against a possibly-rotated secret.
+#[test]
+fn a_rotated_secret_counts_as_unchanged_when_the_other_side_deletes() {
+    use active_infinity::SecretBytes;
+
+    let base = table(&[
+        ("s", Inode::Secret(SecretBytes::new(b"old-value".to_vec()))),
+        ("n", Inode::Int(1)),
+    ]);
+    let left = int_fields(&[("n", 1)]);
+    let right = table(&[
+        (
+            "s",
+            Inode::Secret(SecretBytes::new(b"rotated-value".to_vec())),
+        ),
+        ("n", Inode::Int(1)),
+    ]);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+
+    // The same holds one level down: a rotated secret inside a table field
+    // the keeper otherwise left alone.
+    let base = secret_table_module(b"old-value", 1);
+    let left = int_fields(&[("n", 1)]);
+    let right = secret_table_module(b"rotated-value", 1);
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+}
+
+/// INF-MERGE-07 (boundary): the exemption only fires when the keeper is
+/// unchanged from base. Here the keeper changes the plain value next to the
+/// secret, so the deletion is a real delete-vs-modify and still conflicts.
+#[test]
+fn a_secret_field_deleted_on_one_side_and_changed_on_the_other_still_conflicts() {
+    let base = secret_table_module(b"a", 1);
+    let left = int_fields(&[("n", 1)]);
+    let right = secret_table_module(b"a", 2);
+    let conflicts = conflicts(merge(&base, &left, &right).expect("merge"));
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].field, "s");
+    assert_eq!(conflicts[0].kind, ConflictKind::DeleteModify);
+}
+
+/// A Shape B chain of input depth `chain_depth` under root-table field `s`:
+/// an `Interpolate` with one literal part, reached through a `SecretRef`,
+/// under (chain_depth - 2) `Unary` nodes. The module depth is chain_depth + 1
+/// (the root table adds one level); promotion grows one `Secret` child under
+/// the `Interpolate`, so the keeper fragment prepares at depth chain_depth + 1.
+fn shape_b_module(chain_depth: usize) -> InfinityModule {
+    assert!(
+        chain_depth >= 2,
+        "Shape B needs at least the SecretRef and the Interpolate"
+    );
+    let mut module = InfinityModule::new();
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("hunter-2".to_string())],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let mut cur = secret_ref;
+    for _ in 0..chain_depth - 2 {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    let n = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), cur), ("n".to_string(), n)],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+/// Root table { s: SecretRef -> Interpolate[Literal(17 MiB)], n: 1 }.
+/// The literal promotes to a 17 MiB Secret, past the default
+/// max_secret_bytes ceiling (16 MiB), so the keeper fragment cannot be
+/// prepared at the default ceiling.
+fn big_literal_module() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let interp = module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("x".repeat(17 << 20))],
+    });
+    let secret_ref = module.push(Inode::SecretRef { locator: interp });
+    let n = module.push(Inode::Int(1));
+    let root = module.push(Inode::Table {
+        fields: vec![("s".to_string(), secret_ref), ("n".to_string(), n)],
+    });
+    module.set_root(Some(root));
+    module
+}
+
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1-R1-F1 (LOW, row 1511): depth
+/// cannot flip an admitted keeper to "changed". The module is exactly
+/// 4096 deep -- the deepest admissible Shape B keeper -- so its fragment
+/// prepares at the default ceiling even after promotion grows it one
+/// level, and the one-sided deletion still merges cleanly.
+#[test]
+fn a_secret_field_at_the_4096_depth_boundary_still_merges_as_delete() {
+    use active_infinity::merge::MAX_MERGE_NODES;
+
+    let base = shape_b_module(4095);
+    let left = int_fields(&[("n", 1)]);
+    let right = shape_b_module(4095);
+    assert_eq!(base.node_count(), 4097, "chain 4095 + n + root");
+    assert_eq!(
+        base.validate_structure(MAX_MERGE_NODES as u64, 4095),
+        Err(Error::Depth { limit: 4095 }),
+        "the fixture module is exactly 4096 deep"
+    );
+    assert!(
+        base.validate_structure(MAX_MERGE_NODES as u64, 4096)
+            .is_ok(),
+        "the boundary module passes the merge gate ceiling"
+    );
+    let merged = clean(merge(&base, &left, &right).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+
+    // Mirror image: right deletes `s`, left keeps it.
+    let merged = clean(merge(&base, &right, &left).expect("merge"));
+    assert!(!root_field_names(&merged).contains(&"s".to_string()));
+    assert_eq!(ints(&merged)["n"], 1);
+}
+
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1-R1-F1 (LOW, row 1511): a module
+/// past the default depth ceiling never reaches `unchanged_from_base` --
+/// `merge()` refuses it at the gate with `infinity/depth` instead of
+/// reporting the keeper "changed". A past-ceiling fragment therefore
+/// cannot surface as a silent delete-vs-modify conflict.
+#[test]
+fn a_module_past_the_4096_depth_ceiling_is_refused_not_changed() {
+    use active_infinity::merge::MAX_MERGE_NODES;
+
+    let base = shape_b_module(4096);
+    let left = int_fields(&[("n", 1)]);
+    let right = shape_b_module(4096);
+    assert_eq!(
+        base.validate_structure(MAX_MERGE_NODES as u64, 4096),
+        Err(Error::Depth { limit: 4096 }),
+        "the fixture module is exactly 4097 deep"
+    );
+    assert!(
+        base.validate_structure(MAX_MERGE_NODES as u64, 4097)
+            .is_ok(),
+        "the over-ceiling module passes at 4097"
+    );
+    let error = merge(&base, &left, &right).expect_err("over-ceiling modules must be refused");
+    assert_eq!(error, Error::Depth { limit: 4096 });
+}
+
+/// CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1-R1-F1 (LOW, row 1511): the
+/// fail-closed arm is live for prepare failures other than depth. The
+/// keeper's 17 MiB literal promotes to a secret past the default
+/// secret-bytes ceiling, so the fragment cannot be prepared and the
+/// keeper reads "changed" by design: one `DeleteModify` conflict, never
+/// a wrong clean merge.
+#[test]
+fn an_unpreparable_keeper_fails_closed_to_a_delete_modify_conflict() {
+    let base = big_literal_module();
+    let left = int_fields(&[("n", 1)]);
+    let right = big_literal_module();
+    assert_eq!(
+        base.try_structurally_eq(&right),
+        Err(Error::Limit {
+            kind: "secret bytes",
+            limit: 16_777_216,
+        }),
+        "the 17 MiB literal fails prepare at the secret-bytes ceiling"
+    );
+    let conflicts = conflicts(merge(&base, &left, &right).expect("merge"));
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].field, "s");
+    assert_eq!(conflicts[0].kind, ConflictKind::DeleteModify);
 }
 
 /// The merge bounds its own work: a module past the node ceiling is refused

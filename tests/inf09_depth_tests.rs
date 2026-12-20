@@ -18,7 +18,8 @@
 //! before any Kahn pass allocates.
 
 use active_infinity::{
-    decode, encode, validate, validate_with, DecodeOpts, Error, InfinityModule, Inode, Limits, UnOp,
+    decode, decode_with, encode, encode_with_limits, hash_image, validate, validate_with,
+    DecodeOpts, Error, InfinityModule, Inode, Limits, SecretBytes, UnOp,
 };
 
 #[path = "deep_chain_image.rs"]
@@ -37,6 +38,42 @@ fn chain(depth: u32) -> InfinityModule {
         });
     }
     module.set_root(Some(cur));
+    module
+}
+
+/// A unary chain of `depth` nodes with a caller-chosen leaf node: the same
+/// shape as [`chain`], but the leaf is `leaf` instead of `Int(1)`.
+/// Row 1514 gap (3) needs two chains with the SAME raw node count but
+/// different content, and gap (4) needs a chain whose leaf is a secret.
+fn chain_with_leaf(depth: u32, leaf: Inode) -> InfinityModule {
+    assert!(depth >= 1, "a chain needs at least the leaf node");
+    let mut module = InfinityModule::new();
+    let mut cur = module.push(leaf);
+    for _ in 1..depth {
+        cur = module.push(Inode::Unary {
+            op: UnOp::Neg,
+            expr: cur,
+        });
+    }
+    module.set_root(Some(cur));
+    module
+}
+
+/// A unary chain of `depth` nodes whose leaf is a `Secret` holding
+/// `secret`: the raised-limit secret case of row 1514 gap (4).
+fn secret_chain(depth: u32, secret: &str) -> InfinityModule {
+    chain_with_leaf(depth, Inode::Secret(SecretBytes::from(secret)))
+}
+
+/// A one-field table holding a secret, the INF-07 `secret_module` shape:
+/// a secret-field case (not a secret leaf) under raised limits.
+fn secret_table(secret: &str) -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let secret = module.push(Inode::Secret(SecretBytes::from(secret)));
+    let root = module.push(Inode::Table {
+        fields: vec![("password".to_string(), secret)],
+    });
+    module.set_root(Some(root));
     module
 }
 
@@ -193,5 +230,429 @@ fn try_structurally_eq_reports_the_depth_refusal() {
             .try_structurally_eq(&shallow.clone())
             .expect("a shallow module prepares"),
         "a shallow module still compares canonically"
+    );
+}
+
+#[test]
+fn raised_depth_encode_of_a_5001_deep_chain_round_trips_only_with_raised_decode() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F4 (LOW, row 1368): the only record of
+    // raised-depth encode was the deleted TEMP probe tests/stepzero_doc1313.rs
+    // (row 1313 step zero). This pins the behaviour executably, so a future
+    // hard-4096 cap or emission-depth regression cannot ship silently with
+    // doc_gate green: a 5001-deep chain encodes under a caller max_depth of
+    // 8192, the default decoder still refuses it at 4096, and the raised
+    // decoder accepts it.
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    // Boundary pins, both measured live (row-1368 step zero, two runs):
+    // the reviewer-measured 200,264-byte image (row 1313) and its content
+    // hash (no hash was recorded in the row-1313 records, so this hex is
+    // this row's own live measurement, verified deterministic across runs).
+    assert_eq!(
+        bytes.len(),
+        200_264,
+        "the 5001-deep chain image is 200,264 bytes"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(&hash_image(&bytes).expect("the 5001-deep image must hash")),
+        "957d64d3cbde6290af652649415d7bf99712cd4a52f79f300a6147d62983170d",
+        "the 5001-deep chain image hashes to the pinned content hash"
+    );
+    // The default path still refuses what it refused before: the image is
+    // past the default ceiling, so default decode reports Depth at 4096.
+    let error = decode(&bytes).expect_err("default decode must refuse depth 5001");
+    assert_depth_refusal(&error);
+    // The raised path accepts it -- and the round-trip is proved by
+    // re-encode, not by `==`: `==` prepares at the default 4096 ceiling
+    // (INF-07 fallback), so a past-ceiling module can never compare equal
+    // to its own round-trip through `==` (probe 2: eq false,
+    // try_structurally_eq Err(Depth { limit: 4096 })). The canonical
+    // encoding is deterministic, so identical content re-encodes to
+    // identical bytes -- that is the round-trip proof.
+    let raised_opts = DecodeOpts {
+        limits: raised,
+        ..DecodeOpts::default()
+    };
+    let decoded =
+        decode_with(&bytes, raised_opts).expect("a 5001-deep image decodes at a raised ceiling");
+    assert_eq!(decoded.node_count(), 5001);
+    assert!(
+        decoded.root().is_some(),
+        "the round-tripped module keeps a root"
+    );
+    let reencoded = encode_with_limits(&decoded, raised)
+        .expect("the decoded module re-encodes at the raised ceiling");
+    assert_eq!(
+        reencoded, bytes,
+        "re-encoding the raised decode reproduces the exact image bytes"
+    );
+    assert_eq!(
+        active_infinity::ir::hash_hex(
+            &hash_image(&reencoded).expect("the re-encoded image must hash")
+        ),
+        "957d64d3cbde6290af652649415d7bf99712cd4a52f79f300a6147d62983170d",
+        "the re-encoded image hashes to the same pinned content hash"
+    );
+}
+
+#[test]
+fn raised_depth_round_trip_compares_equal_with_raised_limits() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F4-R1-F1 (LOW, row 1498): the row-1368
+    // test proves the raised round-trip by re-encode because no with-limits
+    // comparison existed -- `==` prepares at the default 4096 ceiling, so
+    // a past-ceiling module can never compare equal to its own round-trip
+    // through `==` (probe 2, reproduced live in the row-1498 step zero:
+    // `decoded == deep` false under both verify_canonical settings, roots
+    // NodeId(5000) vs NodeId(0), try_structurally_eq Err(Depth { limit:
+    // 4096 })). `structurally_eq_with_limits` /
+    // `try_structurally_eq_with_limits` close that gap: both sides prepare
+    // at the caller limits.
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    for verify_canonical in [false, true] {
+        let opts = DecodeOpts {
+            limits: raised,
+            verify_canonical,
+            ..DecodeOpts::default()
+        };
+        let decoded =
+            decode_with(&bytes, opts).expect("a 5001-deep image decodes at a raised ceiling");
+        assert!(
+            decoded.structurally_eq_with_limits(&deep, raised),
+            "a past-ceiling module must equal its own raised round-trip at the caller limits (verify_canonical={verify_canonical})"
+        );
+        assert_eq!(
+            decoded.try_structurally_eq_with_limits(&deep, raised),
+            Ok(true),
+            "the tri-state form must answer Ok(true) for the raised round-trip (verify_canonical={verify_canonical})"
+        );
+        // The default-ceiling forms are unchanged: `==` still cannot compare
+        // past the ceiling, and the tri-state form still reports the refusal.
+        assert!(
+            decoded != deep,
+            "`==` stays default-ceiling-only: the raised round-trip does not compare equal through `==` (verify_canonical={verify_canonical})"
+        );
+        assert_eq!(
+            decoded.try_structurally_eq(&deep),
+            Err(Error::Depth { limit: 4096 }),
+            "try_structurally_eq at the default ceiling still reports Depth 4096"
+        );
+    }
+    // The new API distinguishes, not just agrees: a different past-ceiling
+    // chain is not equal, and the raised API with default limits reproduces
+    // the old behaviour -- the limits value, not the method, changes the answer.
+    let decoded = decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: raised,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("a 5001-deep image decodes at a raised ceiling");
+    assert!(
+        !decoded.structurally_eq_with_limits(&chain(5000), raised),
+        "a 5000-deep chain is a different module, not the 5001-deep round-trip"
+    );
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(&deep, Limits::default()),
+        Err(Error::Depth { limit: 4096 }),
+        "the raised API with default limits still refuses depth 5001"
+    );
+    // A zero ceiling is an argument error, surfaced by the tri-state form.
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(
+            &deep,
+            Limits {
+                max_depth: 0,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::InvalidArgument("max_depth must be non-zero")),
+        "a zero max_depth is an argument error, not a limit"
+    );
+    // Control: at the default ceiling the new API agrees with `==`.
+    let at_ceiling = chain(4096);
+    let bytes4096 = encode(&at_ceiling).expect("a 4096-deep chain encodes at default");
+    let dec4096 = decode(&bytes4096).expect("a 4096-deep image decodes at default");
+    assert!(
+        dec4096.structurally_eq_with_limits(&at_ceiling, Limits::default()),
+        "at the default ceiling the raised API agrees with `==`"
+    );
+    assert!(
+        dec4096 == at_ceiling,
+        "control: the 4096-deep round-trip compares TRUE"
+    );
+}
+
+#[test]
+fn bool_fallback_at_zero_limits_and_one_sided_depth_failure() {
+    // CAND-R2-INF-ENC-02-R3-DOC5-R1-F2-R1-F3 (LOW, row 1514) gap (1):
+    // the row-1498 test pins the tri-state form's zero-ceiling error
+    // (:337) but never the BOOL form under an error or zero ceiling.
+    // The bool form falls back to the raw-arena comparison (`raw_eq`,
+    // src/ir.rs:1752-1756), so it must answer from content, not panic
+    // and not collapse to false: self/clone is true, a different module
+    // is false, and the tri-state form surfaces the error in both cases.
+    let zero = Limits {
+        max_depth: 0,
+        ..Limits::default()
+    };
+    for module in [chain(3), chain(5001)] {
+        assert!(
+            module.structurally_eq_with_limits(&module.clone(), zero),
+            "at a zero ceiling the bool form falls back to raw_eq: a module equals its own clone"
+        );
+        assert_eq!(
+            module.try_structurally_eq_with_limits(&module.clone(), zero),
+            Err(Error::InvalidArgument("max_depth must be non-zero")),
+            "the tri-state form surfaces the zero-ceiling argument error"
+        );
+    }
+    // The fallback compares content: a different module is false even
+    // at a zero ceiling, so the true above is the clone, not a blanket
+    // "unpreparable means equal".
+    let deep = chain(5001);
+    assert!(
+        !deep.structurally_eq_with_limits(&chain(5000), zero),
+        "the fallback compares content: a 5001-deep chain is not a 5000-deep chain even at a zero ceiling"
+    );
+    assert_eq!(
+        deep.try_structurally_eq_with_limits(&chain(5000), zero),
+        Err(Error::InvalidArgument("max_depth must be non-zero")),
+        "the tri-state form surfaces the zero-ceiling error for a different module too"
+    );
+    // One-sided depth failure in BOTH argument orders, at a ceiling the
+    // shallow side fits but the deep side cannot: the tri-state form
+    // reports Depth at the CALLER limit (100, not the default 4096),
+    // whichever side is deep, and the bool form answers false (raw_eq
+    // of different content), never true and never a panic.
+    let tight = Limits {
+        max_depth: 100,
+        ..Limits::default()
+    };
+    let shallow = chain(3);
+    assert_eq!(
+        deep.try_structurally_eq_with_limits(&shallow, tight),
+        Err(Error::Depth { limit: 100 }),
+        "left-deep: the tri-state form reports Depth at the caller limit"
+    );
+    assert!(
+        !deep.structurally_eq_with_limits(&shallow, tight),
+        "left-deep: the bool form answers false, not true and not a panic"
+    );
+    assert_eq!(
+        shallow.try_structurally_eq_with_limits(&deep, tight),
+        Err(Error::Depth { limit: 100 }),
+        "right-deep: the same Depth error, whichever side is deep"
+    );
+    assert!(
+        !shallow.structurally_eq_with_limits(&deep, tight),
+        "right-deep: the bool form answers false, not true and not a panic"
+    );
+    // Control: the tight ceiling itself is not the failure -- a shallow
+    // module still compares canonically under it.
+    assert_eq!(
+        shallow.try_structurally_eq_with_limits(&shallow.clone(), tight),
+        Ok(true),
+        "a shallow module still compares canonically under the tight ceiling"
+    );
+}
+
+#[test]
+fn raised_limit_calls_are_symmetric_and_right_only_failures_propagate() {
+    // Row 1514 gap (2): the row-1498 test only ever calls the raised API
+    // as `decoded.<fn>(&deep, raised)` -- the round-trip on the left,
+    // the original on the right. Swap the operands: the comparison is
+    // symmetric, and a failure that only the RIGHT operand's preparation
+    // can produce still propagates (prepare order is left-then-right,
+    // src/ir.rs:1774-1775, so a right-only failure is the second prepare
+    // failing after the first succeeded).
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    let decoded = decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: raised,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("a 5001-deep image decodes at a raised ceiling");
+    // Reversed successful calls: the original against its round-trip.
+    assert!(
+        deep.structurally_eq_with_limits(&decoded, raised),
+        "reversed: the original must equal its own raised round-trip"
+    );
+    assert_eq!(
+        deep.try_structurally_eq_with_limits(&decoded, raised),
+        Ok(true),
+        "reversed tri-state: Ok(true) for the raised round-trip"
+    );
+    // Reversed at-ceiling control: the 1498 control has the round-trip
+    // on the left; here the original is on the left.
+    let at_ceiling = chain(4096);
+    let bytes4096 = encode(&at_ceiling).expect("a 4096-deep chain encodes at default");
+    let dec4096 = decode(&bytes4096).expect("a 4096-deep image decodes at default");
+    assert!(
+        at_ceiling.structurally_eq_with_limits(&dec4096, Limits::default()),
+        "reversed at-ceiling control: the original equals its round-trip"
+    );
+    assert_eq!(
+        at_ceiling.try_structurally_eq_with_limits(&dec4096, Limits::default()),
+        Ok(true),
+        "reversed at-ceiling tri-state control"
+    );
+    // Right-only preparation failure: the left (shallow) prepares fine
+    // under the tight ceiling, so the error can only come from the
+    // right operand's preparation -- and it propagates unchanged.
+    let tight = Limits {
+        max_depth: 100,
+        ..Limits::default()
+    };
+    let shallow = chain(3);
+    assert_eq!(
+        shallow.try_structurally_eq_with_limits(&shallow.clone(), tight),
+        Ok(true),
+        "control: the left operand prepares fine under the tight ceiling"
+    );
+    assert_eq!(
+        shallow.try_structurally_eq_with_limits(&deep, tight),
+        Err(Error::Depth { limit: 100 }),
+        "right-only failure: the tri-state form reports the right side's Depth error"
+    );
+    assert!(
+        !shallow.structurally_eq_with_limits(&deep, tight),
+        "right-only failure: the bool form answers false"
+    );
+}
+
+#[test]
+fn same_node_count_content_difference_reaches_canonical_comparison() {
+    // Row 1514 gap (3): the row-1498 negative case compares the 5001-deep
+    // round-trip against chain(5000) -- a DIFFERENT raw node count, so
+    // `prepared_eq` (src/ir.rs:1790-1796) can reject it on the very first
+    // check (`left_node_count == right_node_count`) before any canonical
+    // node is compared. These two modules have the SAME raw node count
+    // (5001) and differ only in the leaf value, so the comparison must
+    // reach the canonical node comparison to answer false.
+    let deep = chain(5001);
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    let bytes = encode_with_limits(&deep, raised)
+        .expect("a 5001-deep chain fits a caller max_depth of 8192");
+    let decoded = decode_with(
+        &bytes,
+        DecodeOpts {
+            limits: raised,
+            ..DecodeOpts::default()
+        },
+    )
+    .expect("a 5001-deep image decodes at a raised ceiling");
+    let different_leaf = chain_with_leaf(5001, Inode::Int(2));
+    assert_eq!(decoded.node_count(), 5001);
+    assert_eq!(different_leaf.node_count(), 5001);
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(&different_leaf, raised),
+        Ok(false),
+        "same node count, different leaf: the canonical comparison must answer Ok(false)"
+    );
+    assert!(
+        !decoded.structurally_eq_with_limits(&different_leaf, raised),
+        "same node count, different leaf: the bool form answers false"
+    );
+    // Control: the helper builds the same shape as `chain` -- the same
+    // leaf value compares equal, so the false above is the leaf value,
+    // not the helper.
+    let same_leaf = chain_with_leaf(5001, Inode::Int(1));
+    assert_eq!(
+        decoded.try_structurally_eq_with_limits(&same_leaf, raised),
+        Ok(true),
+        "control: the same leaf value compares Ok(true)"
+    );
+    // Shallow analogue at default limits: the property is not
+    // depth-specific.
+    assert_eq!(
+        chain(3)
+            .try_structurally_eq_with_limits(&chain_with_leaf(3, Inode::Int(2)), Limits::default()),
+        Ok(false),
+        "shallow: same node count, different leaf is Ok(false) at default limits"
+    );
+}
+
+#[test]
+fn raised_limit_secret_comparison_blinds_secret_content() {
+    // Row 1514 gap (4): the shared `node_eq` secret path is covered by
+    // the INF-07 tests at default limits, but no test pins the SECRET
+    // path under RAISED limits -- a past-ceiling module holding a secret
+    // must still compare presence-only (never by secret bytes) when both
+    // sides prepare at the caller ceiling.
+    let raised = Limits {
+        max_depth: 8192,
+        ..Limits::default()
+    };
+    // Deep chains whose leaves are secrets with DIFFERENT bytes: equal
+    // by presence only, under raised limits.
+    let first = secret_chain(5001, "hunter2");
+    let second = secret_chain(5001, "correct-horse-battery-staple");
+    assert_eq!(
+        first.try_structurally_eq_with_limits(&second, raised),
+        Ok(true),
+        "different secret bytes compare equal by presence only, under raised limits"
+    );
+    assert!(
+        first.structurally_eq_with_limits(&second, raised),
+        "bool form: different secret bytes compare equal under raised limits"
+    );
+    // A secret is equal only to another secret: the same shape with a
+    // plain Int leaf is different, under the same raised limits.
+    assert_eq!(
+        first.try_structurally_eq_with_limits(&chain(5001), raised),
+        Ok(false),
+        "a secret leaf is not equal to a plain Int leaf, under raised limits"
+    );
+    assert!(
+        !first.structurally_eq_with_limits(&chain(5001), raised),
+        "bool form: a secret leaf is not equal to a plain Int leaf"
+    );
+    // Secret-FIELD case (a Table holding a secret, the INF-07 shape)
+    // under raised limits: different secret bytes still compare equal,
+    // and a secret field is still not a plain value.
+    let table_a = secret_table("hunter2");
+    let table_b = secret_table("correct-horse-battery-staple");
+    assert_eq!(
+        table_a.try_structurally_eq_with_limits(&table_b, raised),
+        Ok(true),
+        "secret-field tables with different secrets compare equal under raised limits"
+    );
+    assert!(
+        table_a.structurally_eq_with_limits(&table_b, raised),
+        "bool form: secret-field tables with different secrets compare equal"
+    );
+    let mut plain_table = InfinityModule::new();
+    let value = plain_table.push(Inode::Int(1));
+    let plain_root = plain_table.push(Inode::Table {
+        fields: vec![("password".to_string(), value)],
+    });
+    plain_table.set_root(Some(plain_root));
+    assert_eq!(
+        table_a.try_structurally_eq_with_limits(&plain_table, raised),
+        Ok(false),
+        "a secret field is not equal to a plain Int field, under raised limits"
     );
 }

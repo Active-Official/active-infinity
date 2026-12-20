@@ -34,6 +34,7 @@ perf = "cargo test --locked --test perf_budget"
 bench = "cargo bench --locked --bench codec --no-run"
 sbom = "python scripts/sbom.py --output dist/active-infinity.cdx.json && python scripts/sbom.py --check dist/active-infinity.cdx.json"
 baseline-tag = "git rev-parse --verify hardening-baseline^{commit}"
+ci-contract = "python3 scripts/check_ci_jobs.py"
 
 # ---------------------------------------------------------------------------
 # Invariants (ACTIVE-HARDENING-GUIDE-AND-CHECKLIST.md section 1)

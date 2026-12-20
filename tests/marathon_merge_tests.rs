@@ -3,7 +3,7 @@
 //! These pin the properties the review found missing: paths are unambiguous,
 //! a shape change is not mislabelled, metadata is base-aware and compared
 //! redacted, annotations are order-insensitive, inputs are validated up front,
-//! and the imported-node budget refuses a shared large cone.
+//! and an over-ceiling take is refused, while a shared cone is imported once and charged once.
 
 use active_infinity::merge::{merge, ConflictKind, Merge, MAX_MERGE_NODES};
 use active_infinity::{InfinityModule, Inode, NodeId, Provenance};
@@ -164,10 +164,70 @@ fn a_dangling_reference_is_refused_before_any_comparison() {
     assert_eq!(error.code(), "infinity/node-ref", "{error}");
 }
 
-/// Two fields that both take a large shared cone must not materialise more than
-/// the node ceiling: the import budget is charged across every take.
+/// One over-ceiling take is refused by the INPUT node-count ceiling, not by
+/// the import budget (Bud Option 1, §296; I-11 #1: arena growth bounded).
+/// A single take of one table with `MAX_MERGE_NODES + 1` = 262,145 `Int`
+/// entries holds a cone of 262,146 nodes, so the right module itself has
+/// `node_count()` 262,147 — over the 262,144 ceiling — and the `:211`
+/// input-count gate (`"merge node count"`) fires before any import work
+/// happens. The import budget now charges APPENDED (materialised) nodes
+/// only, so a shared cone is charged once; under the new accounting the
+/// import budget is subsumed by the input gate (`imported` can never
+/// exceed `right.node_count()`, which the input ceiling already bounds).
+/// The input ceiling still bounds every input module and the output
+/// ceiling still bounds the merged module.
 #[test]
-fn the_import_budget_refuses_two_takes_of_a_shared_cone() {
+fn the_input_ceiling_refuses_a_single_over_ceiling_take() {
+    let entries = MAX_MERGE_NODES + 1;
+    let mut right = InfinityModule::new();
+    let mut cone_fields = Vec::with_capacity(entries);
+    for index in 0..entries {
+        let value = right.push(Inode::Int(index as i64));
+        cone_fields.push((format!("k{index}"), value));
+    }
+    let cone = right.push(Inode::Table {
+        fields: cone_fields,
+    });
+    let root = right.push(Inode::Table {
+        fields: vec![("a".into(), cone)],
+    });
+    right.set_root(Some(root));
+    let right_nodes = right.node_count();
+    let cone_nodes = entries + 1;
+    println!(
+        "MARATHON-A: entries={entries} cone_nodes={cone_nodes} right_node_count={right_nodes} ceiling={MAX_MERGE_NODES}"
+    );
+
+    let base = int_fields(&[("a", 1)]);
+    let left = int_fields(&[("a", 1)]);
+    let error = merge(&base, &left, &right).expect_err("the input ceiling refuses");
+    assert_eq!(error.code(), "infinity/limit", "{error}");
+    assert!(
+        error.to_string().contains("merge node count"),
+        "MARATHON-A: entries={entries} cone_nodes={cone_nodes} right_node_count={right_nodes} ceiling={MAX_MERGE_NODES} error={error}"
+    );
+}
+
+/// The root-table slot for `name`, if the module root is a table.
+fn root_field(module: &InfinityModule, name: &str) -> Option<NodeId> {
+    let root = module.root()?;
+    let Inode::Table { fields } = module.get(root)? else {
+        return None;
+    };
+    fields.iter().find(|(n, _)| n == name).map(|(_, id)| *id)
+}
+
+/// Two fields that both take one large shared cone merge Clean with exactly
+/// ONE copy of the cone (Bud Option 1, §296; I-11 #1: arena growth bounded
+/// — k takes of one cone grow the arena by N, not k x N). The import
+/// budget charges APPENDED (materialised) nodes only: the second take
+/// appends nothing, so `imported` is 131,074 and the merged module has
+/// `node_count` 131,075, with both fields resolving to the SAME node
+/// (`a_id == b_id`) — the sharing is pinned, not just Clean. The input
+/// ceiling still bounds every input module and the output ceiling still
+/// bounds the merged module.
+#[test]
+fn two_takes_of_a_shared_cone_merge_clean_with_one_copy() {
     let half = (MAX_MERGE_NODES / 2) + 1;
     let mut right = InfinityModule::new();
     let mut entries = Vec::with_capacity(half);
@@ -180,12 +240,26 @@ fn the_import_budget_refuses_two_takes_of_a_shared_cone() {
         fields: vec![("a".into(), cone), ("b".into(), cone)],
     });
     right.set_root(Some(root));
+    println!(
+        "PROBE-B: half={half} cone_nodes={} right_node_count={} ceiling={MAX_MERGE_NODES}",
+        half + 1,
+        right.node_count()
+    );
 
     let base = int_fields(&[("a", 1), ("b", 2)]);
     let left = int_fields(&[("a", 1), ("b", 2)]);
-    let error = merge(&base, &left, &right).expect_err("the import budget refuses");
-    assert_eq!(error.code(), "infinity/limit", "{error}");
-    assert!(error.to_string().contains("imported"), "{error}");
+    let merged = match merge(&base, &left, &right).expect("merge") {
+        Merge::Clean(module) => *module,
+        Merge::Conflicts(conflicts) => panic!("PROBE-B: unexpected conflicts: {conflicts:?}"),
+    };
+    let a_id = root_field(&merged, "a").unwrap();
+    let b_id = root_field(&merged, "b").unwrap();
+    println!(
+        "PROBE-B: node_count={} a_id={a_id:?} b_id={b_id:?}",
+        merged.node_count()
+    );
+    assert_eq!(merged.node_count(), 131_075, "cone 131,074 + root");
+    assert_eq!(a_id, b_id, "a and b must stay the same node");
 }
 
 /// A node can hold far more fields than the node budget counts nodes. A wide

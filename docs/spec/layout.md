@@ -1,4 +1,4 @@
-# Active Infinity wire layout (`AINF`, format 1.1)
+# Active Infinity wire layout (`AINF`, format 1.2)
 
 **Status:** normative. This document is the contract: an implementation that
 disagrees with it is wrong, and the repository's `tests/doc_gate.rs` fails the
@@ -11,7 +11,7 @@ children, never stored independently, so a module cannot carry a graph that
 disagrees with its nodes.
 
 - The magic is `AINF`.
-- The format version is 1, with the minor number currently 1.
+- The format version is 1, with the minor number currently 2.
 - The fixed header size is 224 bytes.
 - The content hash is Blake3-256 over the whole canonical image with the hash
   field zeroed.
@@ -27,7 +27,7 @@ disagrees with its nodes.
 |-------:|-----:|-------|
 | 0 | 4 | magic `41 49 4E 46` (`AINF`) |
 | 4 | 2 | format major version (`1`) |
-| 6 | 2 | format minor version (`1`) |
+| 6 | 2 | format minor version (`2`) |
 | 8 | 2 | header flags |
 | 10 | 2 | header size (`224`) |
 | 12 | 4 | reserved (zero) |
@@ -50,7 +50,7 @@ the byte length is derived from the section body (§4).
 | 1 | `annotations` | an annotation table is present |
 | 2 | `provenance` | a provenance block is present |
 | 3 | `extensions` | an extension directory is present |
-| 4 | `streamed` | the module was reassembled from a stream |
+| 4 | reserved | must be zero |
 | 5 | `secrets` | a secret table is present |
 | 6..15 | reserved | must be zero |
 
@@ -62,38 +62,83 @@ without its section, is `infinity/annotation`, `infinity/provenance`,
 ### 1.2 Dialect hash
 
 `dialect_hash = first 8 bytes of Blake3("active-infinity/dialect" || major ||
-dialect-version || unit-table-limit || node-kind-range || aux-tag-set ||
-canonical-form)`.
+dialect-version || unit-table-limit || unit-name-table || node-kind-range ||
+aux-tag-set || canonical-form)`.
 
 The preimage is byte-exact and independent of host endianness or language:
 `major` is 2-byte little-endian, `dialect-version` is 8-byte little-endian
-(currently 1), `unit-table-limit` is 4-byte little-endian
-(`max(UNIT_MAX_BUILTIN)`, currently 66), and the three fragments are ASCII
-with no terminator:
+(currently 2), `unit-table-limit` is 4-byte little-endian
+(`max(UNIT_MAX_BUILTIN)`, currently 66), and the four fragments are ASCII
+with no terminator. The unit-name table lists every built-in unit's spelling
+by discriminant (`id=name`, `;`-separated, §5.2), so renaming a built-in
+changes the dialect:
 
 ```text
+units:0=nanoseconds;1=microseconds;2=milliseconds;3=seconds;4=minutes;5=hours;6=days;7=weeks;8=bytes;9=kibibytes;10=mebibytes;11=gibibytes;12=tebibytes;13=pebibytes;14=exbibytes;15=kilobytes;16=megabytes;17=gigabytes;18=terabytes;19=per-second;20=per-minute;21=per-hour;22=requests-per-second;23=requests-per-minute;24=requests-per-hour;25=percent;26=hertz;27=kilohertz;28=megahertz;29=gigahertz;30=terahertz;31=bits;32=kilobits;33=megabits;34=gigabits;35=bits-per-second;36=kilobits-per-second;37=megabits-per-second;38=gigabits-per-second;39=megabytes-per-second;40=tokens;41=kilo-tokens;42=mega-tokens;43=tokens-per-second;44=flops;45=teraflops;46=petaflops;47=pascal;48=bar;49=psi;50=volts;51=amperes;52=watts;53=joules;54=kilowatt-hours;55=newtons;56=degrees;57=radians;58=rpm;59=meters;60=kilometers;61=kilograms;62=grams;63=kelvin;64=celsius;65=fahrenheit;66=decibel
 node-kinds:0..=24
 aux-tags:0,1,2,3,4,10,11,12,20,21,22,23,24,25,26,30,31
-canonical:1;roots-content-order;bindings-by-name;ties-framed-render+redacted-annotation-multiset+secret-digests;signature-parts-length-prefixed;enum-members-sorted
+canonical:2;roots-content-order;bindings-by-name;ties-framed-render+length-prefixed-redacted-annotation-parts+subtree-annotation-digest+sharing-structure-digest;annotation-depth-max-128;enum-members-sorted;blob-key-hash+size+payload-presence;blob-sort-hash+size;blob-merge-adjacent-identical-records;blob-ties-first-occurrence
 ```
 
-The tag list is in ascending order, comma-separated, with no spaces. The
-constants that produce it (`NODE_KIND_MAX`, `AUX_TAGS`, `DIALECT_KINDS_TEXT`,
-`DIALECT_AUX_TAGS_TEXT`, `DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the
-golden value `0x23f9_4360_a471_a63e` are pinned
+The aux-tag list is in ascending order, comma-separated, with no spaces.
+The constants that produce the preimage (`NODE_KIND_MAX`, `AUX_TAGS`,
+`DIALECT_KINDS_TEXT`, `DIALECT_AUX_TAGS_TEXT`, `DIALECT_UNIT_NAMES_TEXT`,
+`DIALECT_VERSION`, `DIALECT_CANONICAL_TEXT`) and the golden value
+`0x680a_e891_0dd6_d098` are pinned
 by `tests/marathon_layout_tests.rs`, which fails if a tag or kind is added
 without updating the preimage. The canonical-form fragment names the rules
 the dialect covers; changing any of them moves the dialect version (see §10).
+The previous golden, `0x23f9_4360_a471_a63e`, is the legacy 1.1 dialect
+(`DIALECT_HASH_GOLDEN_1_1`); the legacy 1.0 dialect is
+`0x7782_d0ea_5e28_b75d` (`DIALECT_HASH_GOLDEN_1_0`, whose preimage baked the
+minor in).
 
 The wire minor is deliberately NOT part of the preimage: a minor bump must
-not re-address stored images. A reader accepts the current dialect and the
-legacy format-1.0 dialect `0x7782_d0ea_5e28_b75d` (whose preimage baked the
-minor in), and refuses any other dialect with `infinity/dialect` before
-parsing any record. A 1.0 image is structurally valid but not canonical
-under 1.1: it migrates by re-encoding, which writes the 1.1 header and a new
-content hash. The dialect changes only when the meaning of an existing id
-changes, which the versioning rules forbid (§10), or when a canonical-form
-rule changes, which moves the dialect version instead.
+not re-address stored images. A reader accepts the current dialect, the
+legacy 1.1 dialect, and the legacy 1.0 dialect, and refuses any other
+dialect with `infinity/dialect` before parsing any record. A 1.0 or 1.1
+image is structurally valid but not canonical under 1.2: it migrates by
+re-encoding, which writes the 1.2 header and a new content hash — except
+six classes that have no migration path. Five of the six classes require
+editing the source — a plain rebuild fails, because the current encoder refuses
+each of these shapes too: interleaved annotation chains over 128 edges
+(refused by both decode modes with `infinity/limit`, kind
+`annotation depth`; shorten the chain to 128 edges or fewer), images with
+a named unit that spells a built-in name (refused as `infinity/unit-ref`,
+§4.7; rename the unit), images whose annotation `Constraint { expr }`
+closes a cycle with the content graph (refused by both decode modes with
+`infinity/cycle`; remove or re-point the annotation), images whose
+combined content-plus-annotation depth is over 4096 (refused by both
+decode modes with `infinity/depth`; shorten the chain, move the
+annotation to a shallower subject, or move the secret locator out of the
+deepest node; an image at exactly 4096 whose re-encode grows a promoted
+secret child is in the same class — a SecretRef to a literal-only
+Interpolate at the deepest node gains a promoted Secret child, making
+the encoded depth 4097), and images whose annotation key work exceeds 80
+MiB (refused by both decode modes with `infinity/limit`, kind
+`annotation key work`; consolidate or remove constraint annotations, or
+reduce the number of tied subjects, then rebuild). The sixth class is
+different: images whose public string heap holds an entry equal to a
+secret-table entry are refused by the canonical decode with
+`infinity/not-canonical` (the canonical proof re-encodes and the
+re-encode is refused, so the image is non-canonical under 1.2), while
+the lenient decode accepts such an image — it verifies the hash only,
+and the redaction below removes the copies before the re-encode;
+recovery is `redact_image`, not re-encode and not a source edit —
+R2-INF-CANON-02 — or the non-destructive `canonical_redacted`, which
+keeps the secret nodes for a projection. When two field names redact to
+the same key, the later one gains a deterministic `~N` suffix (rework 3
+F5), so the recovery never refuses a collision.
+The dialect changes only when the meaning of an existing id changes, which
+the versioning rules forbid (§10), or when a canonical-form rule changes,
+which moves the dialect version instead. The one exception is the sixth
+class above: it IS a canonical-form rule change (a heap entry equal to a
+stored secret is refused where 1.1 accepted it), but it does NOT move the
+dialect. The standing decision is one bump to dialect 2; a 1.2 image of
+this shape is therefore non-canonical under 1.2 as written, and its
+recovery is `redact_image`, not a dialect move and not a re-encode. A
+future canonical-form rule change still moves the dialect per the rule
+above.
 
 ### 1.3 Content hash
 
@@ -199,17 +244,123 @@ is redacted before the string heap is collected, so the unredacted copy is never
 interned. Structural names - table field names, binding names,
 unit names and an env variable's name - are schema, not free text, and are
 carried verbatim; a module that puts secret material into a name publishes that
-name, just as the secret table carries the secret itself. An interpolation's
+name, just as the secret table carries the secret itself — with two exceptions:
+a name that IS a whole stored secret is refused at encode (`infinity/encode`,
+R2-INF-CANON-02) instead of being stored, because a label is a structural
+identifier and redacting it would change what the module means; and a name
+that contains a stored secret fragment above the 4-byte floor, or two
+counted fragment matches from one interpolation, is refused under the
+fragment rule below. A name that
+merely CONTAINS a whole secret as a substring is still stored verbatim: the
+refusal is whole-secret equality only, so a `strings` scan of the image still
+reads the secret out of such a name. That gap is a recorded residual risk (see
+`docs/hardening/STATUS.md`). An interpolation's
 literal parts are *not* schema: they are secret material and move to the secret
 heap (step 2 below).
 
 Stored metadata is redacted against **whole secrets** only. An interpolated
 locator contributes fragments (`"S"`, `"hunter-"`); rewriting every occurrence
 of a one-byte fragment in prose would destroy the annotation, and a fragment
-inside `***SECRET***` could not be marked at all. The fragments are still
-removed from the public string heap and still hidden by every export; a consumer
-that wants prose-level redaction of fragments applies the projection rule to the
-decoded module (`interop::to_redacted_json` or `interop::provenance_json_for`).
+inside `***SECRET***` could not be marked at all. The fragments are removed
+from the public string heap as locator literals -- promotion moves each
+literal part of a non-root-published interpolation into the secret heap
+(a root-published interpolation's literals stay public: the root
+publishes them, see `docs/spec/projection.md`) -- and stay hidden by
+every export; a
+consumer that wants prose-level redaction of fragments applies the
+projection rule to the decoded module (`interop::to_redacted_json` or
+`interop::provenance_json_for`).
+
+The encode-time fragment rule (R2-INF-CANON-03) is:
+
+- Structural text -- every string the image stores verbatim and never
+  redacts: table and schema-table field names, binding names, unit names,
+  env names, media types, `Str` and `Ident` values, constraint strings,
+  patch paths, enum members, and interpolation literals -- is refused at
+  encode when it contains a stored fragment of at least 4 bytes, or when
+  it contains at least two counted fragment matches from one interpolation,
+  each at least 2 bytes. The ordered concatenation of an interpolation's
+  literal parts is itself a fragment (the skeleton): a text containing it
+  refuses when it is at least 4 bytes, and it counts as a fragment of its
+  own length in the chunk rule. A 1-byte fragment never counts toward a
+  combination. The chunk rule is also applied per image: when one
+  interpolation contributes at least two counted matches, each at least
+  3 bytes, anywhere in the collected string heap -- even split across two
+  heap entries -- the encode is refused. Two-byte fragments are excluded
+  from the per-image aggregation (they stay counted in the per-text
+  rule): a 2-byte substring occurs in ordinary identifiers (`"on"` in
+  `"version"`, `"of"` in `"profile"`), so counting two of them anywhere
+  in the heap refuses unrelated modules. The false-positive policy is
+  stated plainly: the per-image rule still refuses two unrelated heap
+  strings that each hold a 3-byte part of one interpolation (e.g.
+  `"grid:"` and `"json:v1"` for `secret("id:"+x+":v1")`) -- that is the
+  price of keeping the split-leak closed for splits at part boundaries; a
+  split of a fragment itself is still uncatchable (see the residual
+  below). The skeleton has its own false-positive surface, and it is
+  DOCUMENTED, not gated: a 2-3 byte skeleton counts as a fragment of its
+  own length in the chunk rule, so an ordinary label holding it plus one
+  counted part refuses -- `secret("id"+x+"_")` with `id_token`,
+  `secret("sk"+x+"_")` with `task_summary`, `secret("on"+x+"e")` with
+  `phone`, and `secret("to"+x+"k")` with `token` all refuse, although
+  each label is unrelated to the secret; a label holding a skeleton of
+  at least 4 bytes refuses outright through the floor
+  (`secret("un"+x+"it")` with `unit`, `secret("api"+x+"_")` with
+  `api_key`). The chunk-rule participation of a 2-3 byte skeleton is
+  deliberately NOT gated at 4 bytes: gating it would reopen the F-A
+  case, where a 3-byte skeleton refuses through the chunk rule alongside
+  the part it contains (`secret("ab"+x+"c")` with label `"abc"`). The
+  price is stated here so the refusal of an ordinary label is a known
+  policy, not a surprise. `Str` values are checked
+  exactly like `Ident` values: both are stored verbatim in the public
+  string heap. The 4-byte floor is on the check, not on the secret:
+  below-floor fragments stay secret material for exports.
+- Only `Interpolate` literal parts are fragment sources. A `Binary` /
+  `Unary` (or any other expression) locator operand is stored only as a
+  whole `Secret` node and is not fragment-checked, so a structural text
+  may carry the operands' joined literal at any length. That is a
+  separate documented residual (CAND-CANON03-RW1-B1: the code fix that
+  would make those operands fragment sources changes the accepted set
+  and needs its own decision); the residual below covers `Interpolate`
+  fragments only.
+- Stored metadata prose -- annotation text and constraint sources,
+  provenance, and schema-field deprecation notes -- is refused at encode
+  when it contains a stored fragment of any length, with no floor. The
+  floor does not apply here because a fragment in prose breaks the
+  canonical fixed point: on re-encode the promoted fragment is a whole
+  secret, so the prose is redacted (or the redaction refuses, when the
+  fragment sits inside the `***SECRET***` marker) and the re-encoded
+  image differs from, or fails against, the stored one, so `decode`
+  refuses it as not canonical. Labels are never redacted, so the floor
+  holds the fixed point for structural text.
+- Residual, stated explicitly, per interpolation and per text: a
+  structural text may still contain a single counted below-floor
+  fragment (2-3 bytes) from one interpolation, plus any number of
+  1-byte parts -- one counted fragment alone, below the 4-byte floor,
+  is not a copy of secret material in any meaningful sense, and
+  refusing it would reintroduce the R2-INF-CANON-03 (b)
+  over-broadness. A text holding only 1-byte parts still encodes,
+  since a 1-byte fragment never counts toward a combination, and a
+  text holding only a 2-3 byte skeleton whose parts are all 1 byte
+  still encodes too. What no substring rule can catch is a PERMUTED
+  reassembly (the parts in a different order, e.g. `"bcda"` for
+  `secret("a"+x+"b"+y+"c"+z+"d")`), a skeleton split across heap
+  entries whose parts are all below the per-image floor, so no single
+  stored text contains it, and any fragment/skeleton split across heap
+  entries into pieces that are not whole fragments, including a single
+  >=4-byte part -- e.g. `secret("hunter2"+x)` with labels `"xhunt"`
+  and `"er2x"` still encodes, because the per-image rule counts whole
+  fragments only and never sees substrings. A sound fix would need an
+  ordered-coverage rule over heap entries; the work budget half now
+  exists (CAND-CANON03-NF-R1-F1): every fragment scan in the veto
+  charges one shared fragment-scan budget (see section 6, step 5), so
+  the coverage residual is bounded work, not unbounded work, but the
+  ordered-coverage rule itself remains out of scope for this round.
+  Only fragments the image actually
+  stores veto the encode: a fragment whose source interpolation is
+  dropped by canonical numbering cannot refuse it. The veto is
+  encoder-only: `decode` cannot reject a hand-crafted image whose label
+  or `Str` carries a fragment, because promotion erases the
+  interpolation.
 
 ### 3.1a Reachability
 
@@ -311,6 +462,36 @@ payload length }` followed by the payload heap. Entry `i`'s payload offset is th
 cumulative sum of the preceding lengths (no gaps). Entries are strictly
 increasing by `(hash, offset, length)`.
 
+Table records are identified by their full `(hash, offset, length)` tuple:
+the tuples strictly increase, and each entry's offset is the cumulative
+sum of the preceding lengths (no gaps). Records are NOT unique by
+`(hash, emitted length)`: a payload-less entry (length 0) is keyed by its
+declared `size`, so two detached `Blob` nodes sharing one hash but
+declaring different sizes are distinct table entries when a same-hash
+payload entry sorts between them, and their declared sizes survive on the
+node records; only adjacent byte-identical emitted records (same hash,
+same offset, length 0) merge into one. A structurally valid image may
+therefore carry two length-0 records under one hash at different offsets;
+whether such an image is canonical depends on the sort-plus-merge order
+below -- a table that is not that order is `infinity/not-canonical`, not
+malformed (`infinity/blob`). Within one hash, entries sort by
+`(hash, sort size)`, where the sort size is the payload length for an entry
+that carries a payload and the declared `size` for a payload-less entry; a
+payload-less entry therefore sorts before a same-hash payload entry only
+when its declared size is smaller, and after it when its declared size is
+larger. Each payload-less entry's representative is the first payload-less
+`Blob` node for that declared size in canonical node order; all nodes for
+one entry declare the same size, so the representative's declared size is
+the entry's size. Adjacent emitted records that are byte-identical (same
+hash, same offset, length 0) merge into one table entry; the surviving
+entry is the first record of the run in emission order. Equal sort sizes
+keep the canonical first-occurrence order (the sort is stable over the
+canonical node order of step 3), so a same-hash payload entry and a
+payload-less entry with the same size keep the order their nodes first
+occur in. A second implementation that keys a payload-less entry by its
+emitted length (0), or that always sorts a zero-length entry first, emits
+different canonical bytes for the same module.
+
 A `Blob` node with the payload flag set must have `length == size` and
 `Blake3(payload) == hash` (`infinity/blob`). A blob with the tainted flag must
 not carry a payload: tainted identity travels without bytes.
@@ -371,8 +552,12 @@ through unchanged.
 
 Discriminants `0..=66` are built-in (§5.2) and their `name` field is `0`.
 Discriminant `0xFFFF` is a named unit and `name` must point at a non-empty
-string. Any other discriminant is `infinity/unknown-unit`. Records are strictly
-increasing by `(discriminant, name)`.
+string. A named unit whose name equals a built-in name (§5.2) is
+`infinity/unit-ref`; the built-in spelling is reserved. The encoder refuses
+such a module, so no new image can carry the collision — but a stored 1.0 or
+1.1 image that carries one is refused by the validator and has no migration
+path (see §1.2). Any other discriminant is `infinity/unknown-unit`. Records
+are strictly increasing by `(discriminant, name)`.
 
 ### 4.8 Aux
 
@@ -471,24 +656,170 @@ canonical image reproduces it byte for byte:
    Blake3 digest of the same content past it (INF-10); one key is kept per
    distinct subject and all of them together are capped at
    `MAX_ANNOTATION_KEY_BYTES` (64 MiB), refused with `infinity/limit` past it.
+   One ordering pass also has a cumulative work budget of 80 MiB
+   (`MAX_KEY_WORK_BYTES`), refused with `infinity/limit`
+   ("annotation key work") past it. Aborted render attempts are charged up to the 1 MiB render budget
+   each, and every subtree node walked and every secret/payload byte
+   hashed is charged as well. A successful render is charged too when
+   it is computed for an annotation signature (rework 5 finding #3):
+   the framed expression render is transient there -- hashed into the
+   subtree-annotation digest and dropped, or copied into the tie key
+   while the render work itself is never counted as a kept key -- so
+   only a render whose bytes ARE the kept key (a subject's own primary
+   key) stays uncharged, and those bytes are already capped by
+   `MAX_ANNOTATION_KEY_BYTES` (rework 3 finding #4). The retained
+   annotation parts themselves are capped incrementally at
+   `MAX_ANNOTATION_KEY_BYTES` as they are built (rework 5 finding
+   #1): one node with 200 x 900 KiB annotation expressions is refused
+   at ~64 MiB of parts, not after allocating all of them. A subtree
+   digest walk shares its nodes with later walks through a pass memo
+   capped at 1 MiB of stored digests (`MAX_PASS_DIGEST_MEMO_BYTES`):
+   past the cap a later walk re-walks the un-memoised nodes, charged
+   to the same budget (rework 4 finding #3). The 80 MiB value is
+   calibrated so a single 64 MiB string with one annotation (~65 MiB
+   of real work) and two tied subjects sharing one 16 MiB string
+   encode, while 40 tied subjects sharing one 2 MiB string still
+   refuse; it is not derived from `Limits`.
+   Subjects whose primary keys are equal are ordered by a framed tie-break
+   key: the same render with length prefixes, which carries each secret's
+   Blake3 digest at its position (R2-INF-CANON-01) -- the primary key folds
+   every secret to one constant, so without the tie-break two subjects
+   differing only in which secret sits where would fall back to arena
+   order. Past 1 MiB the framed key is the Blake3 digest of the same framed
+   content, so the tie-break stays position-sensitive for large subjects
+   too. The annotation signature (the redacted annotation multiset) is
+   appended to the framed key, and then the subtree-annotation digest:
+   a Blake3 tree hash of every node's own canonicalized annotation
+   parts over the whole subject subtree (rework 4 finding #1), so two
+   subjects that render identically and carry the same own annotation
+   still order by their descendants' annotations instead of falling
+   back to arena id. The digest is closed over annotation-expression
+   edges too (rework 5 finding #2): each constraint part binds the
+   expression node's annotation digest, computed by the same
+   explicit-stack machine that evaluates the signature (rework 8
+   finding #1), so two subjects differing only in an expression
+   node's own annotations still order by the digest instead of
+   falling back to arena id.
+   The sharing-structure digest is appended before the
+   incoming-annotation-reference digest (rework 6 finding #2): a
+   Blake3 hash of the subject's combined graph walked once per
+   occurrence, marking each node first-visit or repeat with the
+   position of its first visit, so two subjects that differ only in
+   which node is shared -- `Array[W, W]` vs `Array[P, Q]` with W/P/Q
+   equal -- still order by structure instead of falling back to arena
+   id. The incoming-annotation-reference digest is appended after it
+   (rework 11 finding #1): a Blake3 hash of the sorted (source,
+   referring-subject framed key) pairs for every constraint
+   annotation whose expression is the subject, skipping the subject's
+   own annotations, so two subjects that differ only in which
+   annotations point AT them -- two content-equal, annotation-equal
+   expression nodes referenced asymmetrically -- still order by their
+   referrers instead of falling back to arena id. Only subjects
+   identical in framed render, own annotations, descendant
+   annotations, annotation-expression annotations, sharing structure
+   AND incoming annotation references are canonicalised over the
+   symmetric group instead of falling back to arena id (rework 12
+   finding F2): the annotation table is enumerated over the tied
+   subjects' permutations and the lexicographically smallest table
+   wins, bounded to 4096 joint permutations and 256 MiB of search
+   work; past the bound the encode fails closed with
+   `infinity/encode` instead of ordering by arena id. Subjects that
+   survive that canonicalisation are interchangeable. An annotation-expression
+   cycle is refused with `infinity/cycle` at encode time. No path may
+   carry more than 128 annotation edges
+   (`MAX_ANNOTATION_SIGNATURE_DEPTH`); see §6.1 for the cap and its
+   encode-side enforcement.
 4. **Sort tables.** Strings (byte order), units (`(discriminant, name)`), types
    (`(code, flags, aux entries)` — content, never the allocator's start/count),
-   blobs (`(hash, size)`), hashes,
+   blobs (`(hash, size)`, where `size` is the payload length for a payload entry and the declared size for a payload-less entry, keyed by `(hash, size, payload presence)` with adjacent byte-identical emitted records merged -- see §4.3), hashes,
    numbers, annotations, provenance entries, extensions (tag) and edges are
    sorted and deduplicated. Secrets are ordered by node order and not
-   deduplicated.
-5. **Derive edges.** For every node, each child contributes `(child, node)`.
+   deduplicated; node order itself is canonical, but the framed tie-break
+   in step 3 can order tied subjects by `blake3(secret)` (see step 3).
+5. **Refuse a stored fragment.** Structural text (every string the
+   image stores verbatim and never redacts -- see §3.1) is refused at
+   encode with `infinity/encode` (R2-INF-CANON-03) when it contains a
+   stored fragment of at least 4 bytes, or at least two counted
+   fragment matches from one interpolation, each at least 2 bytes; a
+   1-byte fragment never counts toward a combination. The ordered
+   concatenation of an interpolation's literal parts is itself a
+   fragment (the skeleton): a text containing it refuses when it is
+   at least 4 bytes, and it counts as a fragment of its own length
+   in the chunk rule. The chunk rule is applied per text and per
+   image: when one interpolation contributes at least two counted
+   matches, each at least 3 bytes, anywhere in the collected string
+   heap -- even split across two heap entries -- the encode is
+   refused; 2-byte fragments are excluded from the per-image
+   aggregation (see §3.1 for the false-positive policy).
+   Stored metadata prose (annotation text and constraint sources,
+   provenance, schema-field deprecation notes) is refused when it
+   contains a stored fragment of any length, with no floor, because a
+   fragment in prose breaks the canonical fixed point on re-encode
+   (see §3.1). Only fragments the image actually stores veto the
+   encode: a fragment whose source interpolation is dropped by
+   canonical numbering cannot refuse it. Only `Interpolate` literal
+   parts are fragment sources; a `Binary` / `Unary` locator operand is
+   stored only as a whole `Secret` node and is not fragment-checked
+   (see §3.1, CAND-CANON03-RW1-B1). Because the refusal runs inside
+   `prepare()`, it is part of the canonicality proof. Every
+   comparison the veto makes charges one shared fragment-scan budget
+   (CAND-CANON03-NF-R1-F1), so the veto's work is bounded by the
+   budget, not by labels x fragments; when the budget is spent the
+   encode is refused with `infinity/limit` (kind "fragment scan"),
+   which the proof propagates instead of answering not-canonical.
+   The fragment list is capped too, and encode is bounded on top of
+   the veto: the node ceiling is the default `Limits::max_nodes` on
+   the default path (`encode_with_limits` enforces the caller's
+   `Limits::max_nodes` instead) and an image past the default
+   `Limits::max_total_bytes` is refused before it is allocated
+   (past the caller's `Limits::max_total_bytes` under
+   `encode_with_limits`). The canonical proof's re-encode uses the caller's
+   limits too: it calls `encode_into_with_opts_limits` with `validated.limits`
+   (src/validate.rs:180-193), so a canonical image admitted under raised
+   ceilings is not refused by its own proof; a non-canonical re-encode that
+   grows or exhausts a fixed cap still refuses with that ceiling.
+6. **Refuse a whole secret stored as a label.** After the string heap is
+   collected, every heap entry is checked against the secrets the image
+   actually stores (the `Secret` nodes in the canonical node set): an entry
+   equal to a whole stored secret refuses the encode with
+   `infinity/encode` (R2-INF-CANON-02). A label is a structural identifier,
+   so it is refused, not redacted. The check is whole-secret equality only:
+   a heap entry that merely contains a secret as a substring is stored
+   verbatim (see §3.1). Because the refusal runs inside `prepare()`, it is
+   part of the canonicality proof: a 1.2 image whose heap holds such an
+   entry is non-canonical (see §1.2, sixth no-migration class) and is
+   recovered with `redact_image`, not re-encoded.
+7. **Derive edges.** For every node, each child contributes `(child, node)`.
    The resulting table is sorted and deduplicated. It must equal the stored
    edge table exactly (`infinity/edge`).
-6. **Lay out.** Sections in §2 order, zero padding, then hash.
+8. **Lay out.** Sections in §2 order, zero padding, then hash.
+
+Byte-level, not text-level (R2-INF-CANON-04). Canonicality is defined over
+the exact UTF-8 bytes of every string: strings are compared, sorted and
+hashed as bytes, and nothing anywhere in the pipeline normalises text --
+no NFC/NFD handling in `normalize()`, the string heap, or the interop
+boundary (`from_active_source`). Two modules whose only difference is the
+Unicode normalisation form of a string -- NFC `é` (U+00E9) vs NFD `e` +
+U+0301, canonically equivalent under Unicode -- therefore encode to
+different bytes and different content hashes, and each form round-trips
+in its own form. Text-level identity (dedup, caching, cross-platform
+identity where input arrives in different normalisation forms, e.g.
+macOS filenames or user input) does not hold unless the producer
+normalises to one form before encoding; that normalisation is the
+producer's job, not the encoder's.
 
 Consequences, all tested:
 
 - logically equal modules have identical bytes and identical hashes;
 - construction order, arena order and field insertion order are irrelevant;
-- a decoded canonical module re-encodes to the same bytes;
+- a decoded canonical module re-encodes to the same bytes; a 1.2 image
+  whose heap holds an entry equal to a secret-table entry is the one
+  exception — it is non-canonical and re-encoding is refused (§1.2);
 - every node in a valid image is reachable from a root (`infinity/node`,
   reason `unreachable node`).
+- two modules differing only in the Unicode normalisation form of a
+  string (NFC vs NFD) have different bytes and different content hashes;
+  each form round-trips in its own form (R2-INF-CANON-04).
 
 ### 6.1 Proving canonical form
 
@@ -497,9 +828,33 @@ on trust. Canonicality is proved by decoding and re-encoding and comparing
 bytes; the proof is on by default (INF-02), so the default entry points
 (`decode`, `validate`, `decode_provenance`, `decode_annotations`,
 `content_hash`) refuse a structurally valid image that is not exactly the
-canonical encoding of its own content (`infinity/not-canonical`). The proof's
-allocation is bounded by `Limits::max_decoded_bytes` (INF-01), so the extra
-work an attacker can force with a single request is capped instead of open.
+canonical encoding of its own content (`infinity/not-canonical`). The
+`_with` variants (`decode_with`, `validate_with`,
+`decode_provenance_with`, `decode_annotations_with`) run the same proof
+under the caller's `DecodeOpts` instead of the defaults (R2-INF-DEC-03).
+The re-encoded image itself is bounded by `Limits::max_total_bytes`
+(INF-01), but the proof's annotation-key work is bounded separately:
+retained tie-break parts are capped incrementally at 64 MiB and the
+ordering pass's work at 80 MiB (rework 5 finding #1). The envelope
+is 64 MiB parts / 80 MiB work + memo envelope, so a ~1 MiB image can
+still spend up to ~64 MiB of parts and ~80 MiB of key work during
+the proof, and `max_decoded_bytes` alone does not bound the proof.
+The extra work an attacker can force with a single request is capped
+by that envelope instead of open. The fragment veto's scans carry
+their own bound on top of that envelope: every fragment, label, heap
+and prose comparison charges one shared fragment-scan budget
+(CAND-CANON03-NF-R1-F1; see section 6, step 5), so the veto cannot
+be made to scan labels x fragments without limit. Encode itself is
+bounded the same way: the node ceiling is the default
+`Limits::max_nodes` on the default path (`encode_with_limits`
+enforces the caller's `Limits::max_nodes` instead) and an image
+past the default `Limits::max_total_bytes` is refused before it
+is allocated (past the caller's `Limits::max_total_bytes` under
+`encode_with_limits`). The canonical proof's re-encode uses the caller's
+limits too: it calls `encode_into_with_opts_limits` with `validated.limits`
+(src/validate.rs:180-193), so a canonical image admitted under raised
+ceilings is not refused by its own proof; a non-canonical re-encode that
+grows or exhausts a fixed cap still refuses with that ceiling.
 The structural validation underneath the proof is bounded by
 `Limits::max_working_bytes` (INF-06).
 
@@ -519,6 +874,31 @@ that re-encodes before storing or forwarding never propagates a lie. A receiver
 that uses the flag for deduplication, caching or signatures must prove it first;
 the content hash alone is computed over the bytes actually received and is
 therefore safe without the proof.
+
+The annotation graph has one hard cap the encoder enforces before the
+order is derived: no path through the combined content+annotation
+graph may carry more than 128 annotation edges
+(`MAX_ANNOTATION_SIGNATURE_DEPTH`), counting constraint-expression
+edges only -- a content edge between two annotation edges does not
+count -- and the encoder refuses a module past the cap with
+`infinity/limit` (kind `annotation depth`, limit 128), or a module
+whose combined graph is cyclic with `infinity/cycle`. The validator
+enforces the same cap (§7 step 10), so a foreign encoder's 129-edge
+chain is refused here even though §6 permits arbitrary annotation
+graphs in every other respect. The cap is fixed; raising `Limits`
+does not raise it. This agreement covers the annotation graph only:
+`prepare` enforces the caller's `max_annotations` (via
+`prepare_with_limits` -> `check_prepared_limits`) and
+`exact_image_size` refuses an image past the caller's
+`Limits::max_total_bytes` (via `check_total_bytes`) before the image
+is allocated -- on the default path the caller's profile is
+`Limits::default()`, and under `encode_with_limits` it is the limits
+the caller passed -- so a module whose *canonical* annotation table is past the caller's `max_annotations`
+ceiling is refused at encode, not encoded: the 128-edge cap is fixed
+regardless of profile, while every other ceiling is enforced under
+the profile each side was given -- so an image this encoder produces
+is one this decoder accepts as far as its annotation graph is
+concerned, and in no other respect.
 
 ### 6.2 Proof sidecars
 
@@ -565,9 +945,10 @@ first failure:
    (`infinity/provenance`), extensions (`infinity/extension`);
 8. reachability and binding order (`infinity/node`, `infinity/duplicate-binding`);
 9. acyclicity (`infinity/cycle`);
-10. depth (`infinity/depth`);
-11. content hash (`infinity/hash-mismatch`);
-12. optional canonical re-encode (`infinity/not-canonical`).
+10. annotation depth (`infinity/limit`, kind `annotation depth`);
+11. depth (`infinity/depth`);
+12. content hash (`infinity/hash-mismatch`);
+13. optional canonical re-encode (`infinity/not-canonical`, unless the re-encode refuses with `infinity/limit` or `infinity/depth`, which are propagated as-is).
 
 Traversal is iterative: a 4-million-node chain must not overflow the stack.
 Allocation is bounded by the validated counts, never by header claims.
@@ -603,13 +984,13 @@ messages. Every code below is part of the contract.
 | `infinity/padding` | non-zero padding between sections |
 | `infinity/hash-mismatch` | content hash does not match |
 | `infinity/dialect` | dialect hash not implemented |
-| `infinity/not-canonical` | declared canonical but re-encoding differs |
+| `infinity/not-canonical` | declared canonical but the canonical proof fails: the re-encode is refused, or its bytes differ |
 | `infinity/string-ref` | dangling string id |
 | `infinity/node-ref` | dangling node id |
 | `infinity/node` | node record violates its kind contract |
 | `infinity/utf8` | invalid UTF-8 in the string heap |
 | `infinity/unknown-unit` | unit discriminant not implemented |
-| `infinity/unit-ref` | dangling unit reference |
+| `infinity/unit-ref` | dangling unit reference, or a named unit whose name equals a built-in name (§4.7) |
 | `infinity/type` | malformed type record |
 | `infinity/edge` | invalid, unsorted or forged edge table |
 | `infinity/annotation` | malformed annotation record |
@@ -621,7 +1002,7 @@ messages. Every code below is part of the contract.
 | `infinity/duplicate-binding` | repeated or unsorted binding name |
 | `infinity/cycle` | a node is on a dependency cycle or depends on one; the reported id is the lowest such node |
 | `infinity/depth` | nesting deeper than the configured limit |
-| `infinity/limit` | a configured `Limits` ceiling was exceeded |
+| `infinity/limit` | a configured `Limits` ceiling was exceeded, or a fixed cap such as the 128 annotation-edge cap (kind `annotation depth`) |
 | `infinity/invalid-argument` | caller-supplied argument outside its range |
 | `infinity/evaluation` | the Active evaluator refused the module; `Error::sub_code()` carries the evaluator's stable class (`S001`, `T001`, `X00n`, ...) and `Error::Evaluation` carries the first diagnostic's line, column and message |
 | `infinity/parse` | Active source failed to parse; `Error::Parse` carries the first diagnostic's line, column and message |
@@ -642,7 +1023,8 @@ messages. Every code below is part of the contract.
 | `infinity/stream-payload` | a complete stream frame's payload contradicts its kind |
 | `infinity/stream-sequence` | frame out of order |
 | `infinity/stream-state` | frame illegal in the current stream state |
-| `infinity/stream-hash` | a frame checksum or the reassembled hash disagrees |
+| `infinity/stream-hash` | the reassembled module's hash, or the `End` size it covers, disagrees (one code on purpose: a distinct size fault would be a one-bit size oracle) |
+| `infinity/stream-checksum` | a stream frame's payload checksum disagrees (framing fault; retry the frame) |
 | `infinity/stream-delta` | delta cannot be applied |
 | `infinity/stream-unterminated` | stream ended without an end frame |
 
@@ -666,7 +1048,7 @@ forwarded unchanged.
 
 | Code | Condition |
 |------|-----------|
-| `infinity/ok` | the last call on this thread succeeded |
+| `infinity/ok` | no failing call has occurred on this thread yet |
 | `infinity/null-input` | a null input pointer with a non-zero length |
 | `infinity/null-output` | a null mandatory output pointer |
 | `infinity/null-name` | a null module name |
@@ -688,8 +1070,10 @@ this is an encoder-side error rather than a wire error.
 
 - The **major** version changes when any documented byte layout changes. Readers
   refuse an unknown major.
-- The **minor** version changes for additive, skippable features. This reader
-  refuses a newer minor instead of guessing.
+- The **minor** version changes for additive features. This reader
+  refuses a newer minor with `infinity/version-minor` instead of guessing:
+  there is no skipping of unknown minor features, so an older reader
+  cannot read a newer-minor image at all.
 - Existing kind ids, unit discriminants, aux tags, operator codes and error
   codes are never reused or renumbered.
 - New units are added as named units until the built-in table is revised in a
@@ -702,8 +1086,8 @@ this is an encoder-side error rather than a wire error.
   bumps `FORMAT_MINOR` with it and is never shipped in a patch release: the
   2.4.0/2.4.1/2.4.2 same-day re-addressing (INF-03) is the failure this rule
   exists to prevent.
-- A reader accepts the current dialect and the legacy 1.0 dialect; the legacy
-  acceptance is removed only at a future major version.
+- A reader accepts the current dialect and the legacy 1.1 and 1.0 dialects;
+  the legacy acceptance is removed only at a future major version.
 
 ---
 
@@ -711,18 +1095,44 @@ this is an encoder-side error rather than a wire error.
 
 `Limits` bounds nodes, edges, children, fields, parts, strings, string bytes,
 blobs, blob bytes, annotations, units, types, aux, numbers, secrets, secret
-bytes, extensions, provenance entries, total bytes and depth. `Limits`
+bytes, extensions, extension bytes, extension payload bytes, provenance
+entries, total bytes and depth. The extension ceilings are twofold
+(R2-INF-LAY-01): `max_extension_payload_bytes` caps a single payload and
+`max_extension_bytes` caps the sum of all payloads (defaults 64 MiB each;
+the strict profile caps both at 1 MiB). `Limits`
 additionally bounds decoded output: `max_decoded_bytes` (default 256 MiB)
 caps the bytes `decode_validated` may materialise as owned data, charged per
 use before any cloning — a string referenced by N nodes is charged N times,
 and a type-enum member is charged once per `SchemaField` that names the type
-(INF-01, R2-INF-DEC-01). `validate()` (no materialisation) and the zero-copy
-`view` path are unaffected. `Limits` additionally bounds the validator's own
+(INF-01, R2-INF-DEC-01). The node arena is not part of this charge: decoded output is bounded by `max_decoded_bytes` plus the node arena
+(`max_nodes` entries of `size_of::<Inode>()` each, 104 B on 64-bit, so the arena bound is architecture-dependent). On top of the payload bytes the budget charges one
+`Annotation` struct per annotation, one `ProvEntry` struct per provenance
+entry, one `(u64, Vec<u8>)` tuple per extension, one `(String, NodeId)` tuple
+per table or schema-table field, one `NodeId` per array child, one
+`InterpPart` per Interpolate part, the `String` slot of each constraint enum
+item, one `String` slot per type-enum member per referencing `SchemaField`,
+and one `(&str, NodeId)` tuple plus one `(String, NodeId)` tuple per binding
+(charged at their `size_of`, so the per-binding charge is
+architecture-dependent) — a record with no string payload still
+allocates a full struct or tuple on push. `encode_with_limits`/`encode`
+refuse what the same-profile decoder
+refuses on `max_decoded_bytes`: the encode side charges the same decoded
+budget over the charged slots (`check_prepared_decoded_budget`,
+CAND-R2-INF-ENC-02-R3-MIRROR-01), so an image the encoder returns under
+the default `EncodeOpts` (`mark_canonical: true`)
+decodes under `decode_with` with the same `limits`.
+`validate_with(verify_canonical:false)` (no materialisation) and the
+zero-copy view accessors are unaffected; default `validate()` and
+`InfinityView::new` run the canonical proof, whose decode leg is bounded
+by `max_decoded_bytes`. `Limits` additionally bounds
+the validator's own
 transient working set: `max_working_bytes` (default 512 MiB) caps the bytes
 structural validation may allocate — the aux-used bitmap, the type-table
 entries held for the canonical-order comparison, the per-node tag scratch,
 the derived edge set, one node's children scratch, the reachability
-bitmap/stack/roots, the bindings table, and the two Kahn passes — summed from
+bitmap/stack/roots, the bindings table, and the three Kahn passes
+(acyclicity, annotation depth, depth) and their annotation-expression
+CSR arrays (24 bytes per node + 12 per annotation) — summed from
 the header counts before any of them is allocated, so an image whose worst-case
 working set exceeds the ceiling is refused with `infinity/limit` instead of
 allocating toward it (INF-06). The derived edge set is built streaming: the
@@ -730,21 +1140,75 @@ stored table is read back from the buffer and the derived set is capped at the
 stored count, so a hostile image whose node references outnumber its edge table
 cannot grow the comparison toward the total-reference bound. The provenance
 projection guard uses the same budget. The canonical proof's decode+encode is
-not in this budget: its decode leg is bounded by `max_decoded_bytes` and its
-encode leg builds a second image of about the input size. The total-byte and
+not in this budget: its decode leg is bounded by `max_decoded_bytes` plus the node arena and its
+encode leg builds a second image bounded by the caller's `Limits::max_total_bytes`,
+plus the ~64 MiB of retained parts and ~80 MiB of key work proving a ~1 MiB image (§6.1).
+The total-byte and
 string-heap ceilings are checked before anything is decoded, and the depth
 ceiling applies to **every** root (module root, bindings, annotation subjects) —
 a second shallow root cannot hide a deep chain. Defaults accept
 real modules (millions of nodes) and refuse bombs; `Limits::strict()` is the
 profile for adversarial surfaces. There is no unlimited mode: `0` in a ceiling
-is rejected with `infinity/invalid-argument`. Encoding enforces the same
-depth ceiling the decoder does: `prepare()` passes
-`Limits::default().max_depth` (4096), so a module deeper than that is
-refused at encode with `infinity/depth` instead of producing an image the
-default decoder refuses (INF-09). Canonicalization may add up to one
-node per interpolated locator part (promotion, §2 step 2); an image produced
-from a module at the node ceiling can therefore exceed it, which the validator
-reports as its node/edge ceiling error.
+is rejected with `infinity/invalid-argument`. On the default path,
+encoding enforces the same depth ceiling the decoder does: `prepare()`
+passes `Limits::default().max_depth` (4096), so when the module is
+otherwise valid and no earlier veto fires, and no other ceiling is
+exceeded, a module deeper than that is refused at encode with
+`infinity/depth` instead of producing an image the default decoder
+refuses (INF-09). Under
+`encode_with_limits`, `prepare_with_limits` passes the caller's
+`max_depth` instead, so the ceiling is the caller's: when the module is
+otherwise valid and no earlier veto fires, and no other ceiling is
+exceeded, a module deeper than the caller's ceiling is refused at
+encode with `infinity/depth`, and a module whose post-promotion depth is within the caller's ceiling
+but deeper than 4096 still encodes even though the default decoder
+refuses it. That still-encodes half has one fixed-budget exception: the
+pass's fixed render-stack valve (below) caps retained `RenderAction`
+entries, not levels of depth, so whether an annotated subject trips it
+depends on the subject's shape -- a nested single-element `Array` chain
+retains about two entries per level and trips the valve past about
+32,768 levels (a 32,769-level chain encodes, a 32,770-level chain
+trips), and is refused with `infinity/limit` (kind "annotation key
+render stack") even though its depth is inside the caller's ceiling.
+Canonicalization
+may add up to one
+node per interpolated locator part (promotion, §6 step 2); a module at
+the node ceiling whose promotion would exceed it is therefore refused at encode with `infinity/limit`
+(kind "nodes"), by `check_prepared_limits` on the prepared counts
+(R2-INF-ENC-02) -- when the module is otherwise valid and no earlier veto
+fires, and no other ceiling is exceeded, since the post-promotion depth
+sweep runs first and may report `infinity/depth` instead. This encoder
+produces no such image; an otherwise-conforming foreign image with that
+count is refused by the validator with `infinity/limit` (kind "nodes").
+
+The annotation ordering pass has its own fixed per-pass work budget
+(`MAX_KEY_WORK_BYTES`, 80 MiB, refused with `infinity/limit` under the
+kind "annotation key work"): it bounds the aborted render attempts
+(charged up to the 1 MiB render budget each) and the subtree and secret
+hashing one pass does (rework 3 finding #4). Subtree digests are shared
+across walks through a pass memo capped at 1 MiB of stored digests
+(`MAX_PASS_DIGEST_MEMO_BYTES`); past the cap a later walk re-walks the
+un-memoised nodes, charged to the same budget (rework 4 finding #3).
+The budget is calibrated (see §6 step 3), not derived from `Limits` --
+`encode` takes `EncodeOpts`, not `Limits` (the caller-limits entry
+points are `encode_with_limits` and `encode_into_with_limits`), and
+`prepare()` uses `Limits::default()` -- so raising `Limits` does not
+raise it, and a module refused under this kind is refused even though
+its strings and total bytes are inside `Limits`. The pass has a second
+fixed budget besides the work budget: the render-stack valve
+(`MAX_RENDER_STACK`, 65,536 entries) in `render_key_exact`
+(src/canonical.rs). The valve refuses a render whose retained stack
+passes 65,536 entries: a nested single-element `Array` chain retains
+about two entries per level of depth, so such a chain deeper than about
+32,768 levels trips the valve and is refused with `infinity/limit`
+(kind "annotation key render stack", limit 65,536) however high the
+caller's `max_depth` is -- raising `Limits` does not raise it. A
+`Unary` chain, by contrast, retains almost no entries per level -- each
+`Unary` pushes only a `Visit` for its operand, popped before the length
+check -- so a 70,000-deep annotated `Unary` chain encodes under the
+same ceiling. A 70,000-deep annotated `Array` chain under `max_depth:
+100,000` is refused this way, while the same chain unannotated, and a
+30,000-deep annotated `Array` chain, both encode.
 
 ---
 

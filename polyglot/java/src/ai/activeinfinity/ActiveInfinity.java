@@ -126,14 +126,32 @@ public final class ActiveInfinity {
         return new String(output, 0, capacity[0], java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    // R2-INF-POLY-03: String.getBytes(UTF_8) is lossy -- a lone surrogate
+    // is silently replaced ('?' on this JDK), so the FFI would compile
+    // text the caller did not write and its UTF-8 validation would never
+    // see the input. Encode with a strict encoder that reports malformed
+    // input, and map that to the same infinity/utf8 channel the FFI uses.
+    private static byte[] strictUtf8(String text) {
+        try {
+            java.nio.ByteBuffer encoded = java.nio.charset.StandardCharsets.UTF_8
+                    .newEncoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .encode(java.nio.CharBuffer.wrap(text));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
+            return bytes;
+        } catch (java.nio.charset.CharacterCodingException error) {
+            throw new Error("infinity/utf8", -1);
+        }
+    }
+
     public static byte[] fromActive(String source, String name) {
         checkAbi();
-        byte[] payload = source.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] payload = strictUtf8(source);
         // JNI's GetStringUTFChars yields modified UTF-8 (CESU-8): a supplementary
         // character or U+0000 is not standard UTF-8. Encode the name here so the
         // native side sees exactly the bytes Java decoded.
-        byte[] nameBytes = (name + "\u0000")
-                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] nameBytes = strictUtf8(name + "\u0000");
         int[] length = {0};
         int probe = Native.fromActive(payload, nameBytes, null, length);
         if (probe != -2) {

@@ -146,6 +146,14 @@ fuzz_target!(|data: &[u8]| {
     // set-but-empty value would make `store put` fail for reasons outside
     // the argv under test.
     std::env::remove_var("ACTIVE_INFINITY_SIGN_SEED");
+    // The store-root seam must not leak in either: an armed
+    // `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` makes `write_output`
+    // refuse every call that carries no forbidden root (encode and
+    // proof issue without `--output`), so the fuzzer's write path would
+    // never run -- the argv under test would decide by the seam error
+    // instead of by the write. Deny-only, so no invariant is lost, but
+    // the security gate loses reach (CAND-R2-INF-CLI03-R3-F1-R1-L4-R1-F2).
+    std::env::remove_var("ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT");
     let mut selector = [0u8; 8];
     selector[..data.len().min(8)].copy_from_slice(&data[..data.len().min(8)]);
     let payload = if data.len() > 8 { &data[8..] } else { &[][..] };

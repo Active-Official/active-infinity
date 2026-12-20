@@ -84,8 +84,9 @@ main-paragraph.
         by reference ws-manifest
         by value ws-manifest-length
         returning ws-total
-    if ws-total not = 5
-        move "the manifest must list exactly five valid cases" to ws-reason
+    *> R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+    if ws-total not = 6
+        move "the manifest must list exactly six valid cases" to ws-reason
         perform fail-now
     end-if
 
@@ -122,8 +123,10 @@ main-paragraph.
         by reference ws-manifest
         by value ws-manifest-length
         returning ws-invalid-total
-    if ws-invalid-total not = 35
-        move "the manifest must list exactly 35 invalid cases" to ws-reason
+    *> R2-INF-CF-02: invalid is 36, not 35 (the 36th case predates
+    *> this commit -- it was added by 9616408 without updating this lane).
+    if ws-invalid-total not = 36
+        move "the manifest must list exactly 36 invalid cases" to ws-reason
         perform fail-now
     end-if
     move 0 to ws-invalid-index
@@ -236,6 +239,10 @@ check-case.
         returning ws-status
     if ws-status not = -2
         move "reencode did not report the required size" to ws-reason
+        perform fail-now
+    end-if
+    if ws-out-cap > 2097152
+        move "reencode output exceeds ws-out" to ws-reason
         perform fail-now
     end-if
     call static "active_infinity_reencode" using
@@ -398,6 +405,10 @@ check-from-active.
         move "from_active did not report the required size" to ws-reason
         perform fail-now
     end-if
+    if ws-out-cap > 2097152
+        move "from_active output exceeds ws-out" to ws-reason
+        perform fail-now
+    end-if
     call static "active_infinity_from_active" using
         by reference ws-source
         by value ws-source-length
@@ -433,6 +444,10 @@ check-redaction.
         returning ws-status
     if ws-status not = -2
         move "redacted_json did not report the required size" to ws-reason
+        perform fail-now
+    end-if
+    if ws-out-cap > 2097152
+        move "redacted_json output exceeds ws-out" to ws-reason
         perform fail-now
     end-if
     call static "active_infinity_redacted_json" using

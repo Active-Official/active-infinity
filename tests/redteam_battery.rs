@@ -379,7 +379,12 @@ fn h2_27_projection() -> Result<(), String> {
     {
         return Err("a projection lost the secret marker".into());
     }
-    let image = encode(&module).map_err(|e| e.to_string())?;
+    // R2-INF-CANON-02, Option A: the envelope advertises the REDACTED
+    // image's hash -- the image the projection actually projects -- not
+    // the caller's original (which the redaction has already changed).
+    let redacted =
+        active_infinity::interop::canonical_redacted(&module).map_err(|e| e.to_string())?;
+    let image = encode(&redacted).map_err(|e| e.to_string())?;
     let hash = hash_image(&image).map_err(|e| e.to_string())?;
     if !protobuf.windows(hash.len()).any(|window| window == hash) {
         return Err("the protobuf projection did not advertise the content hash".into());
@@ -401,19 +406,97 @@ fn source_files(directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Environment variables the H2.33 audit allowlists (row 1266).
+///
+/// Any other runtime environment-variable read in the scanned sources
+/// fails the audit. `ACTIVE_INFINITY_SIGN_SEED` is a production feature
+/// (the signing seed, documented in the CLI help); it is not test-only.
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` is the deny-only test seam
+/// for the `store get` root pin (see `docs/spec/store.md` and
+/// `cli/active-infinity-cli/src/lib.rs::expected_store_root`): it can
+/// only refuse, never allow, and is armed only by the pin tests. The
+/// allowlist is duplicated in `cli/active-infinity-cli/tests/cli_tests.rs`
+/// (`cli_sources_pass_the_h2_33_audit`), which enforces the same rules on
+/// the CLI crate's own sources -- that copy is the one that survives
+/// packaging (the core package excludes `cli/**`, so this audit silently
+/// skips the CLI directory when it is absent). Update both copies
+/// together.
+const H2_33_ALLOWED_ENV_VARS: [&str; 2] = [
+    "ACTIVE_INFINITY_SIGN_SEED",
+    "ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT",
+];
+
+/// H2.33: no debug unlock or test ambient authority in release builds
+/// (row 1266: the audit used to scan only root `src/` for
+/// `debug_assert!` / `cfg!(debug_assertions)`, so the
+/// `ACTIVE_INFINITY_CLI_REQUIRE_STORE_ROOT` env read in the CLI crate was
+/// invisible to it -- the shipped CLI had env-var-controlled behaviour
+/// the audit could not see. This audit now also scans
+/// `cli/active-infinity-cli/src` and flags any runtime environment
+/// variable read outside the allowlist above. The CLI directory is
+/// skipped when absent (the core package excludes `cli/**`); the
+/// `cli_tests.rs` mirror enforces the same rules inside the CLI crate.
+/// Debug-pattern matching strips `//` line comments first: the CLI doc
+/// comments narrate the seam's debug-only history and name
+/// `cfg!(debug_assertions)` in prose, which is not a debug-only branch.
+/// `env!` (compile-time) is not flagged: it is baked in at build time,
+/// not runtime ambient authority. `current_dir` / `temp_dir` are not
+/// variable reads and are not flagged either. Block comments and string
+/// literals are not specially handled; no such hit exists in the live
+/// tree (probe P3).
 fn h2_33_cfg_audit() -> Result<(), String> {
     let mut files = Vec::new();
     source_files(&root().join("src"), &mut files);
+    source_files(
+        &root().join("cli").join("active-infinity-cli").join("src"),
+        &mut files,
+    );
     if files.is_empty() {
         return Err("no source files found".into());
     }
     for file in files {
         let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        if text.contains("debug_assert!") || text.contains("cfg!(debug_assertions)") {
-            return Err(format!(
-                "{} contains a debug-only assertion or branch",
-                file.display()
-            ));
+        for line in text.lines() {
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            if code.contains("debug_assert!") || code.contains("cfg!(debug_assertions)") {
+                return Err(format!(
+                    "{} contains a debug-only assertion or branch",
+                    file.display()
+                ));
+            }
+            check_env_reads_in_line(&file, line)?;
+        }
+    }
+    Ok(())
+}
+
+/// Flag a runtime environment-variable read outside the allowlist.
+/// A read whose name is not a string literal fails closed: it cannot be
+/// shown allowlisted. `env::var(` matches both `std::env::var(` and a
+/// bare `env::var(`; `VarError` does not match (no `(` + `"` follows).
+/// The check runs on the comment-stripped code, like the debug-pattern
+/// check above, so prose mentions in comments cannot false-positive.
+fn check_env_reads_in_line(file: &std::path::Path, line: &str) -> Result<(), String> {
+    let code = line.split_once("//").map_or(line, |(code, _)| code);
+    for marker in ["env::var(\"", "env::var_os(\""] {
+        let mut rest = code;
+        while let Some(at) = rest.find(marker) {
+            let after = &rest[at + marker.len()..];
+            let Some(end) = after.find('"') else {
+                return Err(format!(
+                    "{} has an environment-variable read whose name is not a string literal",
+                    file.display()
+                ));
+            };
+            let name = &after[..end];
+            if !H2_33_ALLOWED_ENV_VARS.contains(&name) {
+                return Err(format!(
+                    "{} reads environment variable `{}` outside the H2.33 allowlist",
+                    file.display(),
+                    name
+                ));
+            }
+            rest = &after[end + 1..];
         }
     }
     Ok(())

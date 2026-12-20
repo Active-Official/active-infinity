@@ -14,10 +14,11 @@ root <- normalizePath(file.path(here, "..", ".."))
 
 manifest <- paste(readLines(file.path(root, "conformance", "manifest.json"), warn = FALSE), collapse = "\n")
 blocks <- strsplit(manifest, '"kind": "valid"', fixed = TRUE)[[1]][-1]
-# INF-POLY-03: pin the exact count -- the manifest lists 5 valid
+# INF-POLY-03: pin the exact count -- the manifest lists 6 valid
 # vectors. A slack `< 4` let a dropped vector pass silently.
-if (length(blocks) != 5) {
-  stop("the manifest must list exactly five valid cases", call. = FALSE)
+# R2-INF-CF-02: valid is 6, not 5 -- the kinds.ainf vector.
+if (length(blocks) != 6) {
+  stop("the manifest must list exactly six valid cases", call. = FALSE)
 }
 
 checked <- 0L
@@ -99,8 +100,10 @@ for (block in blocks) {
 # `"kind": "invalid"` with the closing quote, so `"kind": "invalid_stream"`
 # never splits.
 invalid_blocks <- strsplit(manifest, '"kind": "invalid"', fixed = TRUE)[[1]][-1]
-if (length(invalid_blocks) != 35) {
-  stop("the manifest must list exactly 35 invalid cases", call. = FALSE)
+# R2-INF-CF-02: invalid is 36, not 35 (the 36th case predates this
+# commit -- it was added by 9616408 without updating this lane).
+if (length(invalid_blocks) != 36) {
+  stop("the manifest must list exactly 36 invalid cases", call. = FALSE)
 }
 invalid_checked <- 0L
 for (block in invalid_blocks) {
@@ -140,7 +143,7 @@ for (block in invalid_blocks) {
   }
   invalid_checked <- invalid_checked + 1L
 }
-if (invalid_checked != 35L) {
+if (invalid_checked != 36L) {
   stop("the manifest invalid vectors were not exercised", call. = FALSE)
 }
 

@@ -85,17 +85,20 @@ fn a_deprecated_note_never_leaves_the_unredacted_copy_in_the_heap() {
     assert_eq!(encode(&decoded).expect("re-encode"), image);
 }
 
-/// `secret("hun" + "ter")` promotes the literal parts to secret nodes; a
+/// `secret("hunt" + "er")` promotes the literal parts to secret nodes; a
 /// constraint expression subtree is stored text, so containing a fragment is
 /// refused. Before the fix the scan indexed the canonical node arena with the
 /// original expression id and read an unrelated node, so this was accepted.
+/// R2-INF-CANON-03 (b): the veto applies only to fragments of at least 4
+/// bytes (`MIN_FRAGMENT_LEN`), so the test uses 4-byte parts -- the old
+/// 3-byte `"hun"` no longer vetoes.
 #[test]
 fn a_fragment_in_a_constraint_expression_subtree_is_refused() {
     let mut module = InfinityModule::new();
     let interp = module.push(Inode::Interpolate {
         parts: vec![
-            InterpPart::Literal("hun".into()),
-            InterpPart::Literal("ter".into()),
+            InterpPart::Literal("hunt".into()),
+            InterpPart::Literal("er".into()),
         ],
     });
     let secret = module.push(Inode::SecretRef { locator: interp });
@@ -103,7 +106,7 @@ fn a_fragment_in_a_constraint_expression_subtree_is_refused() {
         fields: vec![("pw".into(), secret)],
     });
     module.set_root(Some(root));
-    let expr = module.push(Inode::Str("hun".into()));
+    let expr = module.push(Inode::Str("hunt".into()));
     module.annotate(
         root,
         AnnotationKind::Constraint {

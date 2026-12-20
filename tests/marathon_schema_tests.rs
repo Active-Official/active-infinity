@@ -202,10 +202,11 @@ fn a_pattern_constraint_is_refused_instead_of_ignored() {
         closed: true,
     });
     module.set_root(Some(root));
-    let schema = Schema::from_bytes(&encode(&module).expect("encode")).expect("schema loads");
-    let error = schema
-        .validate_instance(&instance(vec![("role", Inode::Str("x".to_string()))]))
-        .expect_err("an unenforceable constraint is refused");
+    // INF-SCHEMA-02: the refusal moved to load time — a pattern schema can
+    // never validate anything, so it is refused here instead of failing
+    // every instance at validate time.
+    let error = Schema::from_bytes(&encode(&module).expect("encode"))
+        .expect_err("an unenforceable constraint is refused at load");
     assert_eq!(error.code(), "infinity/schema");
     assert!(format!("{error}").contains("pattern"), "{error}");
 }
@@ -254,13 +255,16 @@ fn a_default_of_the_wrong_type_is_refused() {
         closed: true,
     });
     module.set_root(Some(root));
-    let schema = Schema::from_bytes(&encode(&module).expect("encode")).expect("schema");
+    // R2-INF-SCH-01 (d): the wrong-type default is refused AT LOAD now, not
+    // when the field goes missing at validate time. Same message, earlier.
     // The field is absent, so the default would be read; it must be an Int.
-    let empty = instance(vec![]);
-    let error = schema
-        .validate_instance(&empty)
-        .expect_err("the default has the wrong type");
+    let error = Schema::from_bytes(&encode(&module).expect("encode"))
+        .expect_err("a wrong-type default is refused at load");
     assert_eq!(error.code(), "infinity/schema");
+    assert!(
+        format!("{error}").contains("schema default has the wrong type"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -298,24 +302,35 @@ fn bare(typ: TypeSpec) -> SchemaFieldSpec {
 
 #[test]
 fn a_default_is_held_to_the_declared_bounds() {
-    let schema = schema_with(|module| {
-        let min = module.push(Inode::Int(10));
-        let max = module.push(Inode::Int(20));
-        let default = module.push(Inode::Int(999));
-        SchemaFieldSpec {
-            min: Some(min),
-            max: Some(max),
-            default: Some(default),
-            ..bare(TypeSpec::Int)
-        }
+    // R2-INF-SCH-01 (d): the out-of-bounds default is refused AT LOAD now,
+    // not when the field goes missing at validate time. Same message,
+    // earlier. No "value" field: the schema would fall back to its default,
+    // which is outside 10..=20. A missing field must not bypass the bounds.
+    // (Built inline, not via `schema_with`, because that helper expects the
+    // schema to load.)
+    let mut module = InfinityModule::new();
+    let min = module.push(Inode::Int(10));
+    let max = module.push(Inode::Int(20));
+    let default = module.push(Inode::Int(999));
+    let spec = SchemaFieldSpec {
+        min: Some(min),
+        max: Some(max),
+        default: Some(default),
+        ..bare(TypeSpec::Int)
+    };
+    let field = module.push(Inode::SchemaField(spec));
+    let root = module.push(Inode::SchemaTable {
+        fields: vec![("value".to_string(), field)],
+        closed: false,
     });
-    // No "value" field: the schema falls back to its default, which is outside
-    // 10..=20. A missing field must not bypass the bounds.
-    let instance = instance(vec![]);
-    let error = schema
-        .validate_instance(&instance)
-        .expect_err("an out-of-bounds default is refused");
+    module.set_root(Some(root));
+    let error = Schema::from_bytes(&encode(&module).expect("encode"))
+        .expect_err("an out-of-bounds default is refused at load");
     assert_eq!(error.code(), "infinity/schema", "{error}");
+    assert!(
+        format!("{error}").contains("instance field is above its maximum"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -417,20 +432,25 @@ fn length_bounds_must_be_non_negative_integers() {
 
 #[test]
 fn a_nested_closed_table_is_refused_as_unenforceable() {
-    let schema = schema_with(|_| bare(TypeSpec::Table { closed: true }));
+    // INF-SCHEMA-02: the refusal moved to load time — a nested closed-table
+    // type poisons the whole schema (the validate-time check ran before the
+    // presence check), so the schema is refused here instead of failing
+    // every instance at validate time.
     let mut module = InfinityModule::new();
-    let inner = module.push(Inode::Int(1));
-    let table = module.push(Inode::Table {
-        fields: vec![("inner".to_string(), inner)],
-    });
-    let root = module.push(Inode::Table {
-        fields: vec![("value".to_string(), table)],
+    let spec = bare(TypeSpec::Table { closed: true });
+    let field = module.push(Inode::SchemaField(spec));
+    let root = module.push(Inode::SchemaTable {
+        fields: vec![("value".to_string(), field)],
+        closed: false,
     });
     module.set_root(Some(root));
-    let error = schema
-        .validate_instance(&module)
+    let error = Schema::from_bytes(&encode(&module).expect("encode schema"))
         .expect_err("a nested closed table is not enforceable");
     assert_eq!(error.code(), "infinity/schema", "{error}");
+    assert!(
+        format!("{error}").contains("nested closed tables"),
+        "{error}"
+    );
 }
 
 #[test]

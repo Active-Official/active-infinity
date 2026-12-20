@@ -612,6 +612,7 @@ mod code_tests {
             },
             Error::StreamState("test"),
             Error::StreamHashMismatch,
+            Error::StreamChecksum,
             Error::StreamDelta("test"),
             Error::StreamUnterminated,
         ]
@@ -638,10 +639,12 @@ mod code_tests {
                 "docs/spec/layout.md must document {code} as its own table row"
             );
         }
-        assert!(
-            seen.len() >= 51,
-            "the variant list should cover the whole surface, found {}",
-            seen.len()
+        // Pin the exact count: a variant dropped from `every_variant()`
+        // must fail loudly instead of silently un-guarding its code.
+        assert_eq!(
+            seen.len(),
+            56,
+            "the variant list should cover the whole surface: one entry per distinct code"
         );
     }
 

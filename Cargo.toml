@@ -66,6 +66,19 @@ serde_json = "1.0"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 libc = "0.2"
 
+# Unix-only: the store root ownership check (`src/store.rs`,
+# R2-INF-STORE-02) compares the root's owner uid against the process euid
+# (`rustix::process::geteuid`). `rustix` is already in the lock as a
+# transitive dependency (1.1.6, via `tempfile`); this only adds the direct
+# edge for Unix targets with the `process` feature, so no new crate
+# version enters the graph — the same argument as the macOS `libc`
+# dev-dependency above. `rustix` (not `libc`) is the route because
+# `libc::geteuid` is `unsafe` in libc 0.2.191 while
+# `rustix::process::geteuid` is a safe wrapper, and this crate forbids
+# `unsafe` code (`#![forbid(unsafe_code)]` in `src/lib.rs`).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [[bench]]
 name = "codec"
 harness = false

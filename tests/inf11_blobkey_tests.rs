@@ -61,8 +61,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use active_infinity::{
-    content_hash_hex, decode, encode, hash_image, validate_canonical, validate_with, DecodeOpts,
-    InfinityModule, Inode, Limits, NodeId, Section, Validated,
+    content_hash_hex, decode, encode, encode_with_limits, hash_image, validate_canonical,
+    validate_with, DecodeOpts, InfinityModule, Inode, Limits, NodeId, Section, Validated,
 };
 
 // ---------------------------------------------------------------------------
@@ -253,7 +253,20 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     let module = shared_blob_module(200, &payload);
     reset_alloc_window();
     let start = Instant::now();
-    let image = encode(&module).expect("encode succeeds");
+    // R2-INF-ENC-02 review round 1, F2: encode now enforces the decoded
+    // budget too, and 200 nodes x 16 MiB = 3.2 GiB of per-use decoded
+    // bytes exceeds the default 256 MiB budget, so the fixture is built
+    // with a raised encode budget (4 GiB). The allocation measurement
+    // and the canonical-bytes pins below are unchanged: the raised
+    // budget only admits the module, it does not change a byte.
+    let image = encode_with_limits(
+        &module,
+        Limits {
+            max_decoded_bytes: 4 << 30,
+            ..Limits::default()
+        },
+    )
+    .expect("encode succeeds");
     let elapsed = start.elapsed();
     let peak = peak_live_above_baseline();
     println!(
@@ -289,14 +302,28 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
         hex32(&content_digest)
     );
     println!("INF-11 200x16MiB image raw blake3 {}", hex32(&raw_digest));
+    // Re-pinned at the dialect-2 bump (R2-INF-CANON-01 dialect bump,
+    // Option A + Option (a)) and again at the dialect-bump follow-up
+    // (F5: the preimage now commits to the built-in unit-name table,
+    // golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
+    // (16,786,352) and rewriting the follow-up image's dialect bytes back
+    // to the bump golden and re-hashing reproduces both bump digests
+    // exactly, so only the dialect-dependent header moved. Re-pinned again
+    // at R2-INF-ENC-01 rework 2 (dialect golden 0xd88b_ecc2_cd76_e657 ->
+    // 0x680a_e891_0dd6_d098, blob-key rule restored): the image length is
+    // still 16,786,352, rewriting the dialect bytes back reproduces the
+    // bump content hash, and rewriting the dialect bytes plus the stored
+    // content-hash field back reproduces the bump raw digest exactly --
+    // the rewritten image is byte-identical to the bump image (proven by
+    // the temporary enc01r2_inf11_proof test, deleted after it ran green).
     assert_eq!(
         hex32(&content_digest),
-        "4e42ca8f98d0c7c3decaf0e2b5daa9be92f18933ac66e8f520e1ea54b56ea080",
+        "2ca82bebb342ed2dd94e27ae53c467e92ba706bc8580f95519745c825e159bd3",
         "200x16MiB canonical bytes moved — the fix is not allocation-only"
     );
     assert_eq!(
         hex32(&raw_digest),
-        "c08344400fb0178afa97781e0a470f9d00f7960a6106a7c19b637a91c3739087",
+        "d3f20669f4f5f863ba242973b8026c067714e864ef2235e04c91a1c0a8d966db",
         "200x16MiB image bytes moved — the fix is not allocation-only"
     );
     assert!(
@@ -324,9 +351,12 @@ fn shared_blob_encode_allocates_once_per_distinct_payload() {
     // payload per `Blob` node (`decoded_payload_bytes`, INF-01):
     // 200 nodes x 16 MiB = 3.2 GiB of decoded bytes against the
     // 256 MiB `decoded bytes` limit (`Limits::max_decoded_bytes`). The
-    // image is therefore encode-legal but over the decode budget, and
-    // the verdicts below are printed (not asserted) so the record can
-    // quote them; the fixed-point proof for this shape lives in
+    // image is therefore built with a raised ENCODE budget (4 GiB,
+    // R2-INF-ENC-02 review round 1, F2: encode now enforces the decoded
+    // budget too, so the default encode refuses this module) and is over
+    // the default DECODE budget; the verdicts below are printed (not
+    // asserted) so the record can quote them; the fixed-point proof for
+    // this shape lives in
     // `shared_blob_image_is_a_fixed_point_within_the_decode_budget`,
     // which uses 8 nodes (128 MiB decoded) instead of 200.
     match validate_canonical(&image, Limits::default()) {
@@ -451,9 +481,20 @@ fn mixed_blobs_keep_their_canonical_bytes() {
         image.len()
     );
     // Golden pin, captured pre-fix (record §4): the fix must not move a
-    // single canonical byte.
+    // single canonical byte. Re-pinned at the dialect-2 bump (R2-INF-CANON-01
+    // dialect bump, Option A + Option (a)) and again at the dialect-bump
+    // follow-up (F5: the preimage now commits to the built-in unit-name
+    // table, golden 0xd88b_ecc2_cd76_e657): the image length is unchanged
+    // (2808) and rewriting the follow-up image's dialect bytes back to the
+    // bump golden and re-hashing reproduces the bump golden exactly, so
+    // only the dialect-dependent header moved. Re-pinned again at
+    // R2-INF-ENC-01 rework 2 (dialect golden 0xd88b_ecc2_cd76_e657 ->
+    // 0x680a_e891_0dd6_d098, blob-key rule restored): the image length is
+    // still 2808 and rewriting the dialect bytes back reproduces the bump
+    // golden exactly (proven by the temporary enc01r2_inf11_proof test,
+    // deleted after it ran green).
     assert_eq!(
-        hash_hex, "d9aad3895fe3a57b94692493d46e0e91418d97b8bebad8d6c1c897fbd53b0b41",
+        hash_hex, "8a02511acb7eab4ad4865b1f7f3277567fc7f0d4202b0f5b4675c198c6eb1651",
         "mixed-blobs canonical bytes moved — the fix is not allocation-only"
     );
     // Five presence classes, five table entries: shared (x2 nodes),

@@ -343,14 +343,17 @@ fn a_misaligned_out_len_is_refused() {
 }
 
 #[test]
-fn success_reports_ok_after_a_failure() {
+fn success_preserves_the_failure_code() {
     let junk = [0xffu8; 8];
     // SAFETY: junk is readable.
     let status = unsafe { active_infinity_validate(junk.as_ptr(), junk.len()) };
     assert_eq!(status, -1);
     assert_ne!(last_error(), "infinity/ok");
 
-    // The output path is the one that used to keep the stale failure.
+    // R2-INF-FFI-01: the output path used to overwrite the failure code
+    // with "infinity/ok" on success, freeing the buffer a saved
+    // `last_error()` pointer names. A success now leaves the code alone,
+    // so the failure code survives the successful call.
     let good = vector("empty.ainf");
     let mut out = vec![0u8; good.len()];
     let mut out_len = out.len();
@@ -359,7 +362,7 @@ fn success_reports_ok_after_a_failure() {
         active_infinity_reencode(good.as_ptr(), good.len(), out.as_mut_ptr(), &mut out_len)
     };
     assert_eq!(status, 0, "{}", last_error());
-    assert_eq!(last_error(), "infinity/ok");
+    assert_eq!(last_error(), "infinity/magic");
 }
 
 #[test]
@@ -577,7 +580,8 @@ fn alloc_and_free_do_not_change_the_last_error() {
     // SAFETY: the pointer and length come from the allocation above.
     unsafe { active_infinity_free(pointer, 8) };
     assert_eq!(last_error(), "infinity/magic");
-    // A status-bearing call still reports its own result.
+    // A status-bearing call still reports its own result -- but a success
+    // leaves the code alone, so the failure code survives it (R2-INF-FFI-01).
     let bytes = vector("full.ainf");
     let mut out = vec![0u8; 64];
     // SAFETY: buffers follow the contract.
@@ -589,7 +593,7 @@ fn alloc_and_free_do_not_change_the_last_error() {
         )
     };
     assert_eq!(status, 0);
-    assert_eq!(last_error(), "infinity/ok");
+    assert_eq!(last_error(), "infinity/magic");
 }
 
 /// `validate_canonical` accepts every canonical vector, so the comparison with
@@ -881,5 +885,128 @@ fn alloc_gen_refuses_a_null_generation_out() {
     assert!(
         pointer.is_null(),
         "a null generation out-pointer is refused"
+    );
+}
+
+/// R2-INF-ENC-02 review round 2, finding 2 (MEDIUM):
+/// `active_infinity_decode_with_limits` decoded leniently under the
+/// caller's limits and then re-encoded with `encode()` (defaults), so
+/// any raised ceiling produced a spurious `infinity/limit` naming the
+/// default value. A 5000-entry provenance image (80,096 prov bytes)
+/// under a `max_prov_bytes = 1 MiB` ceiling must decode with status 0
+/// and re-encode to its own canonical bytes. Pre-fix the call fails
+/// with `infinity/limit` (`"provenance"` 65536).
+#[test]
+fn decode_with_limits_admits_a_raised_provenance_ceiling() {
+    let mut module = active_infinity::InfinityModule::new();
+    let root = module.push(active_infinity::Inode::Null);
+    module.set_root(Some(root));
+    let entries: Vec<active_infinity::ProvEntry> = (0..5000)
+        .map(|i| active_infinity::ProvEntry {
+            key: format!("k{i:05}"),
+            value: active_infinity::ProvValue::Text("v".to_string()),
+        })
+        .collect();
+    module.set_provenance(Some(active_infinity::Provenance {
+        producer: Some("probe".to_string()),
+        timestamp_ms: 0,
+        model: None,
+        tool: None,
+        parent: None,
+        entries,
+    }));
+    let bytes = active_infinity::encode_with_limits(
+        &module,
+        active_infinity::Limits {
+            max_prov_bytes: 1 << 20,
+            ..active_infinity::Limits::default()
+        },
+    )
+    .expect("5000-entry image fits the raised ceiling");
+    let mut limits = default_limits();
+    limits.max_prov_bytes = 1 << 20;
+    let mut out = vec![0u8; bytes.len()];
+    let mut out_len = out.len();
+    // SAFETY: buffers follow the contract; `limits` is a valid struct.
+    let status = unsafe {
+        active_infinity_decode_with_limits(
+            bytes.as_ptr(),
+            bytes.len(),
+            &limits,
+            out.as_mut_ptr(),
+            &mut out_len,
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "raised ceiling must admit the image: {}",
+        last_error()
+    );
+    assert_eq!(out_len, bytes.len());
+    assert_eq!(&out[..out_len], &bytes[..]);
+    // The output is a canonical image under the same limits.
+    // SAFETY: `out` is a readable buffer; `limits` is a valid struct.
+    let status =
+        unsafe { active_infinity_validate_with_limits(out.as_ptr(), out_len, &limits) };
+    assert_eq!(status, 0, "output must validate: {}", last_error());
+}
+
+/// R2-INF-LAY-01 round 2 (LAY-01-F1, High): `limits_from_ffi` omitted the
+/// two new `Limits` fields, so the FFI crate did not compile (E0063). The
+/// converter carries both at their `Limits::default()` values (64 MiB each);
+/// an image past the default aggregate cap must therefore be refused through
+/// the FFI `validate_with_limits` path with `infinity/limit`, while a small
+/// extension image validates.
+#[test]
+fn validate_with_limits_refuses_an_image_past_the_default_extension_caps() {
+    // One payload of 64 MiB + 1 byte: past BOTH the per-entry and the
+    // aggregate default caps (64 MiB each). It encodes only under raised
+    // Rust limits; the FFI defaults cannot be raised for these fields (the
+    // FFI struct has no such fields by design -- ABI unchanged).
+    let mut module = active_infinity::InfinityModule::new();
+    let root = module.push(active_infinity::Inode::Null);
+    module.set_root(Some(root));
+    module.add_extension(7, vec![0xABu8; (64 << 20) + 1]);
+    let bytes = active_infinity::encode_with_limits(
+        &module,
+        active_infinity::Limits {
+            max_extension_bytes: 1 << 30,
+            max_extension_payload_bytes: 1 << 30,
+            ..active_infinity::Limits::default()
+        },
+    )
+    .expect("65 MiB extension fits the raised ceilings");
+    // SAFETY: the image is a readable buffer; null means defaults.
+    let status = unsafe {
+        active_infinity_validate_with_limits(bytes.as_ptr(), bytes.len(), std::ptr::null())
+    };
+    assert_eq!(
+        status, -1,
+        "image past the default extension caps must be refused"
+    );
+    assert_eq!(last_error(), "infinity/limit");
+    // Control: a 2 MiB payload (under both 64 MiB defaults) validates, so
+    // the refusal above is the cap, not the shape.
+    let mut small = active_infinity::InfinityModule::new();
+    let small_root = small.push(active_infinity::Inode::Null);
+    small.set_root(Some(small_root));
+    small.add_extension(7, vec![0xABu8; 2 << 20]);
+    let small_bytes =
+        active_infinity::encode_with_limits(&small, active_infinity::Limits::default())
+            .expect("2 MiB extension encodes under defaults");
+    // SAFETY: the image is a readable buffer; null means defaults.
+    let status = unsafe {
+        active_infinity_validate_with_limits(
+            small_bytes.as_ptr(),
+            small_bytes.len(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "2 MiB extension must validate under defaults: {}",
+        last_error()
     );
 }

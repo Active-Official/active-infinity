@@ -17,6 +17,7 @@ the per-release review requirement in H9.4.
 2. Run `cargo check` so `Cargo.lock` records the new version.
 3. Confirm the MSRV job still passes on the declared toolchain.
 4. `cargo package --locked` must build the tarball on its own.
+5. **Format-minor bump (only when the wire format changes).** A hash-affecting canonical-form change bumps `FORMAT_MINOR` in `src/layout.rs` and `DIALECT_VERSION` together — never in a patch release (INF-03). Update `DIALECT_HASH_GOLDEN` to the new `dialect_hash()` value and keep `DIALECT_HASH_GOLDEN_1_1` / `DIALECT_HASH_GOLDEN_1_0` as legacy acceptance (remove only at a future major version). Before replacing `DIALECT_HASH_GOLDEN`, freeze the outgoing dialect value as a new versioned legacy golden (the `DIALECT_HASH_GOLDEN_1_2` pattern for the next bump) and add it to `is_accepted_dialect()`, so the outgoing dialect stays accepted until a future major version removes it. Regenerate `tests/vectors/valid` in place (the header is re-addressed and the content hash re-pinned); add a `tests/vectors/invalid` vector per new refusal class, if any. Update spec §1.2 (preimage text verbatim + goldens) and §10, update `docs/hardening/COMPATIBILITY.md`, and add a CHANGELOG entry. Run the dialect suite (`tests/dialect_version_tests.rs`) and `tests/doc_gate.rs` before the release gate. For the store-migration steps that follow a dialect bump, see "Store migration across a dialect bump" in `docs/release-runbook.md`.
 
 ## 2. Gates
 

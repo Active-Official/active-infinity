@@ -17,6 +17,7 @@ limit infinity/limit limits=max_nodes:1
 bad_padding infinity/padding
 bad_unit infinity/unknown-unit
 unit_ref infinity/unit-ref
+named_builtin_collision infinity/unit-ref
 bad_type infinity/type
 secret_entry infinity/secret-entry
 string_ref infinity/string-ref

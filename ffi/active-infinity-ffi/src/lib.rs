@@ -34,11 +34,12 @@ use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use active_infinity::{
-    content_hash, decode, decode_with, encode, validate, validate_canonical, DecodeOpts, Limits,
+    content_hash, decode, decode_with, encode, encode_with_limits, validate, validate_canonical,
+    DecodeOpts, Limits,
 };
 
 /// ABI version. Bumped only for an incompatible layout or calling change.
@@ -82,6 +83,19 @@ const ALLOC_ALIGN: usize = 8;
 /// generational [`active_infinity_free_gen`] exists.
 static LIVE_ALLOCS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
+/// Live-allocation accounting (R2-INF-FFI-03): the number of live buffers
+/// and the total of their payload bytes, reserved by compare-and-swap
+/// BEFORE `alloc_zeroed` and released only when a buffer is freed.
+///
+/// The registry (`LIVE_ALLOCS`) maps address to generation and cannot
+/// carry a byte total without changing its value type, so the counters
+/// live beside it instead. Both are `SeqCst`: the reservation must be
+/// atomic with the commit, and performance is irrelevant here. The byte
+/// counter holds payload bytes only -- the 24-byte header overhead is not
+/// charged.
+static LIVE_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIVE_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 /// One generation per allocation, minted in order (INF-FFI-01). Generation 0
 /// is never handed out, so a zeroed header is never a valid generation.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -96,19 +110,92 @@ fn next_generation() -> u64 {
     generation
 }
 
-/// Largest number of buffers this process may hold at once.
+/// Largest number of buffers this process may hold at once, and the
+/// aggregate live-bytes ceiling that bounds them together (R2-INF-FFI-03).
 ///
 /// Each live buffer costs a registry entry, so an allocation storm in one
 /// tenant used to grow process-wide memory without a ceiling (cross-cutting
-/// pass 3, #1). The caller sees a null return, the same refusal as an
-/// over-sized request.
+/// pass 3, #1). The count alone does not bound the bytes: 5 x 256 MiB is
+/// only 5 buffers but 1.25 GiB live, above the 1 GiB single-allocation cap
+/// the docs present as the bound. Both ceilings are therefore enforced
+/// together, by reservation before the allocation happens (see
+/// `MAX_LIVE_BYTES`): no caller can hold, or even transiently commit,
+/// more live bytes than the documented bound. The caller sees a null
+/// return, the same refusal as an over-sized request.
 pub const MAX_LIVE_ALLOCATIONS: usize = 1 << 16;
+
+/// Largest total of live payload bytes this process may hold at once
+/// (R2-INF-FFI-03), exactly equal to `MAX_ALLOC_BYTES`.
+///
+/// The docs present 1 GiB as the bound ("Largest single `alloc` request");
+/// the aggregate makes that bound real: the sum of every live buffer's
+/// payload length never exceeds 1 GiB. The count is payload bytes only --
+/// the 24-byte `ALLOC_HEADER` overhead is not charged -- matching the
+/// audit's accounting (5 x 256 MiB = 1,342,177,280 bytes).
+///
+/// Enforced by reservation, not by a post-allocation check: `alloc_tagged`
+/// reserves one count slot and `len` bytes with atomic compare-and-swap
+/// BEFORE `alloc_zeroed` runs, so concurrent callers cannot each commit
+/// 1 GiB before any of them is refused. A failed reservation returns null
+/// (no `last_error` change, like every other `alloc` refusal); the
+/// reservation is released when the buffer is freed, and only then.
+pub const MAX_LIVE_BYTES: usize = 1 << 30;
 
 fn live_allocations() -> Option<std::sync::MutexGuard<'static, BTreeMap<usize, u64>>> {
     // Fail closed: if the registry is poisoned its contents cannot be trusted,
     // and handing out or freeing an address it no longer tracks is worse than
     // refusing the call.
     LIVE_ALLOCS.lock().ok()
+}
+
+/// Reserve one live-buffer slot and `len` live bytes, atomically with the
+/// allocation they pay for (R2-INF-FFI-03). Returns false when either
+/// ceiling is reached, in which case nothing stays reserved: a failed
+/// byte reservation releases the count slot it just took.
+///
+/// Written as explicit compare-and-swap loops, not `fetch_update`: the
+/// crate's MSRV is 1.85 and `fetch_update`'s rename `try_update` is only
+/// stable since 1.95, while `fetch_update` itself is deprecated on the
+/// current toolchain -- the loop is the form that is clean on both.
+fn reserve_live(len: usize) -> bool {
+    loop {
+        let count = LIVE_ALLOC_COUNT.load(Ordering::SeqCst);
+        if count >= MAX_LIVE_ALLOCATIONS {
+            return false;
+        }
+        if LIVE_ALLOC_COUNT
+            .compare_exchange(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    loop {
+        let bytes = LIVE_ALLOC_BYTES.load(Ordering::SeqCst);
+        let Some(total) = bytes.checked_add(len) else {
+            LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        };
+        if total > MAX_LIVE_BYTES {
+            LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        if LIVE_ALLOC_BYTES
+            .compare_exchange(bytes, total, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    true
+}
+
+/// Release one live-buffer slot and `len` live bytes. Called only for a
+/// buffer whose reservation is live: when its allocation fails before the
+/// registry insert, and when it is freed on the success path.
+fn unreserve_live(len: usize) {
+    LIVE_ALLOC_COUNT.fetch_sub(1, Ordering::SeqCst);
+    LIVE_ALLOC_BYTES.fetch_sub(len, Ordering::SeqCst);
 }
 
 const OK: i32 = 0;
@@ -139,9 +226,19 @@ pub const EXPORTS: &[&str] = &[
     "active_infinity_content_hash",
     "active_infinity_reencode",
     "active_infinity_from_active",
+    "active_infinity_from_active_with_name_len",
     "active_infinity_redacted_json",
 ];
 
+/// Record a failure code for this thread.
+///
+/// Called ONLY on failure paths (and the panic paths, which report
+/// `infinity/panic`): a success never calls this. Replacing the
+/// thread-local `CString` drops the previous one, freeing the buffer a
+/// previously returned `last_error()` pointer names -- so a success that
+/// reset the code to ok here made a saved failure pointer dangle
+/// (R2-INF-FFI-01). The slot therefore changes only on a failing call,
+/// and reads `"infinity/ok"` until the first failure on the thread.
 fn set_error(code: &str) {
     let text = CString::new(code.replace('\0', " ")).unwrap_or_else(|_| {
         CString::new("infinity/error").expect("static fallback must not contain NUL")
@@ -193,7 +290,6 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
     // SAFETY: writing the required size is always allowed.
     unsafe { *out_len = bytes.len() };
     if bytes.is_empty() {
-        set_error("infinity/ok");
         return OK;
     }
     if out.is_null() || capacity < bytes.len() {
@@ -202,7 +298,6 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
     }
     // SAFETY: the caller guarantees `out` has `capacity` writable bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
-    set_error("infinity/ok");
     OK
 }
 
@@ -210,7 +305,11 @@ unsafe fn write_output(bytes: &[u8], out: *mut u8, out_len: *mut usize) -> i32 {
 ///
 /// `CStr::from_ptr` scans until a NUL with no bound; an unterminated name would
 /// read past the caller's buffer. This walks at most the cap and stops at the
-/// first NUL, so a hostile string is refused instead of read.
+/// first NUL. The cap bounds the SCAN, not the caller's allocation: a short
+/// unterminated buffer is still read up to 4096 bytes past its end before it
+/// is refused, so the caller MUST provide a NUL-terminated string.
+/// Prefer `active_infinity_from_active_with_name_len`, which takes the name
+/// length and never reads past it.
 unsafe fn bounded_name<'a>(name: *const c_char) -> Option<&'a CStr> {
     let mut length = 0usize;
     // The cap counts name bytes; the terminator sits at index `MAX_NAME_BYTES`
@@ -339,9 +438,18 @@ fn alloc_tagged(len: usize) -> (*mut u8, u64) {
     let Ok(layout) = Layout::from_size_align(total, ALLOC_ALIGN) else {
         return (ptr::null_mut(), 0);
     };
+    // Reserve BEFORE allocating: the count and byte ceilings are checked
+    // atomically with the commit, so N concurrent callers each requesting
+    // 1 GiB cannot all allocate before any is refused (R2-INF-FFI-03,
+    // second facet). A failed reservation returns null without touching
+    // `last_error`, like every other `alloc` refusal.
+    if !reserve_live(len) {
+        return (ptr::null_mut(), 0);
+    }
     // SAFETY: `total` is non-zero and the layout is valid for the allocator.
     let base = unsafe { std::alloc::alloc_zeroed(layout) };
     if base.is_null() {
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     }
     let generation = next_generation();
@@ -356,20 +464,15 @@ fn alloc_tagged(len: usize) -> (*mut u8, u64) {
     let Some(mut live) = live_allocations() else {
         // SAFETY: `base` came from `alloc_zeroed` with this layout.
         unsafe { std::alloc::dealloc(base, layout) };
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     };
-    if live.len() >= MAX_LIVE_ALLOCATIONS {
-        // One tenant's allocation storm must not exhaust memory for every
-        // caller in the process (cross-cutting pass 3, #1).
-        // SAFETY: `base` came from `alloc_zeroed` with this layout.
-        unsafe { std::alloc::dealloc(base, layout) };
-        return (ptr::null_mut(), 0);
-    }
     if live.insert(pointer as usize, generation).is_some() {
         // A fresh allocation cannot alias a live one; fail closed rather than
         // hand out two names for one buffer.
         // SAFETY: `base` came from `alloc_zeroed` with this layout.
         unsafe { std::alloc::dealloc(base, layout) };
+        unreserve_live(len);
         return (ptr::null_mut(), 0);
     }
     (pointer, generation)
@@ -444,6 +547,10 @@ fn free_tagged(ptr: *mut u8, len: usize) {
     unsafe { ptr::write_bytes(base, 0, ALLOC_HEADER) };
     // SAFETY: `base` came from `alloc_zeroed` with exactly this layout.
     unsafe { std::alloc::dealloc(base, layout) };
+    // The buffer is gone: release its reservation. Only the success path
+    // unreserves -- every refused free above returns early, so a buffer
+    // that stays live keeps its bytes counted (R2-INF-FFI-03).
+    unreserve_live(len);
 }
 
 /// Release a buffer from [`active_infinity_alloc_gen`], generationally.
@@ -518,6 +625,10 @@ fn free_gen_tagged(ptr: *mut u8, len: usize, generation: u64) -> i32 {
     unsafe { ptr::write_bytes(base, 0, ALLOC_HEADER) };
     // SAFETY: `base` came from `alloc_zeroed` with exactly this layout.
     unsafe { std::alloc::dealloc(base, layout) };
+    // The buffer is gone: release its reservation. Only the success path
+    // unreserves -- every refused free above returns `INVALID` early, so a
+    // buffer that stays live keeps its bytes counted (R2-INF-FFI-03).
+    unreserve_live(len);
     OK
 }
 
@@ -541,10 +652,7 @@ pub unsafe extern "C" fn active_infinity_validate(ptr: *const u8, len: usize) ->
             return INVALID;
         };
         match validate(bytes) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -572,10 +680,7 @@ pub unsafe extern "C" fn active_infinity_validate_canonical(ptr: *const u8, len:
             return INVALID;
         };
         match validate_canonical(bytes, active_infinity::Limits::default()) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -655,6 +760,13 @@ fn limits_from_ffi(limits: &ActiveInfinityLimits) -> Limits {
         // the struct, the C header and every polyglot driver is INF-FFI-02
         // follow-up work (the same split INF-01 used for max_decoded_bytes).
         max_working_bytes: Limits::default().max_working_bytes,
+        // R2-INF-LAY-01 round 2 (LAY-01-F1): the FFI struct likewise has no
+        // `max_extension_bytes` / `max_extension_payload_bytes` fields yet
+        // (ABI unchanged by design), so FFI callers get the default 64 MiB
+        // extension ceilings. Wiring them through is the same INF-FFI-02
+        // follow-up split as `max_working_bytes` above.
+        max_extension_bytes: Limits::default().max_extension_bytes,
+        max_extension_payload_bytes: Limits::default().max_extension_payload_bytes,
     }
 }
 
@@ -720,7 +832,6 @@ pub unsafe extern "C" fn active_infinity_limits_default(limits: *mut ActiveInfin
         unsafe {
             *limits = limits_to_ffi(&Limits::default());
         }
-        set_error("infinity/ok");
         OK
     })
 }
@@ -754,10 +865,7 @@ pub unsafe extern "C" fn active_infinity_validate_with_limits(
         // SAFETY: forwarded caller contract.
         let limits = unsafe { limits_or_default(limits) };
         match validate_canonical(bytes, limits) {
-            Ok(_) => {
-                set_error("infinity/ok");
-                OK
-            }
+            Ok(_) => OK,
             Err(error) => {
                 set_error(error.code());
                 INVALID
@@ -805,7 +913,7 @@ pub unsafe extern "C" fn active_infinity_decode_with_limits(
             ..DecodeOpts::default()
         };
         match decode_with(bytes, lenient)
-            .and_then(|module| encode(&module))
+            .and_then(|module| encode_with_limits(&module, limits))
             .and_then(|canonical| validate_canonical(&canonical, limits).map(|_| canonical))
         {
             // SAFETY: forwarded caller contract for `out`/`out_len`.
@@ -848,7 +956,6 @@ pub unsafe extern "C" fn active_infinity_content_hash(
             Ok(hash) => {
                 // SAFETY: the caller guarantees 32 writable bytes.
                 unsafe { std::ptr::copy_nonoverlapping(hash.as_ptr(), out32, 32) };
-                set_error("infinity/ok");
                 OK
             }
             Err(error) => {
@@ -910,13 +1017,34 @@ pub unsafe extern "C" fn active_infinity_reencode(
     })
 }
 
+/// Shared tail of both `from_active` symbols: compile already-validated
+/// text under an already-validated name and write the image out.
+/// The caller has already checked the source and the name and turned
+/// them into `&str`s; codec errors are reported via `set_error`.
+unsafe fn compile_and_write(text: &str, name: &str, out: *mut u8, out_len: *mut usize) -> i32 {
+    match active_infinity::interop::from_active_source(text, name)
+        .and_then(|module| encode(&module))
+    {
+        // SAFETY: forwarded caller contract.
+        Ok(image) => unsafe { write_output(&image, out, out_len) },
+        Err(error) => {
+            set_error(error.code());
+            INVALID
+        }
+    }
+}
+
 /// Compile Active text into a canonical AINF image.
 ///
 /// `name` is the module name (a NUL-terminated UTF-8 string); it is used for
 /// diagnostics and provenance, never for the hash.
 ///
 /// # Safety
-/// `source`/`source_len` describe UTF-8 bytes; `name` is NUL-terminated;
+/// `source`/`source_len` describe UTF-8 bytes; `name` MUST be NUL-terminated:
+/// an unterminated name is undefined behaviour that may crash the process --
+/// the scan reads up to 4096 bytes past a short unterminated buffer before
+/// refusing it. Prefer `active_infinity_from_active_with_name_len`, which
+/// takes the name length and never reads past it.
 /// `out`/`out_len` follow the calling convention.
 #[no_mangle]
 pub unsafe extern "C" fn active_infinity_from_active(
@@ -956,16 +1084,77 @@ pub unsafe extern "C" fn active_infinity_from_active(
             set_error("infinity/utf8");
             return INVALID;
         };
-        match active_infinity::interop::from_active_source(text, name)
-            .and_then(|module| encode(&module))
-        {
-            // SAFETY: forwarded caller contract.
-            Ok(image) => unsafe { write_output(&image, out, out_len) },
-            Err(error) => {
-                set_error(error.code());
-                INVALID
-            }
+        // SAFETY: forwarded caller contract.
+        unsafe { compile_and_write(text, name, out, out_len) }
+    })
+}
+
+/// Compile Active text into a canonical AINF image, with an explicit name length.
+///
+/// `name` points to `name_len` bytes of a UTF-8 module name; at most
+/// `name_len` bytes are ever read. The name must contain a NUL within those
+/// `name_len` bytes: the name is the bytes before the first NUL, and bytes
+/// after the NUL within `name_len` are ignored (C-string semantics). A name
+/// longer than `MAX_NAME_BYTES` bytes, or with no NUL within `name_len`, is
+/// refused with -1 / `infinity/name-too-long`. Unlike
+/// `active_infinity_from_active`, this symbol never scans past `name_len`,
+/// so a short unterminated name cannot crash the host.
+///
+/// # Safety
+/// `source`/`source_len` describe UTF-8 bytes; `name` points to `name_len`
+/// readable bytes; `out`/`out_len` follow the calling convention.
+#[no_mangle]
+pub unsafe extern "C" fn active_infinity_from_active_with_name_len(
+    source: *const u8,
+    source_len: usize,
+    name: *const c_char,
+    name_len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guarded(|| {
+        // Check the declared length before building a slice from it: the cap is
+        // what keeps a hostile length from reaching `from_raw_parts`.
+        if source_len > MAX_SOURCE_BYTES {
+            set_error("infinity/limit");
+            return INVALID;
         }
+        // SAFETY: forwarded caller contract.
+        let Some(bytes) = (unsafe { input(source, source_len) }) else {
+            set_error("infinity/null-input");
+            return INVALID;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            set_error("infinity/utf8");
+            return INVALID;
+        };
+        if name.is_null() {
+            set_error("infinity/null-name");
+            return INVALID;
+        }
+        // Check the declared name length BEFORE building a slice from it,
+        // mirroring the source_len pattern above: the cap is what keeps a
+        // hostile length from reaching `from_raw_parts`, and the scan below
+        // is bounded by the caller's own length, never by the cap alone.
+        if name_len > MAX_NAME_BYTES {
+            set_error("infinity/name-too-long");
+            return INVALID;
+        }
+        // SAFETY: the caller guarantees `name` points to `name_len`
+        // readable bytes, and `name_len` is at most MAX_NAME_BYTES.
+        let raw = unsafe { slice::from_raw_parts(name.cast::<u8>(), name_len) };
+        // The name is the bytes before the first NUL within `name_len`;
+        // bytes after the NUL are ignored. No NUL means no name at all.
+        let Some(nul) = raw.iter().position(|&b| b == 0) else {
+            set_error("infinity/name-too-long");
+            return INVALID;
+        };
+        let Ok(name) = std::str::from_utf8(&raw[..nul]) else {
+            set_error("infinity/utf8");
+            return INVALID;
+        };
+        // SAFETY: forwarded caller contract.
+        unsafe { compile_and_write(text, name, out, out_len) }
     })
 }
 
@@ -1079,3 +1268,35 @@ mod wasm_random {
 #[cfg(all(windows, fuzzing))]
 #[no_mangle]
 pub extern "C" fn active_infinity_ffi_main_shim() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R2-INF-LAY-01 round 2 (LAY-01-F1, High): `limits_from_ffi` omitted
+    /// `max_extension_bytes` / `max_extension_payload_bytes`, so the FFI
+    /// crate did not compile (E0063). The FFI struct carries no such fields
+    /// (ABI unchanged by design), so the converter must carry both at their
+    /// `Limits::default()` values (64 MiB each).
+    #[test]
+    fn limits_from_ffi_carries_the_new_extension_caps_at_default() {
+        // SAFETY: the export writes every field of the struct.
+        let mut ffi = std::mem::MaybeUninit::<ActiveInfinityLimits>::uninit();
+        let status = unsafe { active_infinity_limits_default(ffi.as_mut_ptr()) };
+        assert_eq!(status, 0);
+        let mut ffi = unsafe { ffi.assume_init() };
+        // A pass-through field with a distinctive value proves the
+        // converter copies the FFI struct, not the defaults.
+        ffi.max_nodes = 12345;
+        let limits = limits_from_ffi(&ffi);
+        assert_eq!(limits.max_nodes, 12345);
+        assert_eq!(
+            limits.max_extension_bytes,
+            Limits::default().max_extension_bytes
+        );
+        assert_eq!(
+            limits.max_extension_payload_bytes,
+            Limits::default().max_extension_payload_bytes
+        );
+    }
+}

@@ -21,10 +21,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use active_infinity::stream::{encode_stream, Frame, FrameKind};
+use active_infinity::stream::{encode_stream, Frame, FrameKind, FRAME_HEADER_SIZE};
 use active_infinity::{
-    encode, hash_image, validate, AnnotationKind, DecodeOpts, InfinityModule, Inode, ProvEntry,
-    ProvValue, Provenance, SchemaFieldSpec, Section, TypeSpec, UnitTag,
+    encode, hash_image, validate, AnnotationKind, BinOp, Constraint, DecodeOpts, InfinityModule,
+    Inode, InterpPart, PatchOp, ProvEntry, ProvValue, Provenance, SchemaFieldSpec, Section,
+    SemanticTag, TypeSpec, UnOp, UnitTag,
 };
 
 const HEADER_SIZE: usize = active_infinity::HEADER_SIZE;
@@ -44,7 +45,10 @@ fn fixture() -> InfinityModule {
         let number = module.push(Inode::Int(7));
         module.push(Inode::Quantity {
             value: number,
-            unit: UnitTag::Named("widgets".into()),
+            // "sdigits" sorts between "schema" and "secret" in the heap, so
+            // patching it to "seconds" below keeps the heap sorted — the
+            // validator refuses an unsorted heap before it reaches the units.
+            unit: UnitTag::Named("sdigits".into()),
         })
     };
     let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from(
@@ -86,6 +90,106 @@ fn fixture() -> InfinityModule {
             value: ProvValue::Text("conformance".into()),
         }],
     }));
+    module
+}
+
+/// Every `Inode` kind in one module: the `kinds.ainf` valid vector.
+///
+/// Built by the same fixture as `every_node_kind_round_trips` in
+/// `tests/unit_tests.rs` (same nodes, same values), so the checked-in
+/// canonical bytes pin all 25 kinds — R2-INF-CF-02 (c). Before this
+/// vector, 15 kinds (including `Blob`, `Ref`, `Interpolate`, `Binary`,
+/// `Constrained`) had no checked-in canonical bytes at all.
+fn kinds() -> InfinityModule {
+    let mut module = InfinityModule::new();
+    let mut ids = vec![
+        module.push(Inode::Null),
+        module.push(Inode::Bool(false)),
+        module.push(Inode::Int(-42)),
+        module.push(Inode::Float(2.5)),
+        module.push(Inode::Str("text".into())),
+        module.push(Inode::DurationMs(1500)),
+    ];
+    let value = module.push(Inode::Int(7));
+    ids.push(module.push(Inode::Quantity {
+        value,
+        unit: UnitTag::Named("widgets".into()),
+    }));
+    let element = module.push(Inode::Int(1));
+    ids.push(module.push(Inode::Array {
+        elements: vec![element, element],
+    }));
+    let field = module.push(Inode::Str("k".into()));
+    ids.push(module.push(Inode::Table {
+        fields: vec![("k".into(), field)],
+    }));
+    ids.push(module.push(Inode::Secret(active_infinity::SecretBytes::from("hunter2"))));
+    ids.push(module.push(Inode::SecretRef { locator: value }));
+    ids.push(module.push(Inode::Ref(value)));
+    ids.push(module.push(Inode::Env {
+        name: "HOME".into(),
+        default: Some(value),
+    }));
+    ids.push(module.push(Inode::Ident("unresolved".into())));
+    ids.push(module.push(Inode::Interpolate {
+        parts: vec![InterpPart::Literal("v=".into()), InterpPart::Expr(value)],
+    }));
+    ids.push(module.push(Inode::Binary {
+        op: BinOp::Add,
+        lhs: value,
+        rhs: element,
+    }));
+    ids.push(module.push(Inode::Unary {
+        op: UnOp::Neg,
+        expr: value,
+    }));
+    ids.push(module.push(Inode::Constrained {
+        target: value,
+        constraint: Constraint::MinMax {
+            min: Some(0),
+            max: Some(10),
+        },
+    }));
+    ids.push(module.push(Inode::Patch(PatchOp::Set {
+        path: "a.b".into(),
+        value,
+    })));
+    ids.push(module.push(Inode::SchemaField(SchemaFieldSpec {
+        typ: TypeSpec::Enum(vec!["a".into(), "b".into()]),
+        min: Some(value),
+        max: None,
+        min_len: None,
+        max_len: None,
+        pattern: None,
+        default: Some(value),
+        deprecated: Some("use b".into()),
+    })));
+    ids.push(module.push(Inode::SchemaTable {
+        fields: vec![("k".into(), field)],
+        closed: true,
+    }));
+    ids.push(module.push(Inode::SchemaArray { element: value }));
+    ids.push(module.push(Inode::Semantic {
+        tag: SemanticTag::Prompt,
+        inner: field,
+    }));
+    ids.push(module.push(Inode::ContentAddressed {
+        media_type: field,
+        data: value,
+    }));
+    let payload = b"payload".to_vec();
+    let hash = *blake3::hash(&payload).as_bytes();
+    ids.push(module.push(Inode::Blob {
+        hash,
+        size: payload.len() as u64,
+        tainted: false,
+        media_type: "text/plain".into(),
+        payload: Some(payload),
+    }));
+    let root = module.push(Inode::Array {
+        elements: ids.clone(),
+    });
+    module.set_root(Some(root));
     module
 }
 
@@ -312,6 +416,7 @@ fn main() {
         ("simple", simple()),
         ("full", fixture()),
         ("extensions", with_extensions()),
+        ("kinds", kinds()),
     ]
     .into_iter()
     .collect();
@@ -459,6 +564,30 @@ fn main() {
     patch_u32(&mut unit_ref, node_field_offset(&base, quantity, 8), 9_999);
     fix_hash(&mut unit_ref);
     push("unit_ref", "infinity/unit-ref", unit_ref, "");
+
+    // A named unit that spells a built-in: the heap patch keeps the image
+    // structurally identical (same 7-byte length) and only the name changes.
+    // INF-UNIT-03 §4.7: the wire validator refuses it as `infinity/unit-ref`.
+    let mut named_builtin_collision = base.clone();
+    let positions: Vec<_> = named_builtin_collision
+        .windows(b"sdigits".len())
+        .enumerate()
+        .filter(|(_, w)| *w == b"sdigits")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "the fixture heap must hold exactly one copy of the unit name"
+    );
+    named_builtin_collision[positions[0]..positions[0] + 7].copy_from_slice(b"seconds");
+    fix_hash(&mut named_builtin_collision);
+    push(
+        "named_builtin_collision",
+        "infinity/unit-ref",
+        named_builtin_collision,
+        "",
+    );
 
     let mut bad_type = base.clone();
     let schema = find_node(&base, |node| matches!(node, Inode::SchemaField(_)));
@@ -708,6 +837,23 @@ fn main() {
     let state = vec![Frame::new(FrameKind::End, 0, end_payload.clone())];
     stream_vectors.push(("state", "infinity/stream-state", serialize_frames(&state)));
 
+    // A frame payload byte flipped *after* serialisation, so the stored
+    // frame checksum no longer matches the payload: `infinity/stream-checksum`.
+    // The twin of the `hash` vector below, which flips a byte *before*
+    // serialisation (`to_bytes` recomputes the frame checksum, so only the
+    // reassembled-module hash at `End` disagrees).
+    let mut frame_checksum = valid_stream.clone();
+    let mut offset = 0usize;
+    for frame in &frames {
+        let frame_len = frame.to_bytes().len();
+        if !frame.payload.is_empty() {
+            frame_checksum[offset + FRAME_HEADER_SIZE] ^= 0xff;
+            break;
+        }
+        offset += frame_len;
+    }
+    stream_vectors.push(("frame_checksum", "infinity/stream-checksum", frame_checksum));
+
     // The end frame's digest disagrees with the reassembled image.
     let mut bad_hash_frames = frames.clone();
     let last = bad_hash_frames.len() - 1;
@@ -716,6 +862,22 @@ fn main() {
         "hash",
         "infinity/stream-hash",
         serialize_frames(&bad_hash_frames),
+    ));
+
+    // The end frame's declared size disagrees with the reassembled image.
+    // The twin of the `hash` vector above: the size is checked BEFORE the
+    // hash (`src/stream.rs`), under the same `infinity/stream-hash` code --
+    // a distinct size fault would be a one-bit oracle over the receiver's
+    // exact image size (`docs/spec/streaming.md`). The `End` payload is
+    // 32 digest bytes then the size as a little-endian u64, so byte 32 is
+    // the size low byte; flipping it changes the declared size.
+    let mut bad_size_frames = frames.clone();
+    let last = bad_size_frames.len() - 1;
+    bad_size_frames[last].payload[32] ^= 0xff;
+    stream_vectors.push((
+        "end_size",
+        "infinity/stream-hash",
+        serialize_frames(&bad_size_frames),
     ));
 
     // A delta frame after a completed generation whose payload has trailing

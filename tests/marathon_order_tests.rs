@@ -62,10 +62,15 @@ fn distinct_secret_subjects_are_order_independent() {
             let id = module.push(Inode::Secret(text.into()));
             ids.insert(text, id);
         }
+        // R2-INF-CANON-02 rework 2 F4: the fields are named `a`/`b` and
+        // the secrets stay VALUES, so the module encodes and the two-secret
+        // tie-break is exercised again. Field names equal to the secrets
+        // would refuse the encode; the equality-refusal cases live in
+        // `tests/r2_inf_canon_02_tests.rs`.
         let root = module.push(Inode::Table {
             fields: vec![
-                ("alpha".to_string(), ids["alpha"]),
-                ("bravo".to_string(), ids["bravo"]),
+                ("a".to_string(), ids["alpha"]),
+                ("b".to_string(), ids["bravo"]),
             ],
         });
         module.set_root(Some(root));

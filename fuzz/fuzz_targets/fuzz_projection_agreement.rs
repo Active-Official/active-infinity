@@ -89,7 +89,9 @@ fuzz_target!(|data: &[u8]| {
         "JSON projection of a cycle"
     );
     assert_eq!(
-        to_protobuf(&cyclic).expect_err("a cycle must be refused").code(),
+        to_protobuf(&cyclic)
+            .expect_err("a cycle must be refused")
+            .code(),
         "infinity/cycle",
         "protobuf projection of a cycle"
     );

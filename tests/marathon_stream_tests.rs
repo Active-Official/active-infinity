@@ -127,15 +127,83 @@ fn a_refused_delta_restores_the_decoded_byte_charge() {
 }
 
 #[test]
-fn a_fragment_without_a_root_is_refused() {
+fn a_rootless_fragment_places_its_first_node() {
+    // Spec section 3: a fragment's node 0 (its root, or its first node when
+    // rootless) is the payload. A rootless fragment therefore places its
+    // first node; it is not refused: the target takes the node-0 content.
+    // The decoded base is root-first (canonical order), so the target is
+    // resolved by content, not assumed to be NodeId(0): NodeId(0) is the
+    // root table itself.
     let base = base_module();
+    let target = base
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Str(text) if text.as_str() == "gateway"))
+        .map(|index| NodeId(index as u32))
+        .expect("the base holds the gateway name node");
     let mut fragment = InfinityModule::new();
     let _leaf = fragment.push(Inode::Int(7));
+    let ops = vec![DeltaOp::PutNode {
+        target,
+        fragment: Box::new(fragment),
+    }];
+    let out = apply_delta(&base, &ops).expect("a rootless fragment places its first node");
+    // The target was the root table's "name" field (Str("gateway")); it now
+    // holds the fragment's node 0 (Int(7)), and the old content is gone.
+    let placed = out
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Int(7)))
+        .expect("the target holds the fragment's first node");
+    let placed = NodeId(placed as u32);
+    let port = out
+        .nodes()
+        .iter()
+        .position(|node| matches!(node, Inode::Int(8080)))
+        .map(|index| NodeId(index as u32))
+        .expect("the port node survives");
+    assert!(
+        matches!(
+            out.get(out.root().expect("root")),
+            Some(Inode::Table { fields })
+                if fields.iter().any(|(name, id)| name.as_str() == "name" && *id == placed)
+        ),
+        "the root table's name field points at the placed node"
+    );
+    assert!(
+        matches!(
+            out.get(out.root().expect("root")),
+            Some(Inode::Table { fields })
+                if fields.iter().any(|(name, id)| name.as_str() == "port" && *id == port)
+        ),
+        "the root table's port field is untouched"
+    );
+    assert!(
+        !out.nodes()
+            .iter()
+            .any(|node| matches!(node, Inode::Str(text) if text.as_str() == "gateway")),
+        "the old target content is gone, not duplicated"
+    );
+    assert_eq!(
+        out.node_count(),
+        3,
+        "the imported copy is pruned after the move"
+    );
+    let image = encode(&out).expect("encode");
+    active_infinity::validate(&image).expect("validate");
+}
+
+#[test]
+fn an_empty_fragment_is_refused() {
+    // A fragment with no nodes at all has no payload (no node 0 to fall back
+    // to) and is still refused at the merge boundary.
+    let base = base_module();
+    let fragment = InfinityModule::new();
     let ops = vec![DeltaOp::PutNode {
         target: NodeId(0),
         fragment: Box::new(fragment),
     }];
-    let error = apply_delta(&base, &ops).expect_err("a rootless fragment cannot be placed");
+    let error = apply_delta(&base, &ops).expect_err("an empty fragment cannot be placed");
     assert_eq!(error.code(), "infinity/stream-delta", "{error:?}");
 }
 
@@ -276,6 +344,192 @@ fn a_failed_incremental_end_keeps_its_pending_deltas() {
     );
 }
 
+/// R2-INF-STR-02: a delta generation whose `End` fails at apply (a `PutNode`
+/// whose target does not exist) used to poison the decoder: the bad ops stayed
+/// pending forever, every later `End` re-ran apply from the poisoned first op
+/// and failed the same way, and `finish()` refused with
+/// `StreamUnterminated`. The failed generation's pending ops are now
+/// discarded, so a fresh `Delta`+`End` proceeds on the same decoder and the
+/// base module is untouched. (A wrong-hash `End` still keeps its pending ops
+/// for a corrected retry — see
+/// `a_failed_incremental_end_keeps_its_pending_deltas`.)
+#[test]
+fn a_failed_apply_end_discards_its_pending_deltas() {
+    let base = base_module();
+    let frames = encode_stream(&base, 4096).expect("frames");
+    let n = frames.len() as u64;
+
+    // A valid fragment, but a target node that does not exist in the base.
+    // The encoder refuses to build this generation (`push_delta` applies the
+    // ops first), so the Delta frame is hand-built from the wire layout:
+    // op count, then one PutNode (tag 1, target u32, fragment length u32,
+    // fragment image).
+    let mut fragment = InfinityModule::new();
+    let leaf = fragment.push(Inode::Int(7));
+    fragment.set_root(Some(leaf));
+    let fragment_image = encode(&fragment).expect("fragment image");
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&1u32.to_le_bytes());
+    bad_payload.push(1); // PutNode
+    bad_payload.extend_from_slice(&9999u32.to_le_bytes()); // no such target
+    bad_payload.extend_from_slice(&(fragment_image.len() as u32).to_le_bytes());
+    bad_payload.extend_from_slice(&fragment_image);
+    let bad_delta = Frame::new(FrameKind::Delta, n, bad_payload);
+    // The End payload is never read: apply fails before the size/hash checks.
+    let bad_end = Frame::new(FrameKind::End, n + 1, vec![0u8; 40]);
+
+    let mut decoder = StreamDecoder::new();
+    for frame in &frames {
+        decoder.push(frame).expect("base frame");
+    }
+    decoder
+        .push(&bad_delta)
+        .expect("the bad delta frame decodes fine");
+    let error = decoder
+        .push(&bad_end)
+        .expect_err("apply must fail: target missing");
+    assert_eq!(error.code(), "infinity/stream-delta", "{error}");
+
+    // A fresh, valid generation on the SAME decoder must now succeed: the
+    // poisoned ops are gone, the base module is untouched, and finish()
+    // closes the stream.
+    let ops = vec![DeltaOp::SetBinding {
+        name: "recovered".to_string(),
+        node: NodeId(0),
+    }];
+    let mut encoder = StreamEncoder::new(&base, 4096).expect("encoder");
+    encoder.push_delta(&base, &ops).expect("delta");
+    let delta_frames = encoder.frames();
+    let good_delta = delta_frames[n as usize].clone();
+    let good_end = delta_frames[n as usize + 1].clone();
+    assert_eq!(good_delta.kind, FrameKind::Delta);
+    assert_eq!(good_end.kind, FrameKind::End);
+    // Re-sequence behind the failed End: push() rolled the expected sequence
+    // back to n + 1 when the End failed.
+    let good_delta = Frame::new(FrameKind::Delta, n + 1, good_delta.payload.clone());
+    let good_end = Frame::new(FrameKind::End, n + 2, good_end.payload.clone());
+    decoder
+        .push(&good_delta)
+        .expect("a fresh delta is accepted");
+    decoder
+        .push(&good_end)
+        .expect("the fresh End applies on the same decoder");
+    let streamed = decoder.finish().expect("finish");
+    let expected = apply_delta(&base, &ops).expect("apply");
+    assert_eq!(streamed.image, encode(&expected).expect("encode"));
+    assert!(
+        streamed
+            .module
+            .bindings()
+            .iter()
+            .any(|(name, _)| name == "recovered"),
+        "the recovered generation's binding is present"
+    );
+}
+
+/// R2-INF-STR-02 round 2: the round-1 fix cleared the failed generation's
+/// pending ops and byte accounting in the apply-failure arm, but `push()`'s
+/// outer error rollback restored both byte counters to their failed-generation
+/// values, leaving no pending ops while retaining their accounting. A later
+/// valid `Delta` then failed with `infinity/limit` under tight limits, and
+/// refused frames preserved the stale snapshots, so the decoder could never
+/// take a live update without being recreated. The outer rollback now
+/// preserves the zeroed counters on the intentional-consumption path (the
+/// sequence/frame counters are still restored, and wrong-hash / ordinary
+/// frame failures still restore the full snapshot — see
+/// `a_failed_incremental_end_keeps_its_pending_deltas`).
+///
+/// The limits are tuned so the retry fits ONLY when BOTH counters are zero
+/// (measured 2026-12-03 against this tree: base image 416, bad `PutNode`
+/// payload 277, its decoded charge 136, `size_of::<DeltaOp>()` 144, retry
+/// `PutNode` payload 277, its decoded charge 136). With
+/// `max_total_bytes = 512`: the base fits (floor 416); the bad `Delta` fits
+/// (pre-check 144+277=421, post-check 136+277=413); the zeroed retry fits
+/// (pre 144, post 413); stale decoded bytes alone break the retry
+/// (pre-check 144+277+136=557, post-check 272+277=549); stale delta bytes
+/// alone break it (pre-check 144+277+277=698, post-check 136+554=690). The
+/// `pending_decoded_bytes` assertion covers the decoded counter directly;
+/// the retry covers `pending_delta_bytes`, which has no public accessor.
+#[test]
+fn a_failed_apply_end_zeroes_its_byte_accounting() {
+    let base = base_module();
+    let frames = encode_stream(&base, 4096).expect("frames");
+    let n = frames.len() as u64;
+
+    // Same bad generation as the round-1 test: a valid fragment, but a
+    // target node that does not exist in the base.
+    let mut fragment = InfinityModule::new();
+    let leaf = fragment.push(Inode::Int(7));
+    fragment.set_root(Some(leaf));
+    let fragment_image = encode(&fragment).expect("fragment image");
+    let mut bad_payload = Vec::new();
+    bad_payload.extend_from_slice(&1u32.to_le_bytes());
+    bad_payload.push(1); // PutNode
+    bad_payload.extend_from_slice(&9999u32.to_le_bytes()); // no such target
+    bad_payload.extend_from_slice(&(fragment_image.len() as u32).to_le_bytes());
+    bad_payload.extend_from_slice(&fragment_image);
+    let bad_delta = Frame::new(FrameKind::Delta, n, bad_payload);
+    // The End payload is never read: apply fails before the size/hash checks.
+    let bad_end = Frame::new(FrameKind::End, n + 1, vec![0u8; 40]);
+
+    // The retry reuses the same fragment against a target that EXISTS, so
+    // the only difference from the bad generation is the target node.
+    let ops = vec![DeltaOp::PutNode {
+        target: NodeId(0),
+        fragment: Box::new(fragment),
+    }];
+    let mut encoder = StreamEncoder::new(&base, 4096).expect("encoder");
+    encoder.push_delta(&base, &ops).expect("delta");
+    let delta_frames = encoder.frames();
+    let good_delta = delta_frames[n as usize].clone();
+    let good_end = delta_frames[n as usize + 1].clone();
+    assert_eq!(good_delta.kind, FrameKind::Delta);
+    assert_eq!(good_end.kind, FrameKind::End);
+
+    let limits = active_infinity::Limits {
+        max_total_bytes: 512,
+        ..active_infinity::Limits::default()
+    };
+    let mut decoder = StreamDecoder::new().with_limits(limits);
+    for frame in &frames {
+        decoder.push(frame).expect("base frame");
+    }
+    decoder
+        .push(&bad_delta)
+        .expect("the bad delta frame decodes fine");
+    let error = decoder
+        .push(&bad_end)
+        .expect_err("apply must fail: target missing");
+    assert_eq!(error.code(), "infinity/stream-delta", "{error}");
+
+    // The reviewer's missing assertion: immediately after the failed apply,
+    // the decoded-byte accounting is zero — the failed generation consumed it.
+    assert_eq!(
+        decoder.pending_decoded_bytes(),
+        0,
+        "a failed apply left stale decoded-byte accounting behind"
+    );
+
+    // And a fresh, valid generation on the SAME decoder must now succeed
+    // under these limits: it fits only when BOTH byte counters are zero, so
+    // this also proves pending_delta_bytes (which has no public accessor).
+    // Re-sequence behind the failed End: push() rolled the expected sequence
+    // back to n + 1 when the End failed.
+    let good_delta = Frame::new(FrameKind::Delta, n + 1, good_delta.payload.clone());
+    let good_end = Frame::new(FrameKind::End, n + 2, good_end.payload.clone());
+    decoder
+        .push(&good_delta)
+        .expect("a fresh delta is accepted");
+    decoder
+        .push(&good_end)
+        .expect("the fresh End applies on the same decoder");
+    let streamed = decoder.finish().expect("finish");
+    assert!(
+        matches!(streamed.module.nodes()[0], Inode::Int(7)),
+        "the recovered generation replaced node 0 with the fragment root"
+    );
+}
+
 #[test]
 fn a_dangling_annotation_expression_is_a_stream_delta() {
     let base = base_module();
@@ -385,8 +639,15 @@ fn a_complete_frame_with_a_wrong_payload_length_is_a_payload_fault() {
 /// their Debug output must be a summary.
 #[test]
 fn the_stream_debug_forms_do_not_print_payload_bytes() {
+    // R2-INF-CANON-02, Option A: a plain `Str` value equal to a secret is
+    // refused at encode like a label is (the same public-heap leak), so
+    // the streaming fixture keeps the secret bytes in the image with a
+    // value that is NOT the secret -- "probe" still starts with the same
+    // bytes, so a Debug form that printed payload bytes would still trip
+    // the assertion below. The old equal-value fixture is refused --
+    // pinned by `a_stream_value_equal_to_a_secret_is_refused` below.
     let mut module = InfinityModule::new();
-    let value = module.push(Inode::Str("prob".into()));
+    let value = module.push(Inode::Str("probe".into()));
     let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from("prob")));
     let root = module.push(Inode::Table {
         fields: vec![("v".into(), value), ("s".into(), secret)],
@@ -410,6 +671,24 @@ fn the_stream_debug_forms_do_not_print_payload_bytes() {
     let text = format!("{streamed:?}");
     assert!(!text.contains("112, 114, 111, 98"), "image leaked: {text}");
     assert!(text.contains("image_len"), "{text}");
+}
+
+/// A plain `Str` value equal to a secret is refused at encode, like a
+/// label is: the value would land verbatim in the public string heap.
+/// (R2-INF-CANON-02; the probe in the implementation record shows the
+/// heap check cannot scope to labels only without leaving this leak open.)
+#[test]
+fn a_stream_value_equal_to_a_secret_is_refused() {
+    let mut module = InfinityModule::new();
+    let value = module.push(Inode::Str("prob".into()));
+    let secret = module.push(Inode::Secret(active_infinity::SecretBytes::from("prob")));
+    let root = module.push(Inode::Table {
+        fields: vec![("v".into(), value), ("s".into(), secret)],
+    });
+    module.set_root(Some(root));
+    let error = encode_stream(&module, 64).expect_err("a Str value equal to a secret is refused");
+    assert_eq!(error.code(), "infinity/encode", "{error}");
+    assert!(error.to_string().contains("secret"), "{error}");
 }
 
 /// One caller-supplied chunk is bounded before it is copied into the frame

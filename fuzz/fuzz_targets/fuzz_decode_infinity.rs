@@ -53,7 +53,10 @@ fuzz_target!(|data: &[u8]| {
         },
     );
     if validate_canonical(data, Limits::default()).is_ok() {
-        assert!(strict.is_ok(), "a canonical image decodes under strict options");
+        assert!(
+            strict.is_ok(),
+            "a canonical image decodes under strict options"
+        );
     } else {
         assert_eq!(
             strict.expect_err("a non-canonical image is refused").code(),

@@ -36,7 +36,7 @@ Without `--output`, commands that emit bytes write to stdout.
 | `validate` | Fail-closed validation; prints node and byte counts on success. |
 | `hash` | Blake3 content hash over the canonical image, 64 hex characters. |
 | `stream` | Reassemble an AINS stream and print the image hash. |
-| `store put` / `store get` | Content-addressed local store (default root `.active-store`). `put` prints the hash; `get --verify` requires a valid envelope and `--key` pins the signer. |
+| `store put` / `store get` | Content-addressed local store (default root `.active-store`). `put` prints the hash; `get --verify` requires a valid envelope and `--key` pins the signer. Without `--key`, `--verify` proves only that the envelope is self-consistent with its own key, not who signed it (an unpinned verification prints a note on stderr saying so). |
 | `dict train` | Train a zstd dictionary from representative images or frames. |
 | `dict apply` | Compress with a dictionary, or decompress with `--decompress` and an output ceiling. |
 | `proof issue` | Write a JSON sidecar: hash, size, counts, secret count, dialect and an optional companion-schema hash. |
@@ -53,6 +53,7 @@ Without `--output`, commands that emit bytes write to stdout.
 | `0` | Success. |
 | `1` | Validation, verification, codec or I/O failure. Codec and verification failures start with the stable `infinity/...` code; I/O failures are plain text, as the man page says. |
 | `2` | Usage error (unknown command, missing argument, bad flag). |
+| `3` | Unpinned verification: `store get --verify` without `--key`. The image is delivered and the note is printed, but the signer was not pinned. |
 
 ## Examples
 

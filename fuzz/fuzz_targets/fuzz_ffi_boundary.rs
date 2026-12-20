@@ -75,6 +75,11 @@ fn to_rust_limits(ffi: &ActiveInfinityLimits) -> Limits {
         // INF-06: the FFI table has no working-budget field (ABI unchanged),
         // so the fuzzed Rust limits carry the default budget.
         max_working_bytes: Limits::default().max_working_bytes,
+        // R2-INF-LAY-01 round 2 (LAY-01-F1): the FFI table likewise has no
+        // extension-byte fields (ABI unchanged by design), so the fuzzed
+        // Rust limits carry the default 64 MiB extension ceilings.
+        max_extension_bytes: Limits::default().max_extension_bytes,
+        max_extension_payload_bytes: Limits::default().max_extension_payload_bytes,
     }
 }
 

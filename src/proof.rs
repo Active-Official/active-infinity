@@ -9,14 +9,26 @@
 //! The sidecar is not authority: it never grants anything, and a proof that
 //! does not match its image is refused with `infinity/proof`.
 //!
-//! The `Display` of a rejection says which check disagreed, which is useful to
-//! an operator and is an oracle to anyone else: a service that verifies
-//! attacker-supplied sidecars must answer with one fixed response and must not
-//! forward [`std::fmt::Display`]. The JSON parser accepts only the fields this
+//! [`Proof::verify`] pays a full canonical validation (decode +
+//! re-encode), so a service triaging attacker-supplied pairs should use
+//! [`Proof::verify_header`] first: it parses the 224-byte header, checks
+//! the claimed counts against the header fields, and verifies the Blake3
+//! content hash by streaming the bytes -- no decode, no re-encode, no
+//! materialisation. The header path checks integrity and claimed counts
+//! only: it does not prove canonicality (only the header's canonical flag
+//! is compared) and it cannot check a companion schema.
+//!
+//! A verification rejection carries one fixed message, `the proof does not
+//! verify`, whatever check failed: the distinguishing messages the checks
+//! produce internally are never forwarded, because they would be an oracle to
+//! anyone verifying attacker-supplied sidecars. (Parse and issue rejections
+//! still name their fault; they describe the sidecar or image itself, not a
+//! verification comparison.) The JSON parser accepts only the fields this
 //! version defines, so a future or smuggled key cannot ride along on a sidecar
 //! that verifies.
 
-use crate::layout::Meta;
+use crate::hash_image;
+use crate::layout::{Header, Meta, Section, FLAG_CANONICAL};
 use crate::schema::Schema;
 use crate::{content_hash, validate_canonical, Error, Limits, Result};
 
@@ -80,14 +92,24 @@ impl Proof {
     /// Issue a proof and verify the image against a companion schema.
     ///
     /// The schema's own content hash is recorded so a verifier can require the
-    /// exact schema that was used.
+    /// exact schema that was used. The hash is over the schema's *canonical*
+    /// bytes (INF-PROOF-03): `Schema::from_bytes` accepts a logically-valid
+    /// schema whose canonical flag is cleared and canonicalizes it, so the
+    /// identity of a schema is its canonical form, not the bytes the caller
+    /// happened to hand over -- every byte form of one schema records one hash.
     pub fn issue_with_schema(image: &[u8], schema: Option<&[u8]>) -> Result<Proof> {
         let meta = validate_canonical(image, Limits::default())?;
         let schema_hash = match schema {
             Some(bytes) => {
                 let schema = Schema::from_bytes(bytes)?;
                 schema.validate_bytes(image)?;
-                Some(content_hash(bytes)?)
+                // Identity is over the canonical bytes, not the supplied
+                // bytes: hashing `bytes` here would refuse a valid schema
+                // whose canonical flag is cleared (`content_hash` proves
+                // canonicality by default) and would give one schema two
+                // identities. `from_bytes` already canonicalized the schema,
+                // so `to_bytes` is its canonical form.
+                Some(content_hash(&schema.to_bytes()?)?)
             }
             None => None,
         };
@@ -96,21 +118,135 @@ impl Proof {
 
     /// Verify that this proof describes `image`.
     ///
-    /// When the proof records a schema hash, the matching schema bytes must be
-    /// supplied and must still accept the image.
+    /// When the proof records a schema hash, the same schema must be
+    /// supplied -- in any byte form, since the recorded hash is over its
+    /// canonical bytes (INF-PROOF-03) -- and must still accept the image.
+    ///
+    /// This is the full-cost check: it runs a complete canonical validation
+    /// (decode + re-encode). For a cheap pre-decode triage gate, use
+    /// [`Proof::verify_header`].
     pub fn verify(&self, image: &[u8]) -> Result<()> {
         self.verify_with_schema(image, None)
     }
 
     /// Verify a proof that may carry a schema hash.
     ///
-    /// Every image or schema fault is reported as `infinity/proof`, the
-    /// sidecar's code; a resource ceiling is passed through.
+    /// Every image or schema fault is reported as the single generic
+    /// `Error::Proof("the proof does not verify")` -- the sidecar's code,
+    /// with one fixed message, so a verifier cannot learn which check
+    /// failed; a resource ceiling is passed through.
     pub fn verify_with_schema(&self, image: &[u8], schema: Option<&[u8]>) -> Result<()> {
         self.check(image, schema).map_err(|error| match error {
-            Error::Limit { .. } | Error::Proof(_) => error,
+            Error::Limit { .. } => error,
             _ => Error::Proof("the proof does not verify"),
         })
+    }
+
+    /// Verify this proof against `image` without decoding it.
+    ///
+    /// Parses the 224-byte header, checks the claimed `size`, `nodes`,
+    /// `edges`, `secrets`, `major`, `minor` and `dialect_hash` against the
+    /// header fields, and verifies the Blake3 content hash by streaming the
+    /// bytes -- no decode, no re-encode, no materialisation. The claimed
+    /// counts are also checked against the `Limits::default()` ceilings, so
+    /// a header the full verifier would refuse on limits is refused here
+    /// too, with `infinity/limit`.
+    ///
+    /// This is the cheap triage path the sidecar exists for: a service
+    /// verifying attacker-supplied image+sidecar pairs can reject a
+    /// mismatch here before paying for a decode. It costs one streaming
+    /// hash and allocates nothing proportional to the image size.
+    ///
+    /// What it does *not* check: canonicality -- only the header's
+    /// `FLAG_CANONICAL` bit is compared against the proof's `canonical`
+    /// claim, and a non-canonical image can still carry the flag, so only
+    /// [`Proof::verify`] proves canonicality. It also cannot check a
+    /// companion schema: a proof that carries a `schema_hash` is refused
+    /// here and must go through [`Proof::verify_with_schema`]. A header
+    /// mismatch is reported as the single generic
+    /// `Error::Proof("the proof does not verify")`, like the full check.
+    pub fn verify_header(&self, image: &[u8]) -> Result<()> {
+        self.verify_header_checked(image)
+            .map_err(|error| match error {
+                Error::Limit { .. } => error,
+                _ => Error::Proof("the proof does not verify"),
+            })
+    }
+
+    /// The header-only verifying body, split out so header faults pass
+    /// through one mapping to the sidecar's code.
+    fn verify_header_checked(&self, image: &[u8]) -> Result<()> {
+        // A companion schema can only be checked by decoding the image, so
+        // the header path cannot confirm a schema-carrying proof at all.
+        if self.schema_hash.is_some() {
+            return Err(Error::Proof(
+                "the proof carries a schema hash; use verify_with_schema",
+            ));
+        }
+        let header = Header::parse(image)?;
+        // The triage gate refuses what the full verifier would refuse on
+        // limits, using the same hardcoded default profile as `verify`.
+        // Limits run before the size check so an over-ceiling claim is
+        // refused even from a truncated buffer, without touching bytes
+        // past the header.
+        let limits = Limits::default();
+        if header.total_size > limits.max_total_bytes {
+            return Err(Error::Limit {
+                kind: "total bytes",
+                limit: limits.max_total_bytes,
+            });
+        }
+        if header.span(Section::Nodes).count > limits.max_nodes {
+            return Err(Error::Limit {
+                kind: "nodes",
+                limit: limits.max_nodes as u64,
+            });
+        }
+        if header.span(Section::Edges).count > limits.max_edges {
+            return Err(Error::Limit {
+                kind: "edges",
+                limit: limits.max_edges as u64,
+            });
+        }
+        if header.span(Section::Secrets).count > limits.max_secrets {
+            return Err(Error::Limit {
+                kind: "secrets",
+                limit: limits.max_secrets as u64,
+            });
+        }
+        if image.len() as u64 != header.total_size || self.size != header.total_size {
+            return Err(Error::Proof("size differs"));
+        }
+        // The stored hash must agree with the bytes (the image is
+        // internally consistent) and with the proof (the proof describes
+        // this image). `hash_image` streams the hash with the hash field
+        // zeroed and allocates nothing proportional to the image size.
+        let actual = hash_image(image)?;
+        if actual != header.content_hash || actual != self.content_hash {
+            return Err(Error::Proof("content hash differs"));
+        }
+        if header.span(Section::Nodes).count != self.nodes
+            || header.span(Section::Edges).count != self.edges
+            || header.span(Section::Secrets).count != self.secrets
+            || header.major != self.major
+            || header.minor != self.minor
+            || header.dialect_hash != self.dialect_hash
+        {
+            return Err(Error::Proof("metadata differs"));
+        }
+        // `verify` refuses a sidecar that denies canonical form; the header
+        // path mirrors that and additionally requires the image to carry the
+        // canonical flag. The flag is a claim, not a proof: a non-canonical
+        // image can still carry it, so only `verify` proves canonicality.
+        if !self.canonical {
+            return Err(Error::Proof(
+                "the sidecar does not describe a canonical image",
+            ));
+        }
+        if header.flags & FLAG_CANONICAL == 0 {
+            return Err(Error::Proof("the image is not marked canonical"));
+        }
+        Ok(())
     }
 
     /// The verifying body, split out so image and schema faults pass through
@@ -141,11 +277,18 @@ impl Proof {
         }
         match (self.schema_hash, schema) {
             (Some(expected), Some(bytes)) => {
-                let actual = content_hash(bytes)?;
+                // The recorded hash is over the canonical schema bytes
+                // (INF-PROOF-03), so the supplied form is canonicalized
+                // before it is hashed: a proof issued with one byte form of
+                // a schema must verify with every other byte form of it.
+                // Parsing first also keeps a malformed schema a schema fault,
+                // as before, and the caller maps every fault to the one
+                // generic message.
+                let schema = Schema::from_bytes(bytes)?;
+                let actual = content_hash(&schema.to_bytes()?)?;
                 if actual != expected {
                     return Err(Error::Proof("schema hash differs"));
                 }
-                let schema = Schema::from_bytes(bytes)?;
                 schema.validate_bytes(image)?;
             }
             (Some(_), None) => {
@@ -177,7 +320,14 @@ impl Proof {
         map.insert("secrets".to_string(), self.secrets.into());
         map.insert("major".to_string(), self.major.into());
         map.insert("minor".to_string(), self.minor.into());
-        map.insert("dialect_hash".to_string(), self.dialect_hash.into());
+        // R2-INF-PRF-01: the dialect hash is above 2^53, so a bare JSON number
+        // is corrupted by any f64/JS consumer on `JSON.parse`. Emit the
+        // canonical decimal string `from_json` already accepts; a bare number
+        // stays accepted on parse for sidecars already issued.
+        map.insert(
+            "dialect_hash".to_string(),
+            self.dialect_hash.to_string().into(),
+        );
         map.insert("canonical".to_string(), self.canonical.into());
         map.insert(
             "schema_hash".to_string(),

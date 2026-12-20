@@ -1,0 +1,9 @@
+# CODEOWNERS for the CI contract guard (CAND-R2-INF-CLI04-R3-F2-R1-A1).
+# The ci-contract job executes scripts/check_ci_jobs.py from the checked-out
+# PR tree, so these paths need a code-owner review before they can change.
+# NOTE: this file alone enforces nothing -- enforcement needs "Require
+# review from Code Owners" in branch protection for main (Part 2, pending
+# decision). Until then this file only routes review requests.
+
+.github/workflows/** @RatioArtificiosa
+scripts/check_ci_jobs.py @RatioArtificiosa

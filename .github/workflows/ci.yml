@@ -725,9 +725,124 @@ jobs:
       - name: CLI tests
         working-directory: cli/active-infinity-cli
         run: cargo test --locked
+      # CAND-R2-INF-CLI03-R3-F1-R1-L3: the CLI suite used to run in
+      # debug only, so the store-root seam (then debug-only) was never
+      # exercised in a release build and the pin was vacuous there. The
+      # release leg runs the whole suite under --release, which also
+      # runs the release-only seam test
+      # (store_get_seam_refuses_a_mismatched_root_in_release_builds).
+      - name: CLI tests (release profile)
+        working-directory: cli/active-infinity-cli
+        run: cargo test --release --locked
       - name: CLI lint
         working-directory: cli/active-infinity-cli
         run: cargo clippy --locked --all-targets -- -D warnings
+
+  cli-windows:
+    # R2-INF-CLI-04 rework 2 (F2): the CLI suite is platform-sensitive
+    # (closed-pipe semantics differ per OS), but the `cli` job runs only on
+    # ubuntu-latest and the workspace-excluded crate never reaches the
+    # `gates-windows` job. This job runs the same two steps on Windows so a
+    # Windows-only regression -- or a rewrite that also swallows
+    # ERROR_ACCESS_DENIED -- fails the `cli-gate` aggregate instead of
+    # passing silently (AGENTS.md: "Do not disable invariant tests" --
+    # keep an equivalent gate in CI). On its own this job is advisory: it
+    # blocks a merge only through `cli-gate`, the single required check
+    # branch protection must list (see `cli-gate` below and
+    # scripts/check_ci_jobs.py). Branch-protection confirmation is
+    # PENDING (Bud to confirm in the repo settings).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: clippy
+      # End-to-end CLI contract, Windows leg: same steps as `cli`.
+      - name: CLI tests
+        working-directory: cli/active-infinity-cli
+        run: cargo test --locked
+      # CAND-R2-INF-CLI03-R3-F1-R1-L3: the CLI suite used to run in
+      # debug only, so the store-root seam (then debug-only) was never
+      # exercised in a release build and the pin was vacuous there. The
+      # release leg runs the whole suite under --release, which also
+      # runs the release-only seam test
+      # (store_get_seam_refuses_a_mismatched_root_in_release_builds).
+      - name: CLI tests (release profile)
+        working-directory: cli/active-infinity-cli
+        run: cargo test --release --locked
+      - name: CLI lint
+        working-directory: cli/active-infinity-cli
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  cli-gate:
+    # R2-INF-CLI04-R3-F2: the single required check for the CLI contract.
+    # `cli` (Linux) and `cli-windows` (Windows) are the two legs; neither
+    # blocks a merge on its own, because a red leg that is not a required
+    # check merges silently. This aggregate runs always -- even when a leg
+    # fails or is skipped -- and fails unless BOTH legs report success, so
+    # a Windows-only regression fails the one check branch protection must
+    # list. Branch protection must list `cli-gate` as the required check.
+    # Listing the two legs as well is harmless but unnecessary; listing
+    # only the legs would let a third leg added here later merge unchecked.
+    # The in-tree guard is scripts/check_ci_jobs.py (job `ci-contract`
+    # below): it fails the build when either leg drops out of this
+    # aggregate. Branch-protection confirmation is PENDING (Bud to confirm
+    # in the repo settings); until `cli-gate` is listed there, this job is
+    # advisory in the same sense as `gates-windows` is INFORMATIONAL.
+    if: always()
+    needs:
+      - cli
+      - cli-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both CLI legs to pass
+        run: |
+          failed=0
+          for result in ${{ join(needs.*.result, ' ') }}; do
+            if [ "$result" != "success" ]; then
+              echo "CLI leg result: $result" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  ci-contract:
+    # R2-INF-CLI04-R3-F2: the CI-contract check is a gate, not a
+    # convention. scripts/check_ci_jobs.py fails when `cli` or
+    # `cli-windows` is not named in the `cli-gate` aggregate, when the
+    # aggregate does not always run, or when its step does not enforce a
+    # success result -- so the aggregate cannot silently lose a leg in a
+    # later edit. See the script's docstring for the full contract.
+    # Branch protection itself is external and is not verifiable from
+    # the tree; its confirmation is PENDING (Bud to confirm).
+    # A3 (CAND-R2-INF-CLI04-R3-F2-R1-A3): least-privilege token. The
+    # job only reads the tree and runs a tree script, so it gets
+    # contents: read and no persisted credentials -- the default token
+    # is never written into the checkout.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check the CI job contract
+        run: python3 scripts/check_ci_jobs.py
+  conformance-manifest:
+    # R2-INF-CF-03: the shipped conformance/manifest.json is the shared
+    # oracle for the polyglot lanes, but no CI job executed the one runner
+    # that enforces its sha256/size/expected-code pins (`conformance run`).
+    # The Rust suite pins manifest<->index agreement (the CF-01 bijection
+    # gate in tests/conformance_tests.rs, run by the `gates` job); this job
+    # pins the runner's verdict on the shipped manifest itself. It fails
+    # on any failing case, because `conformance run` exits non-zero unless
+    # every case passes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Conformance run on the shipped manifest
+        run: cargo run --locked --manifest-path cli/active-infinity-cli/Cargo.toml -- conformance run --manifest conformance/manifest.json
 
   polyglot-matrix:    # The C-8 release gate. Every language job must pass; one red language job
     # fails this aggregate gate, and with it phase C-8.
@@ -811,6 +926,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Package (the tarball must build on its own)
         run: cargo package --locked
+      - name: Packaged crate tests (a downstream cargo test must pass)
+        run: |
+          # CAND-R2-INF-CLI03-R3-F3-R1-L6: `cargo package` only verifies
+          # the tarball builds -- it never runs its tests. The core doc
+          # gate used to read `cli/active-infinity-cli/src/lib.rs`, a path
+          # the package excludes, so a downstream `cargo test` on the
+          # unpacked crate panicked while this job stayed green. Unpack
+          # the tarball and run the packaged doc gate in it, exactly as a
+          # downstream consumer would. No --locked: no lockfile ships in
+          # the package, so the resolver runs fresh (that is also what a
+          # downstream consumer gets). The globs avoid pinning the version
+          # in this file.
+          # NOTE: this runs only the doc gate, not the full suite. A full
+          # downstream `cargo test` cannot pass yet: tests/fuzz_helper_tests.rs
+          # is packaged but the fuzz/fuzz_targets/common.rs it includes is
+          # not (fuzz/ is a nested package, so cargo package does not ship
+          # it), and tests/fuzz_manifest_tests.rs likewise reads fuzz/
+          # paths that are not shipped -- the unpacked suite fails to
+          # compile before any test runs. That is a separate pre-existing
+          # packaging gap (same class as this finding, different file);
+          # widen this step to a full `cargo test` when it is fixed.
+          rm -rf /tmp/packaged-crate
+          mkdir -p /tmp/packaged-crate
+          tar -xzf target/package/active-infinity-*.crate -C /tmp/packaged-crate
+          cd /tmp/packaged-crate/active-infinity-*
+          cargo test --test doc_gate
 
   fuzz:
     runs-on: ubuntu-latest

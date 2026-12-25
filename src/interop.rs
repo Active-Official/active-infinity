@@ -500,6 +500,12 @@ mod bridge {
                     "the active-core bridge does not carry exhaustive matches; keep the module in active-core",
                 ));
             }
+            // L-P63: clock.now has no Infinity representation.
+            CoreNode::Clock => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry clock.now; keep the module in active-core",
+                ));
+            }
             CoreNode::Semantic { tag, inner } => Inode::Semantic {
                 tag: match tag {
                     active_core::ir::SemanticTag::Prompt => SemanticTag::Prompt,
@@ -523,6 +529,13 @@ mod bridge {
             CoreValue::Float(number) => Inode::Float(*number),
             CoreValue::String(text) => Inode::Str(text.clone()),
             CoreValue::DurationMs(ms) => Inode::DurationMs(*ms),
+            // L-P63: Active Infinity has no Instant value; refuse rather
+            // than lossy-encode the epoch or drop the value.
+            CoreValue::Instant(_) => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry Instant values; keep the module in active-core",
+                ));
+            }
             // `Zeroizing<String>` scrubs the core copy on drop; copy the
             // bytes into `SecretBytes` (itself zeroizing) without an
             // intermediate plain `String` clone.
@@ -708,6 +721,12 @@ mod bridge {
             CoreType::Float => TypeSpec::Float,
             CoreType::String => TypeSpec::String,
             CoreType::Duration => TypeSpec::Duration,
+            // L-P63: Active Infinity has no Instant schema type.
+            CoreType::Instant => {
+                return Err(Error::Encode(
+                    "the active-core bridge does not carry Instant schema types; keep the module in active-core",
+                ));
+            }
             CoreType::Bytes => TypeSpec::Bytes,
             CoreType::Table { closed } => TypeSpec::Table { closed: *closed },
             CoreType::Enum(items) => TypeSpec::Enum(items.clone()),
@@ -1104,6 +1123,7 @@ mod bridge {
             "E049" => "active/E049-capability-denied",
             "E050" => "active/E050-expansion",
             "E051" => "active/E051-expansion",
+            "E056" => "active/E056-clock-requires",
             "S004" => "active/S004-secret-leak",
             "T005" => "active/T005-schema-unexpected-key",
             "T006" => "active/T006-constraint",
@@ -1178,6 +1198,7 @@ mod bridge {
                 ("E049", "active/E049-capability-denied"),
                 ("E050", "active/E050-expansion"),
                 ("E051", "active/E051-expansion"),
+                ("E056", "active/E056-clock-requires"),
                 ("S004", "active/S004-secret-leak"),
                 ("T005", "active/T005-schema-unexpected-key"),
                 ("T006", "active/T006-constraint"),
@@ -3136,7 +3157,10 @@ mod projection {
     /// (`format`, `requires`, `removed_in`, Blob `media_type`/`max_size`)
     /// is refused by `from_active_core`, while documentation-only
     /// `description` / `enum_descriptions` arguments are dropped; a
-    /// `CoreModule` carrying
+    /// `CoreModule` carrying `clock.now` (`Node::Clock`), an `Instant`
+    /// value or an `Instant` schema type is refused by `from_active_core`
+    /// (Active Infinity has no Instant value or type and cannot represent
+    /// the clock); a `CoreModule` carrying
     /// patch directives, profiles, the schema pointer or a non-empty
     /// schemas map is refused by `from_active_core` (R2-INF-IOP-05:
     /// Infinity has nowhere to carry them, and dropping them would change

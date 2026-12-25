@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "active-core"
 version = "1.4.0"
-source = "git+https://github.com/RatioArtificiosa/active-lang.git?rev=0ce44252b16d4762ebacbb63afb3d3a695b46c33#0ce44252b16d4762ebacbb63afb3d3a695b46c33"
+source = "git+https://github.com/RatioArtificiosa/active-lang.git?rev=2c0a0d64170fc280dd792703748db35604b8b376#2c0a0d64170fc280dd792703748db35604b8b376"
 dependencies = [
  "aho-corasick",
  "base64",

@@ -128,4 +128,4 @@ name = "encode_batch_tests"
 path = "tests/encode_batch_tests.rs"
 
 [patch.crates-io]
-active-core = { git = "https://github.com/RatioArtificiosa/active-lang.git", rev = "0ce44252b16d4762ebacbb63afb3d3a695b46c33" }
+active-core = { git = "https://github.com/RatioArtificiosa/active-lang.git", rev = "2c0a0d64170fc280dd792703748db35604b8b376" }
